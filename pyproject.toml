@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "two-camera"
+version = "0.1.0"
+description = "Standalone dual-FLIR recorder using Harp Behavior camera triggers"
+requires-python = ">=3.10"
+
+[project.scripts]
+two-camera = "two_camera.gui:main"
+
+[tool.setuptools.packages.find]
+include = ["two_camera*"]
+exclude = ["tests*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
+
