@@ -1,4 +1,4 @@
-"""Camera-only Harp Behavior controller.
+"""Camera/piezo Harp Behavior controller.
 
 This intentionally contains no lick, reward, or sound-card behavior.  It uses
 the same camera registers and pause/flush timing as the validated Go/NoGo rig
@@ -13,10 +13,12 @@ import logging
 import struct
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from .session import RecordingSession
+from .settings import PiezoSettings
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +34,7 @@ class Reg(enum.IntEnum):
     OPERATION_CONTROL = 10
     OUTPUT_SET = 34
     OUTPUT_CLEAR = 35
+    ANALOG_DATA = 44
     EVENT_ENABLE = 77
     START_CAMERAS = 78
     STOP_CAMERAS = 79
@@ -44,6 +47,7 @@ class Reg(enum.IntEnum):
 class PayloadType(enum.IntEnum):
     U8 = 0x01
     U16 = 0x02
+    S16 = 0x82
 
 
 class CameraOutputs(enum.IntFlag):
@@ -53,6 +57,7 @@ class CameraOutputs(enum.IntFlag):
 
 
 class CameraEvents(enum.IntFlag):
+    ANALOG_DATA = 0x04
     CAMERA0 = 0x08
     CAMERA1 = 0x10
 
@@ -64,6 +69,7 @@ class DigitalOutputs(enum.IntFlag):
 _TYPE_STRUCT = {
     PayloadType.U8: "B",
     PayloadType.U16: "<H",
+    PayloadType.S16: "<h",
 }
 
 
@@ -91,8 +97,10 @@ def output_mask(channels: set[int] | tuple[int, ...]) -> int:
     return mask
 
 
-def event_mask(channels: set[int] | tuple[int, ...]) -> int:
-    mask = 0
+def event_mask(
+    channels: set[int] | tuple[int, ...], *, include_piezo: bool = False
+) -> int:
+    mask = int(CameraEvents.ANALOG_DATA) if include_piezo else 0
     if 0 in channels:
         mask |= int(CameraEvents.CAMERA0)
     if 1 in channels:
@@ -324,23 +332,30 @@ class HarpDO2PulseTester:
 
 
 class HarpCameraController:
-    """Drive selected Harp camera outputs and log their timestamped pulses."""
+    """Stream selected Harp camera events and optional AnalogInput0 piezo."""
 
     def __init__(
         self,
         behavior_port: str,
         channels: set[int] | tuple[int, ...],
-        session: RecordingSession,
+        session: RecordingSession | None,
         *,
+        piezo: PiezoSettings | None = None,
+        camera_events: bool = True,
         serial_factory: Callable[..., Any] | None = None,
         heartbeat_interval_s: float = 1.0,
     ) -> None:
         selected = tuple(sorted(set(int(channel) for channel in channels)))
-        if not selected or any(channel not in (0, 1) for channel in selected):
-            raise ValueError("channels must contain Camera 0, Camera 1, or both")
+        piezo_settings = piezo or PiezoSettings(enabled=False)
+        if any(channel not in (0, 1) for channel in selected):
+            raise ValueError("channels may contain only Camera 0 and Camera 1")
+        if not selected and not piezo_settings.enabled:
+            raise ValueError("select at least one camera event or Piezo")
         self.behavior_port = behavior_port
         self.channels = selected
         self.session = session
+        self.piezo = piezo_settings
+        self._camera_events = bool(camera_events and selected)
         self._serial_factory = serial_factory
         self._heartbeat_interval_s = max(
             0.01, float(heartbeat_interval_s)
@@ -358,6 +373,28 @@ class HarpCameraController:
         self._pulse_files: dict[int, Any] = {}
         self._pulse_writers: dict[int, Any] = {}
         self._last_flush = {channel: 0.0 for channel in selected}
+        piezo_buffer_size = max(
+            1,
+            int(
+                round(
+                    piezo_settings.expected_rate_hz
+                    * piezo_settings.trace_window_s
+                )
+            ),
+        )
+        self._piezo_times: deque[float] = deque(maxlen=piezo_buffer_size)
+        self._piezo_volts: deque[float] = deque(maxlen=piezo_buffer_size)
+        self._piezo_file: Any | None = None
+        self._piezo_writer: Any | None = None
+        self._piezo_sample_count = 0
+        self._piezo_first_elapsed: float | None = None
+        self._piezo_last_elapsed: float | None = None
+        self._piezo_min_v: float | None = None
+        self._piezo_max_v: float | None = None
+        self._piezo_gap_count = 0
+        self._piezo_max_gap_ms = 0.0
+        self._piezo_last_flush = 0.0
+        self._piezo_error = ""
         self._do2_file: Any | None = None
         self._do2_writer: Any | None = None
         self._do2_thread: threading.Thread | None = None
@@ -404,6 +441,8 @@ class HarpCameraController:
                 if self._do2_width_count
                 else None
             )
+            piezo_rate_hz = self._piezo_rate_hz_locked()
+            piezo_error = self._piezo_error_text_locked()
             return {
                 "pulse_counts": dict(self._pulse_counts),
                 "parsed_frames": self.parsed_frames,
@@ -422,7 +461,53 @@ class HarpCameraController:
                 "do2_active": self._do2_started,
                 "do2_mode": self._do2_mode,
                 "do2_single_status": self._do2_single_status,
+                "piezo": {
+                    "enabled": self.piezo.enabled,
+                    "sample_count": self._piezo_sample_count,
+                    "effective_rate_hz": piezo_rate_hz,
+                    "first_elapsed_s": self._piezo_first_elapsed,
+                    "last_elapsed_s": self._piezo_last_elapsed,
+                    "minimum_v": self._piezo_min_v,
+                    "maximum_v": self._piezo_max_v,
+                    "gap_count_over_2ms": self._piezo_gap_count,
+                    "maximum_gap_ms": self._piezo_max_gap_ms,
+                    "error": piezo_error,
+                },
             }
+
+    def piezo_snapshot(self) -> dict[str, Any]:
+        """Return one consistent copy of the bounded live trace."""
+        with self._state_lock:
+            return {
+                "enabled": self.piezo.enabled,
+                "sample_count": self._piezo_sample_count,
+                "effective_rate_hz": self._piezo_rate_hz_locked(),
+                "last_voltage_v": (
+                    self._piezo_volts[-1] if self._piezo_volts else None
+                ),
+                "times": tuple(self._piezo_times),
+                "volts": tuple(self._piezo_volts),
+                "error": self._piezo_error_text_locked(),
+            }
+
+    def _piezo_error_text_locked(self) -> str:
+        errors = []
+        for message in (self._piezo_error, self.reader_error):
+            if message and message not in errors:
+                errors.append(message)
+        return "; ".join(errors)
+
+    def _piezo_rate_hz_locked(self) -> float:
+        first = self._piezo_first_elapsed
+        last = self._piezo_last_elapsed
+        if self._piezo_sample_count < 2 or first is None or last is None:
+            return 0.0
+        duration = last - first
+        return (
+            (self._piezo_sample_count - 1) / duration
+            if duration > 0
+            else 0.0
+        )
 
     def open(self, *, t0: float) -> None:
         if self._serial is not None:
@@ -434,34 +519,51 @@ class HarpCameraController:
         self._harp_offset = None
         self._serial = self._open_serial_with_retry()
         try:
-            for channel in self.channels:
-                fh = open(
-                    self.session.camera_pulses_path(channel),
+            if self._camera_events and self.session is not None:
+                for channel in self.channels:
+                    fh = open(
+                        self.session.camera_pulses_path(channel),
+                        "w",
+                        newline="",
+                    )
+                    writer = csv.writer(fh)
+                    writer.writerow(["pulse_index", "harp_elapsed_s"])
+                    fh.flush()
+                    self._pulse_files[channel] = fh
+                    self._pulse_writers[channel] = writer
+
+            if self.session is not None:
+                self._do2_file = open(
+                    self.session.do2_pulses_path(),
                     "w",
                     newline="",
                 )
-                writer = csv.writer(fh)
-                writer.writerow(["pulse_index", "harp_elapsed_s"])
-                fh.flush()
-                self._pulse_files[channel] = fh
-                self._pulse_writers[channel] = writer
+                self._do2_writer = csv.writer(self._do2_file)
+                self._do2_writer.writerow(
+                    [
+                        "pulse_index",
+                        "pulse_type",
+                        "rising_host_elapsed_s",
+                        "falling_host_elapsed_s",
+                        "actual_width_ms",
+                    ]
+                )
+                self._do2_file.flush()
 
-            self._do2_file = open(
-                self.session.do2_pulses_path(),
-                "w",
-                newline="",
-            )
-            self._do2_writer = csv.writer(self._do2_file)
-            self._do2_writer.writerow(
-                [
-                    "pulse_index",
-                    "pulse_type",
-                    "rising_host_elapsed_s",
-                    "falling_host_elapsed_s",
-                    "actual_width_ms",
-                ]
-            )
-            self._do2_file.flush()
+            if self.piezo.enabled and self.session is not None:
+                self._piezo_file = open(
+                    self.session.piezo_trace_path(),
+                    "w",
+                    newline="",
+                )
+                self._piezo_writer = csv.writer(self._piezo_file)
+                self._piezo_writer.writerow(
+                    [
+                        "harp_elapsed_s",
+                        "voltage_v",
+                    ]
+                )
+                self._piezo_file.flush()
 
             # A previous process could have exited while DO2 was high. Force
             # the line low before enabling any recording-time marker.
@@ -475,7 +577,10 @@ class HarpCameraController:
                 MSG_WRITE,
                 Reg.EVENT_ENABLE,
                 PayloadType.U8,
-                event_mask(self.channels),
+                event_mask(
+                    self.channels if self._camera_events else (),
+                    include_piezo=self.piezo.enabled,
+                ),
             )
             active = build_harp_message(
                 MSG_WRITE,
@@ -503,12 +608,38 @@ class HarpCameraController:
             )
             self._reader_thread.start()
             log.info(
-                "Harp camera controller opened in Active mode "
-                "(%s; channels=%s)",
+                "Harp stream opened in Active mode "
+                "(%s; camera_events=%s; piezo=%s)",
                 self.behavior_port,
-                self.channels,
+                self.channels if self._camera_events else (),
+                self.piezo.enabled,
             )
         except Exception:
+            if self._serial is not None:
+                try:
+                    self._write_do2_level(False)
+                    self._write_frames(
+                        [
+                            build_harp_message(
+                                MSG_WRITE,
+                                Reg.OPERATION_CONTROL,
+                                PayloadType.U8,
+                                OP_MODE_STANDBY,
+                            ),
+                            build_harp_message(
+                                MSG_WRITE,
+                                Reg.EVENT_ENABLE,
+                                PayloadType.U8,
+                                0,
+                            ),
+                        ],
+                        reset_input=False,
+                        settle_s=0.0,
+                    )
+                except Exception:
+                    log.exception(
+                        "Could not return Harp to Standby after open failure"
+                    )
             self._close_files_and_serial()
             raise
 
@@ -657,7 +788,8 @@ class HarpCameraController:
                 self._do2_final_sent = True
         with self._state_lock:
             self._do2_started = False
-        self._write_do2_level(False)
+        if self._serial is not None:
+            self._write_do2_level(False)
 
     def _do2_loop(self) -> None:
         if self._do2_mode == "single":
@@ -843,6 +975,57 @@ class HarpCameraController:
             serial_port.write(frame)
             serial_port.flush()
 
+    def run_test_do2_pulse(
+        self, *, width_s: float, stop_event: threading.Event
+    ) -> dict[str, Any]:
+        """Pulse DO2 through this active stream without resetting its input."""
+        requested_width_s = float(width_s)
+        if not 0.001 <= requested_width_s <= 86_400.0:
+            raise ValueError(
+                "DO2 test pulse width must be between 0.001 and "
+                "86,400 seconds"
+            )
+        if stop_event.is_set():
+            return {
+                "requested_width_s": requested_width_s,
+                "actual_width_s": 0.0,
+                "completed": False,
+                "cancelled_before_start": True,
+            }
+        with self._do2_lock:
+            rising_perf: float | None = None
+            falling_perf: float | None = None
+            interrupted = False
+            try:
+                self._write_do2_level(True)
+                rising_perf = time.perf_counter()
+                target = rising_perf + requested_width_s
+                coarse_wait = requested_width_s - 0.020
+                if coarse_wait > 0:
+                    interrupted = stop_event.wait(coarse_wait)
+                while not interrupted and time.perf_counter() < target:
+                    if stop_event.is_set():
+                        interrupted = True
+                        break
+                self._write_do2_level(False)
+                falling_perf = time.perf_counter()
+            finally:
+                try:
+                    self._write_do2_level(False)
+                except Exception:
+                    log.exception("Could not force DO2 low after shared test")
+        actual_width_s = (
+            max(0.0, falling_perf - rising_perf)
+            if rising_perf is not None and falling_perf is not None
+            else 0.0
+        )
+        return {
+            "requested_width_s": requested_width_s,
+            "actual_width_s": actual_width_s,
+            "completed": not interrupted and rising_perf is not None,
+            "cancelled_before_start": rising_perf is None,
+        }
+
     def _record_do2_error(self, exc: Exception) -> None:
         message = str(exc)
         with self._state_lock:
@@ -867,7 +1050,7 @@ class HarpCameraController:
                 self._write_do2_level(False)
             except Exception:
                 log.exception("Could not force Harp DO2 low during close")
-        if self._serial is not None:
+        if self._serial is not None and self._camera_events:
             try:
                 self.stop_all_outputs()
             except Exception:
@@ -1092,26 +1275,38 @@ class HarpCameraController:
             self.parsed_addresses[address] = (
                 self.parsed_addresses.get(address, 0) + 1
             )
+        if int(frame[0]) != MSG_EVENT:
+            return
         payload_type = int(frame[4])
         timestamped = bool(payload_type & 0x10)
         if not timestamped or len(frame) < 12:
-            return
-        if address not in (int(Reg.CAMERA0_FRAME), int(Reg.CAMERA1_FRAME)):
             return
         seconds, fraction = struct.unpack("<IH", frame[5:11])
         # This Behavior firmware reports the fractional timestamp in 32-us
         # ticks (the same conversion used by the rig-validated streaming
         # reader in gonogo_task).
         harp_time = seconds + fraction * 32e-6
+        if (
+            address == int(Reg.ANALOG_DATA)
+            and (payload_type & 0xEF) != int(PayloadType.S16)
+        ):
+            return
         host_elapsed = time.perf_counter() - self._t0
+        with self._state_lock:
+            if self._harp_offset is None:
+                self._harp_offset = harp_time - host_elapsed
+            elapsed = harp_time - self._harp_offset
+
+        if address == int(Reg.ANALOG_DATA):
+            self._handle_piezo_sample(elapsed, frame[11:-1])
+            return
+        if address not in (int(Reg.CAMERA0_FRAME), int(Reg.CAMERA1_FRAME)):
+            return
         channel = 0 if address == int(Reg.CAMERA0_FRAME) else 1
         if channel not in self._pulse_writers:
             return
 
         with self._state_lock:
-            if self._harp_offset is None:
-                self._harp_offset = harp_time - host_elapsed
-            elapsed = harp_time - self._harp_offset
             pulse_index = self._pulse_counts[channel]
             self._pulse_counts[channel] = pulse_index + 1
 
@@ -1129,6 +1324,73 @@ class HarpCameraController:
             self._pulse_files[channel].flush()
             self._last_flush[channel] = now
 
+    def _handle_piezo_sample(
+        self, elapsed: float, payload: bytes
+    ) -> None:
+        if not self.piezo.enabled or len(payload) < 2:
+            return
+        channel_count = len(payload) // 2
+        channels = struct.unpack(
+            "<" + "h" * channel_count,
+            payload[: channel_count * 2],
+        )
+        channel = self.piezo.channel
+        raw_counts = channels[channel] if channel < channel_count else channels[0]
+        voltage_v = (
+            raw_counts - self.piezo.adc_offset_counts
+        ) / self.piezo.adc_gain_counts_per_v
+
+        with self._state_lock:
+            previous_elapsed = self._piezo_last_elapsed
+            if self._piezo_first_elapsed is None:
+                self._piezo_first_elapsed = elapsed
+            self._piezo_last_elapsed = elapsed
+            self._piezo_sample_count += 1
+            self._piezo_times.append(elapsed)
+            self._piezo_volts.append(voltage_v)
+            self._piezo_min_v = (
+                voltage_v
+                if self._piezo_min_v is None
+                else min(self._piezo_min_v, voltage_v)
+            )
+            self._piezo_max_v = (
+                voltage_v
+                if self._piezo_max_v is None
+                else max(self._piezo_max_v, voltage_v)
+            )
+            if previous_elapsed is not None:
+                gap_ms = max(0.0, elapsed - previous_elapsed) * 1000.0
+                self._piezo_max_gap_ms = max(
+                    self._piezo_max_gap_ms, gap_ms
+                )
+                if gap_ms > 2.0:
+                    self._piezo_gap_count += 1
+
+        writer = self._piezo_writer
+        fh = self._piezo_file
+        if writer is not None and fh is not None:
+            try:
+                writer.writerow(
+                    [
+                        f"{elapsed:.6f}",
+                        f"{voltage_v:.6f}",
+                    ]
+                )
+                now = time.perf_counter()
+                if now - self._piezo_last_flush >= 1.0:
+                    fh.flush()
+                    self._piezo_last_flush = now
+            except Exception as exc:
+                with self._state_lock:
+                    self._piezo_error = str(exc)
+                log.warning("Piezo CSV write failed: %s", exc)
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                self._piezo_file = None
+                self._piezo_writer = None
+
     def _close_files_and_serial(self) -> None:
         for fh in self._pulse_files.values():
             try:
@@ -1138,6 +1400,14 @@ class HarpCameraController:
                 pass
         self._pulse_files.clear()
         self._pulse_writers.clear()
+        if self._piezo_file is not None:
+            try:
+                self._piezo_file.flush()
+                self._piezo_file.close()
+            except Exception:
+                pass
+            self._piezo_file = None
+            self._piezo_writer = None
         if self._do2_file is not None:
             try:
                 self._do2_file.flush()

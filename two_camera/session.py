@@ -55,6 +55,9 @@ class RecordingSession:
     def do2_pulses_path(self) -> pathlib.Path:
         return self.folder / "DO2Pulses.csv"
 
+    def piezo_trace_path(self) -> pathlib.Path:
+        return self.folder / "PiezoTrace.csv"
+
     def finish(self, summary: dict[str, Any]) -> pathlib.Path:
         target = self.folder / "recording_summary.json"
         self._write_json(target, summary)

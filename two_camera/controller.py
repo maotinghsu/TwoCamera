@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import enum
+import inspect
 import logging
 import queue
 import threading
@@ -43,6 +44,7 @@ class RecordingController(QtCore.QObject):
 
     state_changed = QtCore.Signal(str)
     status_message = QtCore.Signal(str)
+    warning_message = QtCore.Signal(str)
     error_message = QtCore.Signal(str)
     recording_started = QtCore.Signal(str)
     recording_stopped = QtCore.Signal(object)
@@ -125,7 +127,45 @@ class RecordingController(QtCore.QObject):
             "do2_active": False,
             "do2_mode": DO2_MODE_MARKERS,
             "do2_single_status": "not_reached",
+            "piezo": {
+                "enabled": False,
+                "sample_count": 0,
+                "effective_rate_hz": 0.0,
+                "error": "",
+            },
         }
+
+    def piezo_snapshot(self) -> dict[str, Any]:
+        """Return a bounded live Piezo trace without blocking the GUI."""
+        with self._state_lock:
+            harp = self._harp
+        if harp is None:
+            return {
+                "enabled": False,
+                "sample_count": 0,
+                "effective_rate_hz": 0.0,
+                "last_voltage_v": None,
+                "times": (),
+                "volts": (),
+                "error": "",
+            }
+        snapshot = getattr(harp, "piezo_snapshot", None)
+        if snapshot is None:
+            diagnostics = self.harp_snapshot().get("piezo", {})
+            return dict(diagnostics)
+        try:
+            return dict(snapshot())
+        except Exception:
+            log.exception("Could not read Piezo preview snapshot")
+            return {
+                "enabled": True,
+                "sample_count": 0,
+                "effective_rate_hz": 0.0,
+                "last_voltage_v": None,
+                "times": (),
+                "volts": (),
+                "error": "Could not read Piezo trace",
+            }
 
     def start_preview(self, settings: RecorderSettings) -> bool:
         errors = settings.validate(for_recording=False)
@@ -140,7 +180,7 @@ class RecordingController(QtCore.QObject):
                 return False
             self._state = ControllerState.STARTING_PREVIEW
         self.state_changed.emit(ControllerState.STARTING_PREVIEW.value)
-        self.status_message.emit("Opening selected cameras in free-run mode...")
+        self.status_message.emit("Opening selected Preview sources...")
         self._commands.put(("start_preview", settings))
         return True
 
@@ -150,7 +190,7 @@ class RecordingController(QtCore.QObject):
                 return False
             self._state = ControllerState.STOPPING
         self.state_changed.emit(ControllerState.STOPPING.value)
-        self.status_message.emit("Stopping preview and releasing cameras...")
+        self.status_message.emit("Stopping Preview and releasing hardware...")
         self._commands.put(("stop_preview", None))
         return True
 
@@ -236,7 +276,7 @@ class RecordingController(QtCore.QObject):
                 elif command == "stop_preview":
                     self._stop_resources(finalize=False, result="stopped")
                     self._set_state(ControllerState.IDLE)
-                    self.status_message.emit("Preview stopped. Cameras released.")
+                    self.status_message.emit("Preview stopped. Hardware released.")
                 elif command == "start_recording":
                     self._handle_start_recording(payload)
                 elif command == "stop_recording":
@@ -282,28 +322,66 @@ class RecordingController(QtCore.QObject):
 
     def _handle_start_preview(self, settings: RecorderSettings) -> None:
         self._stop_resources(finalize=False, result="preview_restarted")
-        capture = self._make_capture(settings, save_video=False)
+        capture: SpinnakerRecorder | None = None
+        harp: HarpCameraController | None = None
+        if settings.selected_cameras:
+            capture = self._make_capture(settings, save_video=False)
+        t0 = time.perf_counter()
         try:
-            capture.start_preview()
+            if capture is not None:
+                capture.start_preview()
+            if settings.piezo.enabled:
+                try:
+                    harp = self._make_harp(
+                        settings,
+                        channels=set(),
+                        session=None,
+                        camera_events=False,
+                    )
+                    harp.open(t0=t0)
+                except Exception as exc:
+                    if harp is not None:
+                        harp.close()
+                    harp = None
+                    if capture is None:
+                        raise
+                    self.warning_message.emit(
+                        "Camera Preview is running, but Piezo Preview could "
+                        f"not start: {exc}"
+                    )
         except Exception:
-            capture.stop()
+            if capture is not None:
+                capture.stop()
             raise
         with self._state_lock:
             self._capture = capture
+            self._harp = harp
         self._set_state(ControllerState.PREVIEWING)
-        selected = ", ".join(
+        selected = [
             f"Camera {camera.channel}" for camera in settings.selected_cameras
+        ]
+        if harp is not None:
+            selected.append("Piezo")
+        self.status_message.emit(
+            f"Preview active: {', '.join(selected)}."
         )
-        self.status_message.emit(f"Free-run preview active: {selected}.")
 
     def _handle_test_do2_pulse(self, payload: dict[str, Any]) -> None:
         return_state = self._do2_test_return_state
         try:
-            tester = self._do2_test_factory(payload["behavior_port"])
-            result = tester.run(
-                width_s=float(payload["width_s"]),
-                stop_event=self._do2_test_stop,
-            )
+            with self._state_lock:
+                shared_harp = self._harp
+            if return_state == ControllerState.PREVIEWING and shared_harp is not None:
+                result = shared_harp.run_test_do2_pulse(
+                    width_s=float(payload["width_s"]),
+                    stop_event=self._do2_test_stop,
+                )
+            else:
+                tester = self._do2_test_factory(payload["behavior_port"])
+                result = tester.run(
+                    width_s=float(payload["width_s"]),
+                    stop_event=self._do2_test_stop,
+                )
             actual_ms = float(result.get("actual_width_s", 0.0)) * 1000.0
             if bool(result.get("cancelled_before_start", False)):
                 self.status_message.emit("DO2 test pulse cancelled.")
@@ -322,7 +400,9 @@ class RecordingController(QtCore.QObject):
             self._do2_test_stop.clear()
             if return_state == ControllerState.PREVIEWING:
                 with self._state_lock:
-                    preview_is_active = self._capture is not None
+                    preview_is_active = (
+                        self._capture is not None or self._harp is not None
+                    )
                 if not preview_is_active:
                     return_state = ControllerState.IDLE
             self._set_state(return_state)
@@ -332,6 +412,7 @@ class RecordingController(QtCore.QObject):
         session: RecordingSession | None = None
         harp: HarpCameraController | None = None
         capture: SpinnakerRecorder | None = None
+        channels: set[int] = set()
         try:
             session = self._session_factory(settings)
             specs = tuple(
@@ -341,19 +422,24 @@ class RecordingController(QtCore.QObject):
             channels = {spec.channel for spec in specs}
             rates = {spec.channel: spec.frame_rate_hz for spec in specs}
             t0 = time.perf_counter()
-            harp = self._harp_factory(
-                settings.behavior_port,
-                channels,
-                session,
+            harp = self._make_harp(
+                settings,
+                channels=channels,
+                session=session,
+                camera_events=bool(channels),
             )
-            capture = self._make_capture(settings, save_video=True)
+            if specs:
+                capture = self._make_capture(settings, save_video=True)
 
             # Validated, sequence-sensitive rig order.
             harp.open(t0=t0)
-            harp.stop_all_outputs()
-            harp.set_frequencies(rates)
-            capture.start(session, t0=t0, triggered=True)
-            harp.start_selected_outputs()
+            if channels:
+                harp.stop_all_outputs()
+                harp.set_frequencies(rates)
+                if capture is None:
+                    raise RuntimeError("Camera recorder was not created")
+                capture.start(session, t0=t0, triggered=True)
+                harp.start_selected_outputs()
             recording_started_perf = time.perf_counter()
             automatic_stop_perf = (
                 recording_started_perf + settings.duration_s
@@ -378,8 +464,14 @@ class RecordingController(QtCore.QObject):
                 self._recording_started_wall = dt.datetime.now()
             self._set_state(ControllerState.RECORDING)
             self.recording_started.emit(str(session.folder))
+            selected_sources = [
+                f"Camera {camera.channel}"
+                for camera in settings.selected_cameras
+            ]
+            if settings.piezo.enabled:
+                selected_sources.append("Piezo")
             self.status_message.emit(
-                f"Recording to {session.folder}"
+                f"Recording {', '.join(selected_sources)} to {session.folder}"
             )
             if settings.duration_s > 0:
                 if settings.do2_mode == DO2_MODE_MARKERS:
@@ -400,7 +492,7 @@ class RecordingController(QtCore.QObject):
                 self._auto_stop_timer.daemon = True
                 self._auto_stop_timer.start()
         except Exception as exc:
-            if harp is not None:
+            if harp is not None and channels:
                 try:
                     harp.stop_all_outputs()
                 except Exception:
@@ -438,6 +530,36 @@ class RecordingController(QtCore.QObject):
             save_video=save_video,
         )
 
+    def _make_harp(
+        self,
+        settings: RecorderSettings,
+        *,
+        channels: set[int],
+        session: RecordingSession | None,
+        camera_events: bool,
+    ) -> HarpCameraController:
+        parameters = inspect.signature(self._harp_factory).parameters
+        supports_options = (
+            "piezo" in parameters
+            or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+        )
+        if supports_options:
+            return self._harp_factory(
+                settings.behavior_port,
+                channels,
+                session,
+                piezo=settings.piezo,
+                camera_events=camera_events,
+            )
+        return self._harp_factory(
+            settings.behavior_port,
+            channels,
+            session,
+        )
+
     def _stop_resources(
         self,
         *,
@@ -464,7 +586,10 @@ class RecordingController(QtCore.QObject):
                 log.exception(
                     "Could not complete the final Harp DO2 marker"
                 )
-        if harp is not None:
+        has_camera_outputs = bool(
+            session is not None and session.settings.selected_cameras
+        )
+        if harp is not None and has_camera_outputs:
             try:
                 harp.stop_all_outputs()
             except Exception:
@@ -472,6 +597,8 @@ class RecordingController(QtCore.QObject):
         if capture is not None:
             capture.stop()
         camera_summary = capture.summary() if capture is not None else {}
+        if harp is not None:
+            harp.close()
         harp_diagnostics = (
             dict(getattr(harp, "diagnostics", {}))
             if harp is not None
@@ -489,8 +616,6 @@ class RecordingController(QtCore.QObject):
             "reader_error",
             harp.reader_error if harp is not None else "",
         )
-        if harp is not None:
-            harp.close()
 
         duration = (
             max(0.0, time.perf_counter() - started_perf)
@@ -557,6 +682,48 @@ class RecordingController(QtCore.QObject):
                 "single_status": harp_diagnostics.get(
                     "do2_single_status", "not_reached"
                 ),
+            },
+            "piezo": {
+                "selected": (
+                    session.settings.piezo.enabled
+                    if session is not None
+                    else bool(
+                        harp_diagnostics.get("piezo", {}).get(
+                            "enabled", False
+                        )
+                    )
+                ),
+                "channel": (
+                    session.settings.piezo.channel
+                    if session is not None
+                    else 0
+                ),
+                "calibration": {
+                    "adc_offset_counts": (
+                        session.settings.piezo.adc_offset_counts
+                        if session is not None
+                        else -2.21
+                    ),
+                    "adc_gain_counts_per_v": (
+                        session.settings.piezo.adc_gain_counts_per_v
+                        if session is not None
+                        else 795.95
+                    ),
+                },
+                "expected_rate_hz": (
+                    session.settings.piezo.expected_rate_hz
+                    if session is not None
+                    else 1000
+                ),
+                "display_voltage_range_v": (
+                    [
+                        session.settings.piezo.display_min_v,
+                        session.settings.piezo.display_max_v,
+                    ]
+                    if session is not None
+                    else [-0.1, 0.4]
+                ),
+                **dict(harp_diagnostics.get("piezo", {})),
             },
         }
         if error:

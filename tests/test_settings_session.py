@@ -9,6 +9,7 @@ from two_camera.settings import (
     CameraSettings,
     DO2_MODE_MARKERS,
     DO2_MODE_SINGLE,
+    PiezoSettings,
     RecorderSettings,
     load_settings,
     save_settings,
@@ -24,6 +25,11 @@ def test_defaults_match_validated_rig_configuration():
     assert settings.do2_interval_s == 10.0
     assert settings.do2_single_delay_s == 30.0
     assert settings.do2_single_width_s == 15.0
+    assert settings.piezo.enabled is True
+    assert settings.piezo.channel == 0
+    assert settings.piezo.expected_rate_hz == 1000
+    assert settings.piezo.adc_offset_counts == -2.21
+    assert settings.piezo.adc_gain_counts_per_v == 795.95
     assert (cam0.serial, cam0.frame_rate_hz, cam0.exposure_us, cam0.roi) == (
         "20276339",
         200,
@@ -77,6 +83,7 @@ def test_settings_round_trip(tmp_path):
         do2_mode=DO2_MODE_SINGLE,
         do2_single_delay_s=20.5,
         do2_single_width_s=7.25,
+        piezo=dataclasses.replace(RecorderSettings().piezo, enabled=False),
     )
     save_settings(settings, target)
     loaded = load_settings(target)
@@ -91,6 +98,7 @@ def test_legacy_settings_receive_do2_defaults(tmp_path):
     legacy.pop("do2_mode")
     legacy.pop("do2_single_delay_s")
     legacy.pop("do2_single_width_s")
+    legacy.pop("piezo")
     target.write_text(json.dumps(legacy), encoding="utf-8")
 
     loaded = load_settings(target)
@@ -100,6 +108,23 @@ def test_legacy_settings_receive_do2_defaults(tmp_path):
     assert loaded.do2_mode == DO2_MODE_MARKERS
     assert loaded.do2_single_delay_s == 30.0
     assert loaded.do2_single_width_s == 15.0
+    assert loaded.piezo == PiezoSettings()
+
+
+def test_piezo_only_is_valid_and_all_unselected_is_rejected():
+    base = RecorderSettings()
+    disabled_cameras = tuple(
+        dataclasses.replace(camera, enabled=False)
+        for camera in base.cameras
+    )
+    piezo_only = dataclasses.replace(base, cameras=disabled_cameras)
+    none_selected = dataclasses.replace(
+        piezo_only,
+        piezo=dataclasses.replace(base.piezo, enabled=False),
+    )
+
+    assert piezo_only.validate() == []
+    assert any("Camera 0, Camera 1, or Piezo" in error for error in none_selected.validate())
 
 
 def test_do2_settings_validation():
@@ -154,6 +179,7 @@ def test_session_paths_use_subject_and_logical_channel(tmp_path):
     assert session.video_timestamps_path(1).name == "VideoTimestamps_cam1.csv"
     assert session.camera_pulses_path(1).name == "CameraPulses_cam1.csv"
     assert session.do2_pulses_path().name == "DO2Pulses.csv"
+    assert session.piezo_trace_path().name == "PiezoTrace.csv"
     saved = json.loads(
         (session.folder / "recording_settings.json").read_text()
     )

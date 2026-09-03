@@ -55,10 +55,20 @@ class FakeCapture:
 class FakeHarp:
     instances = []
 
-    def __init__(self, port, channels, session):
+    def __init__(
+        self,
+        port,
+        channels,
+        session,
+        *,
+        piezo=None,
+        camera_events=True,
+    ):
         self.port = port
         self.channels = set(channels)
         self.session = session
+        self.piezo = piezo
+        self.camera_events = camera_events
         self.calls = []
         self.parser_errors = 0
         self.reader_error = ""
@@ -112,6 +122,26 @@ class FakeHarp:
     def close(self):
         self.calls.append("close")
 
+    def piezo_snapshot(self):
+        return {
+            "enabled": bool(self.piezo and self.piezo.enabled),
+            "sample_count": 0,
+            "effective_rate_hz": 0.0,
+            "last_voltage_v": None,
+            "times": (),
+            "volts": (),
+            "error": "",
+        }
+
+    def run_test_do2_pulse(self, *, width_s, stop_event):
+        self.calls.append(("do2_test", width_s))
+        return {
+            "requested_width_s": width_s,
+            "actual_width_s": width_s,
+            "completed": not stop_event.is_set(),
+            "cancelled_before_start": stop_event.is_set(),
+        }
+
     @property
     def diagnostics(self):
         return {
@@ -132,6 +162,18 @@ class FakeHarp:
             "do2_active": False,
             "do2_mode": self.do2_mode,
             "do2_single_status": self.do2_single_status,
+            "piezo": {
+                "enabled": bool(self.piezo and self.piezo.enabled),
+                "sample_count": 0,
+                "effective_rate_hz": 0.0,
+                "first_elapsed_s": None,
+                "last_elapsed_s": None,
+                "minimum_v": None,
+                "maximum_v": None,
+                "gap_count_over_2ms": 0,
+                "maximum_gap_ms": 0.0,
+                "error": "",
+            },
         }
 
 
@@ -194,6 +236,134 @@ def test_do2_test_pulse_runs_without_starting_camera_or_recording(tmp_path):
     assert tester.width_s == 0.25
     assert FakeCapture.instances == []
     assert FakeHarp.instances == []
+    assert controller.shutdown()
+
+
+def test_preview_source_combinations_and_shared_do2_test(tmp_path):
+    base = make_settings(tmp_path)
+    no_cameras = tuple(
+        dataclasses.replace(camera, enabled=False)
+        for camera in base.cameras
+    )
+
+    FakeCapture.instances.clear()
+    FakeHarp.instances.clear()
+    FakeDO2Tester.instances.clear()
+    piezo_only = dataclasses.replace(base, cameras=no_cameras)
+    controller = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=FakeHarp,
+        do2_test_factory=FakeDO2Tester,
+    )
+    assert controller.start_preview(piezo_only)
+    wait_state(controller, ControllerState.PREVIEWING)
+    assert FakeCapture.instances == []
+    harp = FakeHarp.instances[-1]
+    assert harp.camera_events is False
+    assert harp.piezo.enabled is True
+
+    assert controller.test_do2_pulse("COM5", 0.01)
+    wait_state(controller, ControllerState.PREVIEWING)
+    assert ("do2_test", 0.01) in harp.calls
+    assert FakeDO2Tester.instances == []
+    assert controller.stop_preview()
+    wait_state(controller, ControllerState.IDLE)
+    assert controller.shutdown()
+
+    FakeCapture.instances.clear()
+    FakeHarp.instances.clear()
+    camera_only = dataclasses.replace(
+        base,
+        piezo=dataclasses.replace(base.piezo, enabled=False),
+    )
+    controller = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=FakeHarp,
+    )
+    assert controller.start_preview(camera_only)
+    wait_state(controller, ControllerState.PREVIEWING)
+    assert len(FakeCapture.instances) == 1
+    assert FakeHarp.instances == []
+    assert controller.shutdown()
+
+
+def test_piezo_only_recording_skips_camera_capture_and_trigger_calls(tmp_path):
+    base = make_settings(tmp_path)
+    settings = dataclasses.replace(
+        base,
+        cameras=tuple(
+            dataclasses.replace(camera, enabled=False)
+            for camera in base.cameras
+        ),
+    )
+    FakeCapture.instances.clear()
+    FakeHarp.instances.clear()
+    controller = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=FakeHarp,
+        session_factory=RecordingSession,
+    )
+
+    assert controller.start_recording(settings)
+    wait_state(controller, ControllerState.RECORDING)
+    harp = FakeHarp.instances[-1]
+    assert FakeCapture.instances == []
+    assert harp.channels == set()
+    assert harp.camera_events is False
+    assert not any(
+        call == "stop"
+        or call == "start"
+        or (isinstance(call, tuple) and call[0] == "set")
+        for call in harp.calls
+    )
+    assert controller.stop_recording()
+    wait_state(controller, ControllerState.IDLE)
+    assert controller.shutdown()
+
+    summary_path = next(tmp_path.rglob("recording_summary.json"))
+    summary = json.loads(summary_path.read_text())
+    assert summary["cameras"] == {}
+    assert summary["piezo"]["selected"] is True
+
+
+def test_mixed_preview_keeps_cameras_when_piezo_open_fails(tmp_path):
+    class PreviewFailHarp(FakeHarp):
+        def open(self, *, t0):
+            raise RuntimeError("piezo port unavailable")
+
+    FakeCapture.instances.clear()
+    controller = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=PreviewFailHarp,
+    )
+    assert controller.start_preview(make_settings(tmp_path))
+    wait_state(controller, ControllerState.PREVIEWING)
+    assert FakeCapture.instances[-1].started
+    assert controller.piezo_snapshot()["enabled"] is False
+    assert controller.shutdown()
+
+
+def test_piezo_only_preview_failure_returns_idle(tmp_path):
+    class PreviewFailHarp(FakeHarp):
+        def open(self, *, t0):
+            raise RuntimeError("piezo port unavailable")
+
+    base = make_settings(tmp_path)
+    settings = dataclasses.replace(
+        base,
+        cameras=tuple(
+            dataclasses.replace(camera, enabled=False)
+            for camera in base.cameras
+        ),
+    )
+    FakeCapture.instances.clear()
+    controller = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=PreviewFailHarp,
+    )
+    assert controller.start_preview(settings)
+    wait_state(controller, ControllerState.IDLE)
+    assert FakeCapture.instances == []
     assert controller.shutdown()
 
 

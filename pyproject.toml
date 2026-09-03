@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "two-camera"
 version = "0.1.0"
-description = "Standalone dual-FLIR recorder using Harp Behavior camera triggers"
+description = "Standalone dual-FLIR and Harp Piezo recorder"
 requires-python = ">=3.10"
 
 [project.scripts]
@@ -18,4 +18,3 @@ exclude = ["tests*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra -q"
-

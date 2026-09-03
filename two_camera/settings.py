@@ -65,6 +65,43 @@ class CameraSettings:
         return errors
 
 
+@dataclasses.dataclass(frozen=True)
+class PiezoSettings:
+    """Validated calibration and display settings for Harp AnalogInput0."""
+
+    enabled: bool = True
+    channel: int = 0
+    expected_rate_hz: int = 1000
+    adc_offset_counts: float = -2.21
+    adc_gain_counts_per_v: float = 795.95
+    trace_window_s: float = 10.0
+    threshold_v: float = 0.1
+    display_min_v: float = -0.1
+    display_max_v: float = 0.4
+
+    def validate(self) -> list[str]:
+        errors: list[str] = []
+        if self.channel != 0:
+            errors.append("Piezo channel must be Harp AnalogInput0 (channel 0).")
+        if self.expected_rate_hz <= 0:
+            errors.append("Piezo expected sample rate must be positive.")
+        if (
+            not math.isfinite(self.adc_offset_counts)
+            or not math.isfinite(self.adc_gain_counts_per_v)
+            or self.adc_gain_counts_per_v <= 0
+        ):
+            errors.append("Piezo ADC calibration values are invalid.")
+        if not math.isfinite(self.trace_window_s) or self.trace_window_s <= 0:
+            errors.append("Piezo trace window must be positive.")
+        if (
+            not math.isfinite(self.display_min_v)
+            or not math.isfinite(self.display_max_v)
+            or self.display_min_v >= self.display_max_v
+        ):
+            errors.append("Piezo display range is invalid.")
+        return errors
+
+
 def default_cameras() -> tuple[CameraSettings, CameraSettings]:
     return (
         CameraSettings(
@@ -102,6 +139,7 @@ class RecorderSettings:
     do2_single_width_s: float = 15.0
     camera_codec: str = "FMP4"
     pixel_format: str = "Mono8"
+    piezo: PiezoSettings = dataclasses.field(default_factory=PiezoSettings)
     cameras: tuple[CameraSettings, ...] = dataclasses.field(default_factory=default_cameras)
 
     @property
@@ -111,14 +149,15 @@ class RecorderSettings:
     def validate(self, *, for_recording: bool = True) -> list[str]:
         errors: list[str] = []
         selected = self.selected_cameras
-        if not selected:
-            errors.append("Select Camera 0, Camera 1, or both.")
+        if not selected and not self.piezo.enabled:
+            errors.append("Select Camera 0, Camera 1, or Piezo.")
         channels = [camera.channel for camera in self.cameras]
         if len(channels) != len(set(channels)):
             errors.append("Camera channel numbers must be unique.")
         for camera in self.cameras:
             errors.extend(camera.validate())
-        if len(self.camera_codec) != 4:
+        errors.extend(self.piezo.validate())
+        if selected and len(self.camera_codec) != 4:
             errors.append("The video codec must contain exactly four characters.")
         if self.duration_s < 0:
             errors.append("Automatic recording duration cannot be negative.")
@@ -179,6 +218,8 @@ class RecorderSettings:
                 errors.append("Session name is required.")
             if not self.behavior_port.strip():
                 errors.append("The Harp Behavior COM port is required.")
+        elif self.piezo.enabled and not self.behavior_port.strip():
+            errors.append("Piezo Preview requires the Harp Behavior COM port.")
         return errors
 
     def as_dict(self) -> dict[str, Any]:
@@ -187,6 +228,56 @@ class RecorderSettings:
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "RecorderSettings":
         base = cls()
+        piezo_value = value.get("piezo", {})
+        if not isinstance(piezo_value, dict):
+            piezo_value = {}
+        try:
+            piezo = PiezoSettings(
+                enabled=bool(
+                    piezo_value.get("enabled", base.piezo.enabled)
+                ),
+                channel=int(
+                    piezo_value.get("channel", base.piezo.channel)
+                ),
+                expected_rate_hz=int(
+                    piezo_value.get(
+                        "expected_rate_hz", base.piezo.expected_rate_hz
+                    )
+                ),
+                adc_offset_counts=float(
+                    piezo_value.get(
+                        "adc_offset_counts", base.piezo.adc_offset_counts
+                    )
+                ),
+                adc_gain_counts_per_v=float(
+                    piezo_value.get(
+                        "adc_gain_counts_per_v",
+                        base.piezo.adc_gain_counts_per_v,
+                    )
+                ),
+                trace_window_s=float(
+                    piezo_value.get(
+                        "trace_window_s", base.piezo.trace_window_s
+                    )
+                ),
+                threshold_v=float(
+                    piezo_value.get(
+                        "threshold_v", base.piezo.threshold_v
+                    )
+                ),
+                display_min_v=float(
+                    piezo_value.get(
+                        "display_min_v", base.piezo.display_min_v
+                    )
+                ),
+                display_max_v=float(
+                    piezo_value.get(
+                        "display_max_v", base.piezo.display_max_v
+                    )
+                ),
+            )
+        except (TypeError, ValueError):
+            piezo = base.piezo
         camera_values = value.get("cameras", ())
         cameras: list[CameraSettings] = []
         if isinstance(camera_values, Iterable) and not isinstance(
@@ -244,6 +335,7 @@ class RecorderSettings:
             ),
             camera_codec=str(value.get("camera_codec", base.camera_codec)),
             pixel_format=str(value.get("pixel_format", base.pixel_format)),
+            piezo=piezo,
             cameras=tuple(sorted(cameras, key=lambda camera: camera.channel)),
         )
 
@@ -252,6 +344,11 @@ def config_path() -> pathlib.Path:
     base = os.environ.get("LOCALAPPDATA")
     root = pathlib.Path(base) if base else pathlib.Path.home() / ".config"
     return root / "two_camera" / "settings.json"
+
+
+def layout_path() -> pathlib.Path:
+    """Return the versioned GUI-layout file beside the saved settings."""
+    return config_path().with_name("layout.json")
 
 
 def load_settings(path: pathlib.Path | None = None) -> RecorderSettings:

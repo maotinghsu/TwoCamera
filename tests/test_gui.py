@@ -52,12 +52,117 @@ def test_main_window_contains_setup_preview_and_recording_controls(tmp_path):
     assert not window._do2_single_delay.isEnabled()
     assert window._do2_single_delay.value() == 30.0
     assert window._do2_single_width.value() == 15.0
+    assert window._piezo_box.isChecked()
+    assert window._top_splitter.count() == 3
+    assert window._preview_splitter.count() == 2
+    assert window._main_splitter.count() == 2
+    assert window._top_splitter.handleWidth() == 8
+    assert window._preview_splitter.handleWidth() == 8
+    assert window._main_splitter.handleWidth() == 8
     collected = window._collect_settings()
     assert collected.do2_mode == DO2_MODE_MARKERS
     assert collected.do2_pulse_width_ms == 100
     assert collected.do2_interval_s == 10.0
+    assert collected.piezo.enabled is True
     assert len([widget for widget in app.topLevelWidgets() if widget.isVisible()]) == 1
 
+    window.close()
+    app.processEvents()
+
+
+def test_piezo_selection_and_splitter_layout_persist(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    settings = dataclasses.replace(
+        RecorderSettings(),
+        data_root=str(tmp_path),
+    )
+    layout_file = tmp_path / "layout.json"
+    settings_file = tmp_path / "settings.json"
+    controller = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=FakeHarp,
+    )
+    window = MainWindow(
+        controller=controller,
+        initial_settings=settings,
+        settings_path=settings_file,
+        layout_path_override=layout_file,
+    )
+    window.resize(1200, 800)
+    window.show()
+    app.processEvents()
+    window._piezo_box.setChecked(False)
+    assert window._collect_settings().piezo.enabled is False
+    window._top_splitter.setSizes([250, 500, 390])
+    window._preview_splitter.setSizes([430, 710])
+    window._main_splitter.setSizes([310, 350])
+    app.processEvents()
+    expected = {
+        "upper": window._top_splitter.sizes(),
+        "previews": window._preview_splitter.sizes(),
+        "main": window._main_splitter.sizes(),
+    }
+    window._save_layout()
+    payload = json.loads(layout_file.read_text())
+    assert payload["version"] == MainWindow.LAYOUT_VERSION
+    window.close()
+    app.processEvents()
+
+    controller2 = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=FakeHarp,
+    )
+    window2 = MainWindow(
+        controller=controller2,
+        initial_settings=settings,
+        settings_path=settings_file,
+        layout_path_override=layout_file,
+    )
+    window2.show()
+    app.processEvents()
+    for actual, wanted in (
+        (window2._top_splitter.sizes(), expected["upper"]),
+        (window2._preview_splitter.sizes(), expected["previews"]),
+        (window2._main_splitter.sizes(), expected["main"]),
+    ):
+        assert len(actual) == len(wanted)
+        actual_total = sum(actual)
+        wanted_total = sum(wanted)
+        assert all(
+            abs(a / actual_total - b / wanted_total) <= 0.08
+            for a, b in zip(actual, wanted)
+        )
+
+    available = app.primaryScreen().availableGeometry()
+    recovered = MainWindow._clamp_window_rect(
+        available.translated(100_000, 100_000)
+    )
+    assert available.contains(recovered)
+    window2.close()
+    app.processEvents()
+
+
+def test_corrupt_layout_uses_balanced_defaults(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    layout_file = tmp_path / "layout.json"
+    layout_file.write_text("{not valid json", encoding="utf-8")
+    controller = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=FakeHarp,
+    )
+    window = MainWindow(
+        controller=controller,
+        initial_settings=RecorderSettings(),
+        settings_path=tmp_path / "settings.json",
+        layout_path_override=layout_file,
+    )
+    window.show()
+    app.processEvents()
+
+    upper = window._top_splitter.sizes()
+    assert len(upper) == 3
+    assert all(size > 0 for size in upper)
+    assert max(upper) / min(upper) < 2.0
     window.close()
     app.processEvents()
 

@@ -6,6 +6,8 @@ import struct
 import threading
 import time
 
+import pytest
+
 from two_camera.harp import (
     MSG_EVENT,
     MSG_WRITE,
@@ -21,7 +23,7 @@ from two_camera.harp import (
     build_harp_message,
 )
 from two_camera.session import RecordingSession
-from two_camera.settings import RecorderSettings
+from two_camera.settings import PiezoSettings, RecorderSettings
 
 
 class FakeSerial:
@@ -79,6 +81,23 @@ def timestamped_camera_event(channel: int, seconds: int, fraction: int = 0):
         bytes([int(address), 0xFF, payload_type])
         + struct.pack("<IH", seconds, fraction)
         + b"\x01"
+    )
+    length = len(trailing) + 1
+    body = bytes([MSG_EVENT, length]) + trailing
+    return body + bytes([sum(body) & 0xFF])
+
+
+def timestamped_analog_event(
+    seconds: int,
+    fraction: int,
+    values: tuple[int, ...] = (0, 0, 0),
+):
+    payload_type = int(PayloadType.S16) | 0x10
+    payload = struct.pack("<" + "h" * len(values), *values)
+    trailing = (
+        bytes([int(Reg.ANALOG_DATA), 0xFF, payload_type])
+        + struct.pack("<IH", seconds, fraction)
+        + payload
     )
     length = len(trailing) + 1
     body = bytes([MSG_EVENT, length]) + trailing
@@ -278,9 +297,159 @@ def test_open_enables_selected_events_active_keepalive_and_standby(tmp_path):
         if frame[2] == int(Reg.OPERATION_CONTROL)
     ]
     assert event_writes[0][5] == int(CameraEvents.CAMERA1)
+    assert event_writes[-1][5] == 0
     assert operation_writes[0][5] == OP_MODE_ACTIVE
     assert operation_writes[-1][5] == OP_MODE_STANDBY
-    assert event_writes[-1][5] == 0
+
+
+def test_piezo_event_mask_calibration_timestamps_and_csv(tmp_path):
+    fake = FakeSerial()
+    session = make_session(tmp_path, channels=(0,))
+    piezo = PiezoSettings(enabled=True)
+    controller = HarpCameraController(
+        "COM5",
+        {0},
+        session,
+        piezo=piezo,
+        serial_factory=lambda *args, **kwargs: fake,
+    )
+    controller.open(t0=time.perf_counter())
+    event_enable = next(
+        frame
+        for frame in fake.writes
+        if frame[2] == int(Reg.EVENT_ENABLE) and frame[5] != 0
+    )
+    assert event_enable[5] == int(
+        CameraEvents.CAMERA0 | CameraEvents.ANALOG_DATA
+    )
+
+    fake.push(timestamped_analog_event(12, 0, (100, -2, 7)))
+    fake.push(timestamped_analog_event(12, 31, (101, -2, 7)))
+    fake.push(timestamped_analog_event(12, 125, (102, -2, 7)))
+    wait_until(lambda: controller.diagnostics["piezo"]["sample_count"] == 3)
+    snapshot = controller.piezo_snapshot()
+    diagnostics = controller.diagnostics["piezo"]
+    controller.close()
+
+    assert snapshot["sample_count"] == 3
+    assert snapshot["last_voltage_v"] == pytest.approx(
+        (102 - (-2.21)) / 795.95
+    )
+    assert snapshot["times"][1] - snapshot["times"][0] == pytest.approx(
+        31 * 32e-6
+    )
+    assert diagnostics["gap_count_over_2ms"] == 1
+    assert diagnostics["maximum_gap_ms"] == pytest.approx(94 * 0.032)
+    rows = list(csv.DictReader(session.piezo_trace_path().open()))
+    assert len(rows) == 3
+    assert list(rows[0]) == ["harp_elapsed_s", "voltage_v"]
+    assert float(rows[0]["voltage_v"]) == pytest.approx(
+        (100 - (-2.21)) / 795.95, abs=1e-6
+    )
+
+
+def test_piezo_only_stream_never_touches_camera_registers(tmp_path):
+    fake = FakeSerial()
+    session = make_session(tmp_path, channels=())
+    controller = HarpCameraController(
+        "COM5",
+        set(),
+        session,
+        piezo=PiezoSettings(enabled=True),
+        camera_events=False,
+        serial_factory=lambda *args, **kwargs: fake,
+    )
+    controller.open(t0=time.perf_counter())
+    fake.push(timestamped_analog_event(5, 0, (0, 0)))
+    wait_until(lambda: controller.diagnostics["piezo"]["sample_count"] == 1)
+    controller.close()
+
+    addresses = [frame[2] for frame in fake.writes]
+    assert int(Reg.START_CAMERAS) not in addresses
+    assert int(Reg.STOP_CAMERAS) not in addresses
+    assert int(Reg.CAMERA0_FREQUENCY) not in addresses
+    assert int(Reg.CAMERA1_FREQUENCY) not in addresses
+    assert session.piezo_trace_path().exists()
+
+
+def test_shared_preview_do2_pulse_does_not_reset_piezo_stream():
+    fake = FakeSerial()
+    controller = HarpCameraController(
+        "COM5",
+        set(),
+        None,
+        piezo=PiezoSettings(enabled=True),
+        camera_events=False,
+        serial_factory=lambda *args, **kwargs: fake,
+    )
+    controller.open(t0=time.perf_counter())
+    fake.push(timestamped_analog_event(3, 0, (10, 0, 0)))
+    wait_until(lambda: controller.diagnostics["piezo"]["sample_count"] == 1)
+    resets_before = fake.reset_count
+
+    result = controller.run_test_do2_pulse(
+        width_s=0.003, stop_event=threading.Event()
+    )
+    fake.push(timestamped_analog_event(3, 31, (11, 0, 0)))
+    wait_until(lambda: controller.diagnostics["piezo"]["sample_count"] == 2)
+    controller.close()
+
+    assert result["completed"] is True
+    assert fake.reset_count == resets_before
+
+
+def test_piezo_runtime_csv_failure_stops_saving_but_keeps_streaming(tmp_path):
+    class FailingWriter:
+        def writerow(self, row):
+            raise OSError("piezo disk full")
+
+    fake = FakeSerial()
+    session = make_session(tmp_path, channels=())
+    controller = HarpCameraController(
+        "COM5",
+        set(),
+        session,
+        piezo=PiezoSettings(enabled=True),
+        camera_events=False,
+        serial_factory=lambda *args, **kwargs: fake,
+    )
+    controller.open(t0=time.perf_counter())
+    controller._piezo_writer = FailingWriter()
+    fake.push(timestamped_analog_event(7, 0, (20, 0, 0)))
+    fake.push(timestamped_analog_event(7, 31, (21, 0, 0)))
+    wait_until(lambda: controller.diagnostics["piezo"]["sample_count"] == 2)
+    diagnostics = controller.diagnostics
+    controller.close()
+
+    assert diagnostics["piezo"]["sample_count"] == 2
+    assert "disk full" in diagnostics["piezo"]["error"]
+
+
+def test_piezo_buffer_is_bounded_and_corrupt_stream_recovers():
+    controller = HarpCameraController(
+        "COM5",
+        set(),
+        None,
+        piezo=PiezoSettings(enabled=True),
+        camera_events=False,
+    )
+    controller._t0 = time.perf_counter()
+    first = timestamped_analog_event(1, 0, (0, 0, 0))
+    remainder = controller._consume_frames(b"\x99\x88" + first)
+    assert remainder == b""
+    for index in range(1, 10_025):
+        seconds, tick = divmod(index * 31, 31_250)
+        controller._handle_frame(
+            timestamped_analog_event(
+                1 + seconds, tick, (index % 30_000, 0, 0)
+            )
+        )
+
+    snapshot = controller.piezo_snapshot()
+    assert controller.parser_errors >= 2
+    assert snapshot["sample_count"] == 10_025
+    assert len(snapshot["times"]) == 10_000
+    assert len(snapshot["volts"]) == 10_000
 
 
 def test_fragmented_corrupt_stream_resynchronizes_and_logs_pulses(tmp_path):
