@@ -14,9 +14,7 @@ from typing import Any, Iterable
 log = logging.getLogger(__name__)
 
 DEFAULT_DATA_ROOT = r"C:\Users\sippylab\Desktop\Data\Videos"
-DO2_MODE_MARKERS = "markers"
 DO2_MODE_SINGLE = "single"
-DO2_MODES = (DO2_MODE_MARKERS, DO2_MODE_SINGLE)
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -132,9 +130,10 @@ class RecorderSettings:
     session_name: str = "Video"
     behavior_port: str = "COM5"
     duration_s: int = 0
-    do2_mode: str = DO2_MODE_MARKERS
-    do2_pulse_width_ms: int = 100
-    do2_interval_s: float = 10.0
+    do2_enabled: bool = False
+    do3_enabled: bool = True
+    do3_pulse_width_ms: int = 100
+    do3_interval_s: float = 10.0
     do2_single_delay_s: float = 30.0
     do2_single_width_s: float = 15.0
     camera_codec: str = "FMP4"
@@ -161,54 +160,28 @@ class RecorderSettings:
             errors.append("The video codec must contain exactly four characters.")
         if self.duration_s < 0:
             errors.append("Automatic recording duration cannot be negative.")
-        if self.do2_mode not in DO2_MODES:
-            errors.append("DO2 mode must be Recording Markers or Single Pulse.")
-        elif self.do2_mode == DO2_MODE_MARKERS:
-            width_ms = int(self.do2_pulse_width_ms)
-            interval_s = float(self.do2_interval_s)
-            if not 1 <= width_ms <= 60_000:
-                errors.append(
-                    "DO2 marker width must be between 1 and 60,000 ms."
-                )
-            if (
-                not math.isfinite(interval_s)
-                or not 0.1 <= interval_s <= 86_400
-            ):
-                errors.append(
-                    "DO2 marker interval must be between 0.1 and 86,400 "
-                    "seconds."
-                )
+        if self.do3_enabled:
+            width_ms = self.do3_pulse_width_ms
+            interval_s = self.do3_interval_s
+            if not math.isfinite(width_ms) or not 1 <= width_ms <= 60_000:
+                errors.append("DO3 marker width must be between 1 and 60,000 ms.")
+            if not math.isfinite(interval_s) or not 0.1 <= interval_s <= 86_400:
+                errors.append("DO3 marker interval must be between 0.1 and 86,400 seconds.")
             elif interval_s <= width_ms / 1000.0:
-                errors.append(
-                    "DO2 marker interval must exceed the marker width."
-                )
+                errors.append("DO3 marker interval must exceed the marker width.")
+            if 0 < self.duration_s < 2.0 * width_ms / 1000.0:
+                errors.append("Automatic recording duration must be at least two DO3 marker widths.")
+        if self.do2_enabled:
             if (
-                self.duration_s > 0
-                and self.duration_s < 2.0 * width_ms / 1000.0
+                not math.isfinite(self.do2_single_delay_s)
+                or not 0.0 <= self.do2_single_delay_s <= 86_400.0
             ):
-                errors.append(
-                    "Automatic recording duration must be at least two DO2 "
-                    "marker widths."
-                )
-        elif self.do2_mode == DO2_MODE_SINGLE:
-            delay_s = float(self.do2_single_delay_s)
-            width_s = float(self.do2_single_width_s)
+                errors.append("DO2 syringe delay must be between 0 and 86,400 seconds.")
             if (
-                not math.isfinite(delay_s)
-                or not 0.0 <= delay_s <= 86_400.0
+                not math.isfinite(self.do2_single_width_s)
+                or not 0.001 <= self.do2_single_width_s <= 86_400.0
             ):
-                errors.append(
-                    "DO2 single-pulse delay must be between 0 and 86,400 "
-                    "seconds."
-                )
-            if (
-                not math.isfinite(width_s)
-                or not 0.001 <= width_s <= 86_400.0
-            ):
-                errors.append(
-                    "DO2 single-pulse width must be between 0.001 and "
-                    "86,400 seconds."
-                )
+                errors.append("DO2 syringe width must be between 0.001 and 86,400 seconds.")
         if for_recording:
             if not self.data_root.strip():
                 errors.append("Data root is required.")
@@ -315,18 +288,16 @@ class RecorderSettings:
             session_name=str(value.get("session_name", base.session_name)),
             behavior_port=str(value.get("behavior_port", base.behavior_port)),
             duration_s=int(value.get("duration_s", base.duration_s) or 0),
-            do2_mode=str(value.get("do2_mode", base.do2_mode)),
-            do2_pulse_width_ms=int(
-                value.get(
-                    "do2_pulse_width_ms",
-                    base.do2_pulse_width_ms,
-                )
-                or base.do2_pulse_width_ms
-            ),
-            do2_interval_s=float(
-                value.get("do2_interval_s", base.do2_interval_s)
-                or base.do2_interval_s
-            ),
+            do2_enabled=bool(value.get(
+                "do2_enabled", value.get("do2_mode") == DO2_MODE_SINGLE
+            )),
+            do3_enabled=bool(value.get("do3_enabled", True)),
+            do3_pulse_width_ms=int(value.get(
+                "do3_pulse_width_ms", value.get("do2_pulse_width_ms", 100)
+            )),
+            do3_interval_s=float(value.get(
+                "do3_interval_s", value.get("do2_interval_s", 10.0)
+            )),
             do2_single_delay_s=float(
                 value.get("do2_single_delay_s", base.do2_single_delay_s)
             ),

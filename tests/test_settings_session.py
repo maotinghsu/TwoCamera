@@ -7,8 +7,6 @@ import json
 from two_camera.session import RecordingSession
 from two_camera.settings import (
     CameraSettings,
-    DO2_MODE_MARKERS,
-    DO2_MODE_SINGLE,
     PiezoSettings,
     RecorderSettings,
     load_settings,
@@ -20,9 +18,10 @@ def test_defaults_match_validated_rig_configuration():
     settings = RecorderSettings()
     cam0, cam1 = settings.cameras
     assert settings.behavior_port == "COM5"
-    assert settings.do2_mode == DO2_MODE_MARKERS
-    assert settings.do2_pulse_width_ms == 100
-    assert settings.do2_interval_s == 10.0
+    assert settings.do2_enabled is False
+    assert settings.do3_enabled is True
+    assert settings.do3_pulse_width_ms == 100
+    assert settings.do3_interval_s == 10.0
     assert settings.do2_single_delay_s == 30.0
     assert settings.do2_single_width_s == 15.0
     assert settings.piezo.enabled is True
@@ -78,9 +77,9 @@ def test_settings_round_trip(tmp_path):
         subject_id="Subject 1",
         session_name="Face and body",
         duration_s=12,
-        do2_pulse_width_ms=250,
-        do2_interval_s=12.5,
-        do2_mode=DO2_MODE_SINGLE,
+        do3_pulse_width_ms=250,
+        do3_interval_s=12.5,
+        do2_enabled=True,
         do2_single_delay_s=20.5,
         do2_single_width_s=7.25,
         piezo=dataclasses.replace(RecorderSettings().piezo, enabled=False),
@@ -90,25 +89,32 @@ def test_settings_round_trip(tmp_path):
     assert loaded == settings
 
 
-def test_legacy_settings_receive_do2_defaults(tmp_path):
+def test_legacy_settings_migrate_to_independent_outputs(tmp_path):
     target = tmp_path / "settings.json"
-    legacy = RecorderSettings().as_dict()
-    legacy.pop("do2_pulse_width_ms")
-    legacy.pop("do2_interval_s")
-    legacy.pop("do2_mode")
-    legacy.pop("do2_single_delay_s")
-    legacy.pop("do2_single_width_s")
-    legacy.pop("piezo")
-    target.write_text(json.dumps(legacy), encoding="utf-8")
-
-    loaded = load_settings(target)
-
-    assert loaded.do2_pulse_width_ms == 100
-    assert loaded.do2_interval_s == 10.0
-    assert loaded.do2_mode == DO2_MODE_MARKERS
-    assert loaded.do2_single_delay_s == 30.0
-    assert loaded.do2_single_width_s == 15.0
-    assert loaded.piezo == PiezoSettings()
+    for mode in ("markers", "single"):
+        legacy = {
+            "do2_mode": mode,
+            "do2_pulse_width_ms": 250,
+            "do2_interval_s": 12.5,
+            "do2_single_delay_s": 7.5,
+            "do2_single_width_s": 2.5,
+        }
+        target.write_text(json.dumps(legacy), encoding="utf-8")
+        loaded = load_settings(target)
+        assert loaded.do2_enabled == (mode == "single")
+        assert loaded.do3_enabled
+        assert loaded.do3_pulse_width_ms == 250
+        assert loaded.do3_interval_s == 12.5
+        assert loaded.do2_single_delay_s == 7.5
+        assert loaded.piezo == PiezoSettings()
+        explicit = RecorderSettings.from_dict({
+            **legacy, "do2_enabled": False, "do3_enabled": False,
+            "do3_pulse_width_ms": 80, "do3_interval_s": 5.0,
+        })
+        assert not explicit.do2_enabled and not explicit.do3_enabled
+        assert explicit.do3_pulse_width_ms == 80
+        assert explicit.do3_interval_s == 5.0
+        assert "do2_mode" not in explicit.as_dict()
 
 
 def test_piezo_only_is_valid_and_all_unselected_is_rejected():
@@ -127,40 +133,26 @@ def test_piezo_only_is_valid_and_all_unselected_is_rejected():
     assert any("Camera 0, Camera 1, or Piezo" in error for error in none_selected.validate())
 
 
-def test_do2_settings_validation():
+def test_output_settings_validate_only_selected_channels():
     base = RecorderSettings()
-    too_wide = dataclasses.replace(base, do2_pulse_width_ms=60_001)
-    overlap = dataclasses.replace(
-        base,
-        do2_pulse_width_ms=200,
-        do2_interval_s=0.2,
-    )
-    too_short = dataclasses.replace(
-        base,
-        duration_s=1,
-        do2_pulse_width_ms=600,
-    )
-
-    assert any("width" in error for error in too_wide.validate())
-    assert any("exceed" in error for error in overlap.validate())
-    assert any("two DO2" in error for error in too_short.validate())
-
-    single = dataclasses.replace(
-        base,
-        do2_mode=DO2_MODE_SINGLE,
-        do2_single_delay_s=30.0,
-        do2_single_width_s=15.0,
-        # Inactive marker values must not block single-pulse recording.
-        do2_pulse_width_ms=60_001,
-        do2_interval_s=0.1,
-    )
-    bad_delay = dataclasses.replace(single, do2_single_delay_s=-1.0)
-    bad_single_width = dataclasses.replace(
-        single, do2_single_width_s=0.0
-    )
-    assert single.validate() == []
-    assert any("delay" in error for error in bad_delay.validate())
-    assert any("single-pulse width" in error for error in bad_single_width.validate())
+    assert any("width" in e for e in dataclasses.replace(base, do3_pulse_width_ms=60_001).validate())
+    assert any("exceed" in e for e in dataclasses.replace(
+        base, do3_pulse_width_ms=200, do3_interval_s=0.2
+    ).validate())
+    assert any("two DO3" in e for e in dataclasses.replace(
+        base, duration_s=1, do3_pulse_width_ms=600
+    ).validate())
+    assert dataclasses.replace(
+        base, do2_enabled=False, do3_enabled=False,
+        do3_pulse_width_ms=0, do3_interval_s=0,
+        do2_single_width_s=0, do2_single_delay_s=-1,
+    ).validate() == []
+    assert any("syringe delay" in e for e in dataclasses.replace(
+        base, do2_enabled=True, do2_single_delay_s=-1
+    ).validate())
+    assert any("syringe width" in e for e in dataclasses.replace(
+        base, do2_enabled=True, do2_single_width_s=0
+    ).validate())
 
 
 def test_session_paths_use_subject_and_logical_channel(tmp_path):
@@ -179,6 +171,7 @@ def test_session_paths_use_subject_and_logical_channel(tmp_path):
     assert session.video_timestamps_path(1).name == "VideoTimestamps_cam1.csv"
     assert session.camera_pulses_path(1).name == "CameraPulses_cam1.csv"
     assert session.do2_pulses_path().name == "DO2Pulses.csv"
+    assert session.do3_pulses_path().name == "DO3Pulses.csv"
     assert session.piezo_trace_path().name == "PiezoTrace.csv"
     saved = json.loads(
         (session.folder / "recording_settings.json").read_text()

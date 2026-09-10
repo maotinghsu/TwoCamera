@@ -18,8 +18,6 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .controller import ControllerState, RecordingController
 from .settings import (
     CameraSettings,
-    DO2_MODE_MARKERS,
-    DO2_MODE_SINGLE,
     RecorderSettings,
     config_path,
     layout_path,
@@ -236,29 +234,26 @@ class MainWindow(QtWidgets.QMainWindow):
         duration_layout.addWidget(self._duration)
         duration_layout.addStretch(1)
 
-        self._do2_mode = QtWidgets.QComboBox()
-        self._do2_mode.addItem("Recording Markers", DO2_MODE_MARKERS)
-        self._do2_mode.addItem("Single Delayed Pulse", DO2_MODE_SINGLE)
-        initial_mode_index = self._do2_mode.findData(
-            self._initial.do2_mode
-        )
-        self._do2_mode.setCurrentIndex(max(0, initial_mode_index))
+        self._do2_enabled = QtWidgets.QCheckBox("DO2 — Syringe pulse")
+        self._do2_enabled.setChecked(self._initial.do2_enabled)
+        self._do3_enabled = QtWidgets.QCheckBox("DO3 — Recording markers")
+        self._do3_enabled.setChecked(self._initial.do3_enabled)
 
-        self._do2_width = QtWidgets.QSpinBox()
-        self._do2_width.setRange(1, 60_000)
-        self._do2_width.setSuffix(" ms")
-        self._do2_width.setValue(self._initial.do2_pulse_width_ms)
-        self._do2_width.setToolTip(
-            "Active-high Harp DO2 marker width."
+        self._do3_width = QtWidgets.QSpinBox()
+        self._do3_width.setRange(1, 60_000)
+        self._do3_width.setSuffix(" ms")
+        self._do3_width.setValue(self._initial.do3_pulse_width_ms)
+        self._do3_width.setToolTip(
+            "Active-high Harp DO3 marker width."
         )
-        self._do2_interval = QtWidgets.QDoubleSpinBox()
-        self._do2_interval.setRange(0.1, 86_400.0)
-        self._do2_interval.setDecimals(3)
-        self._do2_interval.setSingleStep(1.0)
-        self._do2_interval.setSuffix(" s")
-        self._do2_interval.setValue(self._initial.do2_interval_s)
-        self._do2_interval.setToolTip(
-            "Elapsed time between drift-free periodic DO2 markers."
+        self._do3_interval = QtWidgets.QDoubleSpinBox()
+        self._do3_interval.setRange(0.1, 86_400.0)
+        self._do3_interval.setDecimals(3)
+        self._do3_interval.setSingleStep(1.0)
+        self._do3_interval.setSuffix(" s")
+        self._do3_interval.setValue(self._initial.do3_interval_s)
+        self._do3_interval.setToolTip(
+            "Elapsed time between drift-free periodic DO3 markers."
         )
         self._do2_single_delay = QtWidgets.QDoubleSpinBox()
         self._do2_single_delay.setRange(0.0, 86_400.0)
@@ -282,22 +277,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self._do2_single_width.setToolTip(
             "Active-high width of the one delayed DO2 pulse."
         )
-        self._do2_mode.currentIndexChanged.connect(
-            self._update_do2_controls
-        )
+        self._do2_enabled.toggled.connect(self._update_output_controls)
+        self._do3_enabled.toggled.connect(self._update_output_controls)
 
         session_form.addRow("Data root", root_row)
         session_form.addRow("Subject ID", self._subject)
         session_form.addRow("Session name", self._session_name)
         session_form.addRow("Harp Behavior", self._behavior_port)
         session_form.addRow("Duration", duration_widget)
-        session_form.addRow("DO2 mode", self._do2_mode)
-        session_form.addRow("Marker width", self._do2_width)
-        session_form.addRow("Marker interval", self._do2_interval)
-        session_form.addRow("Single pulse delay", self._do2_single_delay)
-        session_form.addRow("Single pulse width", self._do2_single_width)
+        session_form.addRow(self._do2_enabled)
+        session_form.addRow("Syringe delay", self._do2_single_delay)
+        session_form.addRow("Syringe width", self._do2_single_width)
+        session_form.addRow(self._do3_enabled)
+        session_form.addRow("Marker width", self._do3_width)
+        session_form.addRow("Marker interval", self._do3_interval)
         session_form.addRow("Video format", QtWidgets.QLabel("Mono8 / FMP4 AVI"))
-        self._update_do2_controls()
+        self._update_output_controls()
         self._top_splitter.addWidget(self._session_box)
 
         self._camera_settings_box = QtWidgets.QGroupBox("Camera Settings")
@@ -411,16 +406,21 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._test_do2_button = QtWidgets.QPushButton("Test DO2 Pulse")
         self._test_do2_button.setToolTip(
-            "Send one immediate Harp DO2 pulse using the width shown for "
-            "the selected DO2 mode. Cameras are not started."
+            "Send one immediate DO2 pulse using the displayed syringe width."
         )
         self._test_do2_button.clicked.connect(self._test_do2_pulse)
+        self._test_do3_button = QtWidgets.QPushButton("Test DO3 Pulse")
+        self._test_do3_button.setToolTip(
+            "Send one immediate DO3 pulse using the displayed marker width."
+        )
+        self._test_do3_button.clicked.connect(self._test_do3_pulse)
         for button in (
             self._preview_button,
             self._stop_preview_button,
             self._record_button,
             self._stop_record_button,
             self._test_do2_button,
+            self._test_do3_button,
         ):
             button.setMinimumHeight(34)
             controls.addWidget(button)
@@ -502,9 +502,10 @@ class MainWindow(QtWidgets.QMainWindow):
             session_name=self._session_name.text().strip(),
             behavior_port=self._behavior_port.text().strip(),
             duration_s=duration,
-            do2_mode=str(self._do2_mode.currentData()),
-            do2_pulse_width_ms=self._do2_width.value(),
-            do2_interval_s=self._do2_interval.value(),
+            do2_enabled=self._do2_enabled.isChecked(),
+            do3_enabled=self._do3_enabled.isChecked(),
+            do3_pulse_width_ms=self._do3_width.value(),
+            do3_interval_s=self._do3_interval.value(),
             do2_single_delay_s=self._do2_single_delay.value(),
             do2_single_width_s=self._do2_single_width.value(),
             camera_codec="FMP4",
@@ -540,12 +541,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._piezo_metrics.setText("Not selected")
 
     @QtCore.Slot()
-    def _update_do2_controls(self) -> None:
-        marker_mode = self._do2_mode.currentData() == DO2_MODE_MARKERS
-        self._do2_width.setEnabled(marker_mode)
-        self._do2_interval.setEnabled(marker_mode)
-        self._do2_single_delay.setEnabled(not marker_mode)
-        self._do2_single_width.setEnabled(not marker_mode)
+    def _update_output_controls(self) -> None:
+        self._do3_width.setEnabled(self._do3_enabled.isChecked())
+        self._do3_interval.setEnabled(self._do3_enabled.isChecked())
+        self._do2_single_delay.setEnabled(self._do2_enabled.isChecked())
+        self._do2_single_width.setEnabled(self._do2_enabled.isChecked())
 
     def _start_preview(self) -> None:
         settings = self._collect_settings()
@@ -565,14 +565,18 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _test_do2_pulse(self) -> None:
         settings = self._collect_settings()
-        width_s = (
-            settings.do2_pulse_width_ms / 1000.0
-            if settings.do2_mode == DO2_MODE_MARKERS
-            else settings.do2_single_width_s
-        )
+        width_s = settings.do2_single_width_s
         self._error.clear()
         if self._controller.test_do2_pulse(
             settings.behavior_port, width_s
+        ):
+            save_settings(settings, self._settings_path)
+
+    def _test_do3_pulse(self) -> None:
+        settings = self._collect_settings()
+        self._error.clear()
+        if self._controller.test_do3_pulse(
+            settings.behavior_port, settings.do3_pulse_width_ms / 1000.0
         ):
             save_settings(settings, self._settings_path)
 
@@ -598,7 +602,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ControllerState.STARTING_PREVIEW,
             ControllerState.STARTING_RECORDING,
             ControllerState.STOPPING,
-            ControllerState.TESTING_DO2,
+            ControllerState.TESTING_OUTPUT,
         )
         recording = state == ControllerState.RECORDING
         previewing = state == ControllerState.PREVIEWING
@@ -613,6 +617,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._record_button.setEnabled(editable)
         self._stop_record_button.setEnabled(recording)
         self._test_do2_button.setEnabled(editable)
+        self._test_do3_button.setEnabled(editable)
 
         if recording:
             self._recording_indicator.setText("● RECORDING")
@@ -643,7 +648,7 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.Slot(str)
     def _on_error(self, message: str) -> None:
         self._error.setText(message)
-        self._status.setText("Operation failed. Hardware was released.")
+        self._status.setText("Operation failed. See the error below.")
 
     @QtCore.Slot(str)
     def _on_warning(self, message: str) -> None:
@@ -707,36 +712,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 "Video was saved, but no Harp pulse timestamps were received "
                 "for Camera " + ", Camera ".join(missing_pulses) + "."
             )
-        do2 = summary.get("do2", {})
-        if isinstance(do2, dict):
-            do2_mode = str(do2.get("mode", DO2_MODE_MARKERS))
-            do2_counts = do2.get("pulse_counts", {})
-            if not isinstance(do2_counts, dict):
-                do2_counts = {}
-            do2_total = int(do2.get("pulse_total", 0))
-            if do2_mode == DO2_MODE_SINGLE:
-                single_status = str(
-                    do2.get("single_status", "not_reached")
-                )
-                self._status.setText(
-                    f"Recording finalized ({duration:.1f} s). {detail}; "
-                    f"DO2 single pulse: {single_status.replace('_', ' ')}"
-                )
+        output_parts = []
+        for channel in (2, 3):
+            output = summary.get(f"do{channel}", {})
+            if not isinstance(output, dict) or not output.get("enabled"):
+                continue
+            if channel == 2:
+                state = str(output.get("single_status", "not_reached")).replace("_", " ")
+                output_parts.append(f"DO2 syringe: {state}")
             else:
-                start_count = int(do2_counts.get("start", 0))
-                stop_count = int(do2_counts.get("stop", 0))
-                self._status.setText(
-                    f"Recording finalized ({duration:.1f} s). {detail}; "
-                    f"DO2 markers: {do2_total}"
-                )
-                if start_count < 1 or stop_count < 1:
-                    warnings.append(
-                        "DO2 sync logging is incomplete: the recording did "
-                        "not contain both start and stop markers."
-                    )
-            do2_error = str(do2.get("error", "")).strip()
-            if do2_error:
-                warnings.append(f"DO2 output error: {do2_error}")
+                output_parts.append(f"DO3 markers: {output.get('pulse_total', 0)}")
+                counts = output.get("pulse_counts", {})
+                if counts.get("start", 0) < 1 or counts.get("stop", 0) < 1:
+                    warnings.append("DO3 alignment is incomplete: missing start or stop marker.")
+            if output.get("error"):
+                warnings.append(f"DO{channel} output error: {output['error']}")
+        self._status.setText(
+            f"Recording finalized ({duration:.1f} s). "
+            + "; ".join(filter(None, [detail, *output_parts]))
+        )
         self._error.setText(" ".join(warnings))
         if self._last_output_folder:
             self._output.setText(
@@ -760,9 +754,6 @@ class MainWindow(QtWidgets.QMainWindow):
         }
         if self._controller.state == ControllerState.RECORDING:
             pulse_counts = harp.get("pulse_counts", {})
-            do2_total = int(harp.get("do2_pulse_total", 0))
-            do2_error = str(harp.get("do2_error", "")).strip()
-            do2_mode = str(harp.get("do2_mode", DO2_MODE_MARKERS))
             count_text = ", ".join(
                 f"cam{channel}: "
                 f"{int(pulse_counts.get(channel, pulse_counts.get(str(channel), 0)))}"
@@ -781,25 +772,19 @@ class MainWindow(QtWidgets.QMainWindow):
                     part for part in (count_text, piezo_text) if part
                 )
                 piezo_error = str(piezo_diag.get("error", "")).strip()
-            if do2_mode == DO2_MODE_SINGLE:
-                single_status = str(
-                    harp.get("do2_single_status", "waiting")
-                )
-                count_text = " | ".join(
-                    part
-                    for part in (
-                        count_text,
-                        "DO2 single: "
-                        + single_status.replace("_", " ").upper(),
-                    )
-                    if part
-                )
-            else:
-                count_text = " | ".join(
-                    part
-                    for part in (count_text, f"DO2 markers: {do2_total}")
-                    if part
-                )
+            output_errors = []
+            for channel in (2, 3):
+                output = harp.get(f"do{channel}", {})
+                if not output.get("enabled"):
+                    continue
+                if channel == 2:
+                    state = str(output.get("single_status", "waiting")).replace("_", " ").upper()
+                    label = f"DO2 syringe: {state}"
+                else:
+                    label = f"DO3 markers: {output.get('pulse_total', 0)}"
+                count_text = " | ".join(filter(None, (count_text, label)))
+                if output.get("error"):
+                    output_errors.append(f"DO{channel}: {output['error']}")
             missing = [
                 channel
                 for channel in selected
@@ -810,10 +795,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
                 == 0
             ]
-            if do2_error:
+            if output_errors:
                 self._harp_status.setText(
                     "<span style='color:#b00020'><b>HARP WARNING:</b> "
-                    f"DO2 output error: {do2_error}</span> | {count_text}"
+                    f"{'; '.join(output_errors)}</span> | {count_text}"
                 )
             elif piezo_error:
                 self._harp_status.setText(
@@ -919,7 +904,7 @@ class MainWindow(QtWidgets.QMainWindow):
         active = self._controller.state in (
             ControllerState.PREVIEWING,
             ControllerState.RECORDING,
-            ControllerState.TESTING_DO2,
+            ControllerState.TESTING_OUTPUT,
         )
         if error:
             status = f"ERROR: {error}"

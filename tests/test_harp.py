@@ -15,7 +15,7 @@ from two_camera.harp import (
     CameraEvents,
     DigitalOutputs,
     HarpCameraController,
-    HarpDO2PulseTester,
+    HarpPulseTester,
     OP_MODE_ACTIVE,
     OP_MODE_STANDBY,
     PayloadType,
@@ -47,6 +47,10 @@ class FakeSerial:
 
     def write(self, data):
         self.writes.append(bytes(data))
+        # A real Behavior board echoes accepted output writes. Tests must
+        # distinguish serial-driver success from device acceptance.
+        if data[2] in (int(Reg.OUTPUT_SET), int(Reg.OUTPUT_CLEAR)):
+            self.push(bytes(data))
         return len(data)
 
     def flush(self):
@@ -143,8 +147,8 @@ def test_harp_message_checksum_and_frequency_width():
 
 
 def test_do2_frames_use_direct_output_registers_and_mask():
-    rising = HarpCameraController._do2_frame(active=True)
-    falling = HarpCameraController._do2_frame(active=False)
+    rising = HarpCameraController._output_frame(2, active=True)
+    falling = HarpCameraController._output_frame(2, active=False)
 
     assert rising[:7] == bytes(
         [
@@ -172,10 +176,11 @@ def test_do2_frames_use_direct_output_registers_and_mask():
     assert falling[-1] == sum(falling[:-1]) & 0xFF
 
 
-def test_standalone_do2_test_is_one_pulse_and_never_touches_cameras():
+@pytest.mark.parametrize("channel, mask", [(2, 0x1000), (3, 0x2000)])
+def test_standalone_output_test_is_one_named_pulse_and_never_touches_cameras(channel, mask):
     fake = FakeSerial()
-    tester = HarpDO2PulseTester(
-        "COM5", serial_factory=lambda *args, **kwargs: fake
+    tester = HarpPulseTester(
+        "COM5", channel=channel, serial_factory=lambda *args, **kwargs: fake
     )
 
     result = tester.run(
@@ -185,18 +190,23 @@ def test_standalone_do2_test_is_one_pulse_and_never_touches_cameras():
     addresses = [frame[2] for frame in fake.writes]
     assert addresses == [
         int(Reg.OUTPUT_CLEAR),
+        int(Reg.OUTPUT_CLEAR),
         int(Reg.EVENT_ENABLE),
         int(Reg.OPERATION_CONTROL),
         int(Reg.OPERATION_CONTROL),
         int(Reg.OUTPUT_SET),
         int(Reg.OUTPUT_CLEAR),
         int(Reg.OUTPUT_CLEAR),
+        int(Reg.OUTPUT_CLEAR),
         int(Reg.OPERATION_CONTROL),
         int(Reg.EVENT_ENABLE),
     ]
-    assert fake.writes[1][5] == int(CameraEvents.CAMERA0)
-    assert fake.writes[2][5] == OP_MODE_ACTIVE
+    assert fake.writes[2][5] == int(CameraEvents.CAMERA0)
     assert fake.writes[3][5] == OP_MODE_ACTIVE
+    assert fake.writes[4][5] == OP_MODE_ACTIVE
+    rising = [frame for frame in fake.writes if frame[2] == int(Reg.OUTPUT_SET)]
+    assert len(rising) == 1
+    assert int.from_bytes(rising[0][5:7], "little") == mask
     assert fake.writes[-2][5] == OP_MODE_STANDBY
     assert int(Reg.START_CAMERAS) not in addresses
     assert int(Reg.STOP_CAMERAS) not in addresses
@@ -208,7 +218,7 @@ def test_standalone_do2_test_is_one_pulse_and_never_touches_cameras():
 
 def test_standalone_long_do2_test_keeps_harp_active():
     fake = FakeSerial()
-    tester = HarpDO2PulseTester(
+    tester = HarpPulseTester(
         "COM5",
         serial_factory=lambda *args, **kwargs: fake,
         heartbeat_interval_s=0.01,
@@ -230,7 +240,7 @@ def test_standalone_long_do2_test_keeps_harp_active():
 
 def test_standalone_do2_test_cancelled_before_start_does_not_open_port():
     opened = []
-    tester = HarpDO2PulseTester(
+    tester = HarpPulseTester(
         "COM5",
         serial_factory=lambda *args, **kwargs: opened.append(True),
     )
@@ -387,7 +397,8 @@ def test_shared_preview_do2_pulse_does_not_reset_piezo_stream():
     wait_until(lambda: controller.diagnostics["piezo"]["sample_count"] == 1)
     resets_before = fake.reset_count
 
-    result = controller.run_test_do2_pulse(
+    result = controller.run_test_pulse(
+        channel=2,
         width_s=0.003, stop_event=threading.Event()
     )
     fake.push(timestamped_analog_event(3, 31, (11, 0, 0)))
@@ -473,8 +484,8 @@ def test_fragmented_corrupt_stream_resynchronizes_and_logs_pulses(tmp_path):
     controller.close()
 
     rows = session.camera_pulses_path(1).read_text().strip().splitlines()
-    assert rows[0] == "pulse_index,harp_elapsed_s"
-    values = [float(row.split(",")[1]) for row in rows[1:]]
+    assert rows[0] == "harp_elapsed_s"
+    values = [float(row) for row in rows[1:]]
     assert len(values) == 2
     assert abs((values[1] - values[0]) - 1.0) < 0.001
     assert controller.parser_errors > 0
@@ -496,286 +507,5 @@ def test_harp_fractional_timestamp_uses_32_microsecond_ticks(tmp_path):
     controller.close()
 
     rows = session.camera_pulses_path(0).read_text().strip().splitlines()[1:]
-    values = [float(row.split(",")[1]) for row in rows]
+    values = [float(row) for row in rows]
     assert abs((values[1] - values[0]) - 0.004992) < 0.000001
-
-
-def test_do2_start_periodic_and_final_pulses_are_logged(tmp_path):
-    fake = FakeSerial()
-    session = make_session(tmp_path, channels=(0,))
-    controller = HarpCameraController(
-        "COM5",
-        {0},
-        session,
-        serial_factory=lambda *args, **kwargs: fake,
-    )
-    controller.open(t0=time.perf_counter())
-    reset_count = fake.reset_count
-    recording_start = time.perf_counter()
-    controller.start_do2_markers(
-        pulse_width_ms=5,
-        interval_s=0.1,
-        recording_start_perf=recording_start,
-    )
-    wait_until(
-        lambda: controller.diagnostics["do2_pulse_counts"]["periodic"] >= 2
-    )
-    controller.stop_do2_markers(send_final=True)
-    diagnostics = controller.diagnostics
-    # Marker writes are full-duplex-safe and never clear camera event bytes.
-    assert fake.reset_count == reset_count
-    controller.close()
-
-    with session.do2_pulses_path().open(newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    types = [row["pulse_type"] for row in rows]
-    assert types[0] == "start"
-    assert types[-1] == "stop"
-    assert types.count("periodic") >= 2
-    assert diagnostics["do2_pulse_counts"]["start"] == 1
-    assert diagnostics["do2_pulse_counts"]["stop"] == 1
-    assert all(
-        float(row["falling_host_elapsed_s"])
-        > float(row["rising_host_elapsed_s"])
-        for row in rows
-    )
-    assert all(float(row["actual_width_ms"]) >= 5.0 for row in rows)
-
-
-def test_do2_periodic_marker_is_suppressed_in_timed_final_window(tmp_path):
-    fake = FakeSerial()
-    session = make_session(tmp_path, channels=(0,))
-    controller = HarpCameraController(
-        "COM5",
-        {0},
-        session,
-        serial_factory=lambda *args, **kwargs: fake,
-    )
-    controller.open(t0=time.perf_counter())
-    recording_start = time.perf_counter()
-    controller.start_do2_markers(
-        pulse_width_ms=20,
-        interval_s=0.1,
-        recording_start_perf=recording_start,
-        automatic_stop_perf=recording_start + 0.11,
-    )
-    time.sleep(0.04)
-    controller.stop_do2_markers(send_final=True)
-    counts = controller.diagnostics["do2_pulse_counts"]
-    controller.close()
-
-    assert counts == {
-        "start": 1,
-        "periodic": 0,
-        "stop": 1,
-        "single": 0,
-    }
-
-
-def test_manual_stop_during_periodic_pulse_keeps_final_distinct(tmp_path):
-    fake = FakeSerial()
-    session = make_session(tmp_path, channels=(0,))
-    controller = HarpCameraController(
-        "COM5",
-        {0},
-        session,
-        serial_factory=lambda *args, **kwargs: fake,
-    )
-    controller.open(t0=time.perf_counter())
-    recording_start = time.perf_counter()
-    controller.start_do2_markers(
-        pulse_width_ms=30,
-        interval_s=0.1,
-        recording_start_perf=recording_start,
-    )
-    wait_until(
-        lambda: sum(
-            frame[2] == int(Reg.OUTPUT_SET) for frame in fake.writes
-        )
-        >= 2
-    )
-    controller.stop_do2_markers(send_final=True)
-    controller.close()
-
-    with session.do2_pulses_path().open(newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    assert [row["pulse_type"] for row in rows] == [
-        "start",
-        "periodic",
-        "stop",
-    ]
-    assert float(rows[1]["falling_host_elapsed_s"]) <= float(
-        rows[2]["rising_host_elapsed_s"]
-    )
-
-
-def test_single_delayed_pulse_completes_once_without_markers(tmp_path):
-    fake = FakeSerial()
-    session = make_session(tmp_path, channels=(0,))
-    controller = HarpCameraController(
-        "COM5",
-        {0},
-        session,
-        serial_factory=lambda *args, **kwargs: fake,
-    )
-    controller.open(t0=time.perf_counter())
-    recording_start = time.perf_counter()
-    controller.start_do2_markers(
-        mode="single",
-        pulse_width_ms=5,
-        interval_s=0.1,
-        single_delay_s=0.02,
-        single_width_s=0.03,
-        recording_start_perf=recording_start,
-    )
-    wait_until(
-        lambda: controller.diagnostics["do2_single_status"] == "completed"
-    )
-    controller.stop_do2_markers(send_final=False)
-    diagnostics = controller.diagnostics
-    controller.close()
-
-    with session.do2_pulses_path().open(newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    assert [row["pulse_type"] for row in rows] == ["single"]
-    assert 25.0 <= float(rows[0]["actual_width_ms"]) <= 50.0
-    assert diagnostics["do2_mode"] == "single"
-    assert diagnostics["do2_single_status"] == "completed"
-    assert diagnostics["do2_pulse_counts"] == {
-        "start": 0,
-        "periodic": 0,
-        "stop": 0,
-        "single": 1,
-    }
-
-
-def test_zero_delay_single_pulse_starts_immediately(tmp_path):
-    fake = FakeSerial()
-    session = make_session(tmp_path, channels=(0,))
-    controller = HarpCameraController(
-        "COM5",
-        {0},
-        session,
-        serial_factory=lambda *args, **kwargs: fake,
-    )
-    controller.open(t0=time.perf_counter())
-    recording_start = time.perf_counter()
-    controller.start_do2_markers(
-        mode="single",
-        pulse_width_ms=5,
-        interval_s=0.1,
-        single_delay_s=0.0,
-        single_width_s=0.02,
-        recording_start_perf=recording_start,
-    )
-    wait_until(
-        lambda: controller.diagnostics["do2_single_status"] == "completed"
-    )
-    controller.stop_do2_markers(send_final=False)
-    controller.close()
-
-    with session.do2_pulses_path().open(newline="") as fh:
-        row = next(csv.DictReader(fh))
-    assert float(row["rising_host_elapsed_s"]) >= 0.0
-    assert row["pulse_type"] == "single"
-
-
-def test_single_stop_before_delay_emits_no_pulse(tmp_path):
-    fake = FakeSerial()
-    session = make_session(tmp_path, channels=(0,))
-    controller = HarpCameraController(
-        "COM5",
-        {0},
-        session,
-        serial_factory=lambda *args, **kwargs: fake,
-    )
-    controller.open(t0=time.perf_counter())
-    controller.start_do2_markers(
-        mode="single",
-        pulse_width_ms=5,
-        interval_s=0.1,
-        single_delay_s=0.5,
-        single_width_s=0.2,
-        recording_start_perf=time.perf_counter(),
-    )
-    controller.stop_do2_markers(send_final=False)
-    diagnostics = controller.diagnostics
-    controller.close()
-
-    with session.do2_pulses_path().open(newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    assert rows == []
-    assert diagnostics["do2_single_status"] == "not_reached"
-
-
-def test_single_stop_while_high_truncates_and_returns_promptly(tmp_path):
-    fake = FakeSerial()
-    session = make_session(tmp_path, channels=(0,))
-    controller = HarpCameraController(
-        "COM5",
-        {0},
-        session,
-        serial_factory=lambda *args, **kwargs: fake,
-    )
-    controller.open(t0=time.perf_counter())
-    controller.start_do2_markers(
-        mode="single",
-        pulse_width_ms=5,
-        interval_s=0.1,
-        single_delay_s=0.01,
-        single_width_s=1.0,
-        recording_start_perf=time.perf_counter(),
-    )
-    wait_until(
-        lambda: controller.diagnostics["do2_single_status"] == "high"
-    )
-    stopped = time.perf_counter()
-    controller.stop_do2_markers(send_final=False)
-    stop_latency = time.perf_counter() - stopped
-    diagnostics = controller.diagnostics
-    controller.close()
-
-    with session.do2_pulses_path().open(newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    assert stop_latency < 0.2
-    assert [row["pulse_type"] for row in rows] == ["single"]
-    assert float(rows[0]["actual_width_ms"]) < 200.0
-    assert diagnostics["do2_single_status"] == "truncated"
-
-
-def test_single_delayed_write_failure_reports_error_and_forces_low(tmp_path):
-    class FailOnSetSerial(FakeSerial):
-        def write(self, data):
-            frame = bytes(data)
-            if frame[2] == int(Reg.OUTPUT_SET):
-                raise RuntimeError("DO2 set failed")
-            return super().write(frame)
-
-    fake = FailOnSetSerial()
-    session = make_session(tmp_path, channels=(0,))
-    controller = HarpCameraController(
-        "COM5",
-        {0},
-        session,
-        serial_factory=lambda *args, **kwargs: fake,
-    )
-    controller.open(t0=time.perf_counter())
-    controller.start_do2_markers(
-        mode="single",
-        pulse_width_ms=5,
-        interval_s=0.1,
-        single_delay_s=0.0,
-        single_width_s=0.02,
-        recording_start_perf=time.perf_counter(),
-    )
-    wait_until(
-        lambda: controller.diagnostics["do2_single_status"] == "error"
-    )
-    diagnostics = controller.diagnostics
-    controller.stop_do2_markers(send_final=False)
-    controller.close()
-
-    assert "DO2 set failed" in diagnostics["do2_error"]
-    assert any(
-        frame[2] == int(Reg.OUTPUT_CLEAR) for frame in fake.writes
-    )

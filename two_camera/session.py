@@ -55,6 +55,9 @@ class RecordingSession:
     def do2_pulses_path(self) -> pathlib.Path:
         return self.folder / "DO2Pulses.csv"
 
+    def do3_pulses_path(self) -> pathlib.Path:
+        return self.folder / "DO3Pulses.csv"
+
     def piezo_trace_path(self) -> pathlib.Path:
         return self.folder / "PiezoTrace.csv"
 

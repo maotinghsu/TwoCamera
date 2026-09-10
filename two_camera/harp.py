@@ -18,7 +18,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .session import RecordingSession
-from .settings import PiezoSettings
+from .settings import PiezoSettings, RecorderSettings
+from .outputs import PulseOutput
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +27,9 @@ MSG_READ = 0x01
 MSG_WRITE = 0x02
 MSG_EVENT = 0x03
 MSG_ERROR = 0x04
+MSG_ERROR_FLAG = 0x08
+VALID_MESSAGE_TYPES = (MSG_READ, MSG_WRITE, MSG_EVENT, MSG_ERROR,
+                       MSG_READ | MSG_ERROR_FLAG, MSG_WRITE | MSG_ERROR_FLAG)
 OP_MODE_STANDBY = 0x00
 OP_MODE_ACTIVE = 0x01
 
@@ -64,6 +68,7 @@ class CameraEvents(enum.IntFlag):
 
 class DigitalOutputs(enum.IntFlag):
     DO2 = 0x1000
+    DO3 = 0x2000
 
 
 _TYPE_STRUCT = {
@@ -108,16 +113,20 @@ def event_mask(
     return mask
 
 
-class HarpDO2PulseTester:
-    """Send one immediate DO2 pulse without touching camera outputs."""
+class HarpPulseTester:
+    """Send one immediate pulse on the selected digital output."""
 
     def __init__(
         self,
         behavior_port: str,
         *,
+        channel: int = 2,
         serial_factory: Callable[..., Any] | None = None,
         heartbeat_interval_s: float = 1.0,
     ) -> None:
+        if channel not in (2, 3):
+            raise ValueError("Test output must be DO2 or DO3")
+        self.channel = channel
         self.behavior_port = str(behavior_port).strip()
         self._serial_factory = serial_factory
         self._heartbeat_interval_s = max(
@@ -130,15 +139,13 @@ class HarpDO2PulseTester:
         width_s: float,
         stop_event: threading.Event,
     ) -> dict[str, Any]:
-        """Run one active-high pulse and always leave DO2 low."""
+        """Run one active-high pulse and always leave the output low."""
         requested_width_s = float(width_s)
         if not self.behavior_port:
             raise ValueError("Harp Behavior port is required")
-        if not 0.001 <= requested_width_s <= 86_400.0:
-            raise ValueError(
-                "DO2 test pulse width must be between 0.001 and "
-                "86,400 seconds"
-            )
+        maximum = 60.0 if self.channel == 3 else 86_400.0
+        if not 0.001 <= requested_width_s <= maximum:
+            raise ValueError(f"DO{self.channel} test width must be 0.001–{maximum:g} seconds")
         if stop_event.is_set():
             return {
                 "requested_width_s": requested_width_s,
@@ -161,7 +168,7 @@ class HarpDO2PulseTester:
             # a follow-up Active write before physical outputs respond
             # reliably. Enabling Camera0 *events* does not start its trigger
             # output; START_CAMERAS is deliberately never written here.
-            self._write(serial_port, self._do2_frame(active=False))
+            self._clear_both(serial_port)
             self._write(serial_port, self._test_event_enable_frame())
             time.sleep(0.2)
             self._write(serial_port, self._operation_frame(active=True))
@@ -176,7 +183,7 @@ class HarpDO2PulseTester:
                     "cancelled_before_start": True,
                 }
 
-            self._write(serial_port, self._do2_frame(active=True))
+            self._write(serial_port, self._output_frame(active=True))
             rising_perf = time.perf_counter()
             target = rising_perf + requested_width_s
             interrupted = False
@@ -202,11 +209,12 @@ class HarpDO2PulseTester:
                     pass
                 next_heartbeat += self._heartbeat_interval_s
 
-            self._write(serial_port, self._do2_frame(active=False))
+            self._write(serial_port, self._output_frame(active=False))
             falling_perf = time.perf_counter()
             completed = not interrupted
             log.info(
-                "Harp DO2 test pulse completed on %s (%.3f ms%s)",
+                "Harp DO%d test pulse completed on %s (%.3f ms%s)",
+                self.channel,
                 self.behavior_port,
                 (falling_perf - rising_perf) * 1000.0,
                 " truncated" if interrupted else "",
@@ -215,9 +223,9 @@ class HarpDO2PulseTester:
             # A second clear is harmless and protects against exceptions after
             # the rising edge. It cannot create an additional TTL pulse.
             try:
-                self._write(serial_port, self._do2_frame(active=False))
+                self._clear_both(serial_port)
             except Exception:
-                log.exception("Could not force DO2 low after test pulse")
+                log.exception("Could not force DO%d low after test pulse", self.channel)
             try:
                 self._write(serial_port, self._operation_frame(active=False))
                 self._write(serial_port, self._event_disable_frame())
@@ -242,14 +250,23 @@ class HarpDO2PulseTester:
             "cancelled_before_start": rising_perf is None,
         }
 
-    @staticmethod
-    def _do2_frame(*, active: bool) -> bytes:
+    def _output_frame(self, *, active: bool) -> bytes:
         return build_harp_message(
             MSG_WRITE,
             Reg.OUTPUT_SET if active else Reg.OUTPUT_CLEAR,
             PayloadType.U16,
-            int(DigitalOutputs.DO2),
+            int(DigitalOutputs.DO2 if self.channel == 2 else DigitalOutputs.DO3),
         )
+
+    def _clear_both(self, serial_port: Any) -> None:
+        failure = None
+        for channel in (2, 3):
+            try:
+                self._write(serial_port, HarpCameraController._output_frame(channel, active=False))
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            raise failure
 
     @staticmethod
     def _operation_frame(*, active: bool) -> bytes:
@@ -280,7 +297,9 @@ class HarpDO2PulseTester:
 
     @staticmethod
     def _write(serial_port: Any, frame: bytes) -> None:
-        serial_port.write(frame)
+        written = serial_port.write(frame)
+        if written != len(frame):
+            raise IOError("Incomplete Harp test output write")
         serial_port.flush()
 
     def _open_serial_with_retry(
@@ -344,6 +363,7 @@ class HarpCameraController:
         camera_events: bool = True,
         serial_factory: Callable[..., Any] | None = None,
         heartbeat_interval_s: float = 1.0,
+        clear_reply_timeout_s: float = 0.05,
     ) -> None:
         selected = tuple(sorted(set(int(channel) for channel in channels)))
         piezo_settings = piezo or PiezoSettings(enabled=False)
@@ -363,6 +383,15 @@ class HarpCameraController:
 
         self._serial = None
         self._serial_lock = threading.Lock()
+        self._last_command_perf = 0.0
+        self._command_gap_s = 0.002
+        self._output_reply_timeout_s = max(0.005, float(clear_reply_timeout_s))
+        self._output_reply_lock = threading.Lock()
+        self._pending_outputs: dict[tuple[int, int], dict[str, Any]] = {}
+        self._output_stats = {
+            (channel, active): {"confirmed": 0, "retries": 0, "unconfirmed": 0}
+            for channel in (2, 3) for active in (False, True)
+        }
         self._pause_reader = threading.Event()
         self._stop_reader = threading.Event()
         self._reader_thread: threading.Thread | None = None
@@ -395,33 +424,21 @@ class HarpCameraController:
         self._piezo_max_gap_ms = 0.0
         self._piezo_last_flush = 0.0
         self._piezo_error = ""
-        self._do2_file: Any | None = None
-        self._do2_writer: Any | None = None
-        self._do2_thread: threading.Thread | None = None
-        self._do2_stop = threading.Event()
-        self._do2_lock = threading.Lock()
-        self._do2_started = False
-        self._do2_final_sent = False
-        self._do2_recording_start_perf: float | None = None
-        self._do2_automatic_stop_perf: float | None = None
-        self._do2_mode = "markers"
-        self._do2_width_s = 0.1
-        self._do2_interval_s = 10.0
-        self._do2_single_delay_s = 30.0
-        self._do2_single_width_s = 15.0
-        self._do2_single_status = "not_reached"
-        self._do2_pulse_index = 0
-        self._do2_pulse_counts = {
-            "start": 0,
-            "periodic": 0,
-            "stop": 0,
-            "single": 0,
+        settings = session.settings if session is not None else RecorderSettings()
+        self._outputs = {
+            2: PulseOutput(
+                2, self._write_output_level,
+                enabled=session is not None and settings.do2_enabled,
+                width_s=settings.do2_single_width_s,
+                delay_s=settings.do2_single_delay_s,
+            ),
+            3: PulseOutput(
+                3, self._write_output_level,
+                enabled=session is not None and settings.do3_enabled,
+                width_s=settings.do3_pulse_width_ms / 1000.0,
+                interval_s=settings.do3_interval_s,
+            ),
         }
-        self._do2_width_count = 0
-        self._do2_width_total_ms = 0.0
-        self._do2_width_min_ms: float | None = None
-        self._do2_width_max_ms: float | None = None
-        self._do2_error = ""
         self.parser_errors = 0
         self.reader_error = ""
         self.parsed_frames = 0
@@ -435,12 +452,9 @@ class HarpCameraController:
 
     @property
     def diagnostics(self) -> dict[str, Any]:
+        with self._output_reply_lock:
+            output_stats = {key: dict(stats) for key, stats in self._output_stats.items()}
         with self._state_lock:
-            width_mean = (
-                self._do2_width_total_ms / self._do2_width_count
-                if self._do2_width_count
-                else None
-            )
             piezo_rate_hz = self._piezo_rate_hz_locked()
             piezo_error = self._piezo_error_text_locked()
             return {
@@ -449,18 +463,12 @@ class HarpCameraController:
                 "parsed_addresses": dict(self.parsed_addresses),
                 "parser_errors": self.parser_errors,
                 "reader_error": self.reader_error,
-                "do2_pulse_counts": dict(self._do2_pulse_counts),
-                "do2_pulse_total": self._do2_pulse_index,
-                "do2_width_stats_ms": {
-                    "count": self._do2_width_count,
-                    "minimum": self._do2_width_min_ms,
-                    "maximum": self._do2_width_max_ms,
-                    "mean": width_mean,
-                },
-                "do2_error": self._do2_error,
-                "do2_active": self._do2_started,
-                "do2_mode": self._do2_mode,
-                "do2_single_status": self._do2_single_status,
+                "do2": {**self._outputs[2].diagnostics,
+                        "set_confirmation": output_stats[2, True],
+                        "clear_confirmation": output_stats[2, False]},
+                "do3": {**self._outputs[3].diagnostics,
+                        "set_confirmation": output_stats[3, True],
+                        "clear_confirmation": output_stats[3, False]},
                 "piezo": {
                     "enabled": self.piezo.enabled,
                     "sample_count": self._piezo_sample_count,
@@ -527,28 +535,18 @@ class HarpCameraController:
                         newline="",
                     )
                     writer = csv.writer(fh)
-                    writer.writerow(["pulse_index", "harp_elapsed_s"])
+                    writer.writerow(["harp_elapsed_s"])
                     fh.flush()
                     self._pulse_files[channel] = fh
                     self._pulse_writers[channel] = writer
 
             if self.session is not None:
-                self._do2_file = open(
-                    self.session.do2_pulses_path(),
-                    "w",
-                    newline="",
-                )
-                self._do2_writer = csv.writer(self._do2_file)
-                self._do2_writer.writerow(
-                    [
-                        "pulse_index",
-                        "pulse_type",
-                        "rising_host_elapsed_s",
-                        "falling_host_elapsed_s",
-                        "actual_width_ms",
-                    ]
-                )
-                self._do2_file.flush()
+                for channel, output in self._outputs.items():
+                    path = (
+                        self.session.do2_pulses_path() if channel == 2
+                        else self.session.do3_pulses_path()
+                    )
+                    output.open_log(path, t0=self._t0)
 
             if self.piezo.enabled and self.session is not None:
                 self._piezo_file = open(
@@ -565,10 +563,10 @@ class HarpCameraController:
                 )
                 self._piezo_file.flush()
 
-            # A previous process could have exited while DO2 was high. Force
-            # the line low before enabling any recording-time marker.
+            # A previous process could have exited with either line high.
+            # Force both low before enabling recording-time outputs.
             self._write_frames(
-                [self._do2_frame(active=False)],
+                [self._output_frame(2, active=False), self._output_frame(3, active=False)],
                 reset_input=False,
                 settle_s=0.02,
             )
@@ -617,7 +615,7 @@ class HarpCameraController:
         except Exception:
             if self._serial is not None:
                 try:
-                    self._write_do2_level(False)
+                    self._force_outputs_low()
                     self._write_frames(
                         [
                             build_harp_message(
@@ -687,369 +685,204 @@ class HarpCameraController:
         self._write_frames([frame], reset_input=True, settle_s=0.02)
         log.info("Started Harp camera outputs %s", self.channels)
 
-    def start_do2_markers(
-        self,
-        *,
-        mode: str = "markers",
-        pulse_width_ms: int,
-        interval_s: float,
-        single_delay_s: float = 30.0,
-        single_width_s: float = 15.0,
-        recording_start_perf: float,
+    def start_recording_outputs(
+        self, *, recording_start_perf: float,
         automatic_stop_perf: float | None = None,
     ) -> None:
-        """Start either recording markers or one delayed DO2 pulse."""
-        if self._do2_started or self._do2_thread is not None:
-            raise RuntimeError("Harp DO2 marker scheduler is already active")
-        if mode not in ("markers", "single"):
-            raise ValueError(f"Unknown DO2 mode: {mode}")
-        width_s = int(pulse_width_ms) / 1000.0
-        interval = float(interval_s)
-        single_delay = float(single_delay_s)
-        single_width = float(single_width_s)
-        if mode == "markers":
-            if not 0.001 <= width_s <= 60.0:
-                raise ValueError("DO2 pulse width is outside [1, 60000] ms")
-            if not 0.1 <= interval <= 86_400.0:
-                raise ValueError(
-                    "DO2 pulse interval is outside [0.1, 86400] seconds"
-                )
-            if interval <= width_s:
-                raise ValueError("DO2 pulse interval must exceed its width")
-        else:
-            if not 0.0 <= single_delay <= 86_400.0:
-                raise ValueError(
-                    "DO2 single-pulse delay is outside [0, 86400] seconds"
-                )
-            if not 0.001 <= single_width <= 86_400.0:
-                raise ValueError(
-                    "DO2 single-pulse width is outside [0.001, 86400] seconds"
-                )
-
-        self._do2_mode = mode
-        self._do2_width_s = width_s
-        self._do2_interval_s = interval
-        self._do2_single_delay_s = single_delay
-        self._do2_single_width_s = single_width
-        self._do2_recording_start_perf = float(recording_start_perf)
-        self._do2_automatic_stop_perf = (
-            float(automatic_stop_perf)
-            if automatic_stop_perf is not None
-            else None
-        )
-        self._do2_final_sent = False
-        self._do2_stop.clear()
-
-        # Marker-mode startup remains atomic: this method does not return or
-        # launch the scheduler unless the complete initial pulse succeeds.
-        # Single mode intentionally returns while its one pulse is waiting.
-        if mode == "markers":
-            self._do2_single_status = "not_reached"
-            self._emit_do2_pulse("start")
-        else:
-            self._do2_single_status = "waiting"
-        with self._state_lock:
-            self._do2_started = True
-        self._do2_thread = threading.Thread(
-            target=self._do2_loop,
-            name="harp-do2-markers",
-            daemon=True,
-        )
-        self._do2_thread.start()
-        log.info(
-            "Harp DO2 mode started (%s; marker_width=%d ms, "
-            "interval=%.6g s, single_delay=%.6g s, single_width=%.6g s)",
-            mode,
-            pulse_width_ms, interval, single_delay, single_width,
-        )
-
-    def stop_do2_markers(self, *, send_final: bool) -> None:
-        """Stop periodic markers and optionally send one distinct final pulse."""
-        self._do2_stop.set()
-        thread = self._do2_thread
-        if thread is not None and thread is not threading.current_thread():
-            # Marker mode lets an active periodic pulse finish before its
-            # distinct final marker. Single mode observes _do2_stop and lowers
-            # DO2 immediately, logging the shortened width.
-            thread.join()
-        self._do2_thread = None
-
-        should_send_final = False
-        with self._state_lock:
-            should_send_final = (
-                send_final
-                and self._do2_mode == "markers"
-                and self._do2_started
-                and not self._do2_final_sent
-            )
-        if should_send_final:
-            self._emit_do2_pulse("stop")
-            with self._state_lock:
-                self._do2_final_sent = True
-        with self._state_lock:
-            self._do2_started = False
-        if self._serial is not None:
-            self._write_do2_level(False)
-
-    def _do2_loop(self) -> None:
-        if self._do2_mode == "single":
-            self._do2_single_loop()
-            return
-        recording_start = self._do2_recording_start_perf
-        if recording_start is None:
-            return
-        occurrence = 1
-        while not self._do2_stop.is_set():
-            due = recording_start + occurrence * self._do2_interval_s
-            automatic_stop = self._do2_automatic_stop_perf
-            if automatic_stop is not None:
-                final_start = automatic_stop - self._do2_width_s
-                # Reserve a non-overlapping window for the final timed marker.
-                if due + self._do2_width_s > final_start:
-                    return
-
-            delay = due - time.perf_counter()
-            if delay > 0 and self._do2_stop.wait(delay):
-                return
-            if self._do2_stop.is_set():
-                return
-            try:
-                self._emit_do2_pulse("periodic")
-            except Exception as exc:
-                self._record_do2_error(exc)
-                self._do2_stop.set()
-                return
-
-            occurrence += 1
-            # Use absolute deadlines and skip missed slots instead of sending
-            # a burst after host scheduling delays.
-            now = time.perf_counter()
-            while (
-                recording_start + occurrence * self._do2_interval_s
-                <= now
-            ):
-                occurrence += 1
-
-    def _do2_single_loop(self) -> None:
-        recording_start = self._do2_recording_start_perf
-        if recording_start is None:
-            return
-        due = recording_start + self._do2_single_delay_s
-        delay = due - time.perf_counter()
-        if delay > 0 and self._do2_stop.wait(delay):
-            with self._state_lock:
-                if self._do2_single_status == "waiting":
-                    self._do2_single_status = "not_reached"
-            return
-        if self._do2_stop.is_set():
-            with self._state_lock:
-                if self._do2_single_status == "waiting":
-                    self._do2_single_status = "not_reached"
-            return
+        # DO2 is armed before waiting for the complete DO3 start marker. Its
+        # zero-delay deadline must not be postponed by the marker width.
         try:
-            completed = self._emit_do2_pulse(
-                "single", interruptible=True
+            self._outputs[2].start(
+                origin=recording_start_perf, deadline=automatic_stop_perf
             )
-            with self._state_lock:
-                self._do2_single_status = (
-                    "completed" if completed else "truncated"
-                )
+            self._outputs[3].start(
+                origin=recording_start_perf, deadline=automatic_stop_perf
+            )
         except Exception:
-            with self._state_lock:
-                self._do2_single_status = "error"
-            self._do2_stop.set()
+            self._outputs[2].cancel()
+            self._outputs[3].cancel()
+            self._force_outputs_low()
+            raise
 
-    def _emit_do2_pulse(
-        self, pulse_type: str, *, interruptible: bool = False
-    ) -> bool:
-        if pulse_type not in self._do2_pulse_counts:
-            raise ValueError(f"Unknown DO2 pulse type: {pulse_type}")
-        with self._do2_lock:
-            rising_perf: float | None = None
-            interrupted = False
-            try:
-                self._write_do2_level(True)
-                rising_perf = time.perf_counter()
-                if pulse_type == "single":
-                    with self._state_lock:
-                        self._do2_single_status = "high"
-                requested_width_s = (
-                    self._do2_single_width_s
-                    if pulse_type == "single"
-                    else self._do2_width_s
-                )
-                target = rising_perf + requested_width_s
-                # Windows sleep can overshoot by a scheduler quantum (often
-                # 10-16 ms). Sleep only the coarse portion, then use the same
-                # perf_counter spin strategy as the rig-validated explicit
-                # output pulse path for an accurate falling edge.
-                coarse_wait = requested_width_s - 0.020
-                if coarse_wait > 0:
-                    if interruptible:
-                        interrupted = self._do2_stop.wait(coarse_wait)
-                    else:
-                        time.sleep(coarse_wait)
-                while time.perf_counter() < target:
-                    if interruptible and self._do2_stop.is_set():
-                        interrupted = True
-                        break
-                self._write_do2_level(False)
-                falling_perf = time.perf_counter()
-            except Exception as exc:
-                self._record_do2_error(exc)
-                try:
-                    self._write_do2_level(False)
-                except Exception as low_exc:
-                    self._record_do2_error(low_exc)
-                raise
+    def request_syringe_stop(self) -> None:
+        self._outputs[2].request_stop()
 
-            if rising_perf is None:
-                raise RuntimeError("DO2 rising edge was not sent")
-            rising_elapsed = rising_perf - self._t0
-            falling_elapsed = falling_perf - self._t0
-            actual_width_ms = (falling_perf - rising_perf) * 1000.0
-            with self._state_lock:
-                pulse_index = self._do2_pulse_index
-
-            writer = self._do2_writer
-            fh = self._do2_file
-            if writer is None or fh is None:
-                error = RuntimeError("DO2 pulse log is not open")
-                self._record_do2_error(error)
-                raise error
-            try:
-                writer.writerow(
-                    [
-                        pulse_index,
-                        pulse_type,
-                        f"{rising_elapsed:.6f}",
-                        f"{falling_elapsed:.6f}",
-                        f"{actual_width_ms:.3f}",
-                    ]
-                )
-                fh.flush()
-            except Exception as exc:
-                self._record_do2_error(exc)
-                raise
-
-            with self._state_lock:
-                self._do2_pulse_index += 1
-                self._do2_pulse_counts[pulse_type] += 1
-                self._do2_width_count += 1
-                self._do2_width_total_ms += actual_width_ms
-                self._do2_width_min_ms = (
-                    actual_width_ms
-                    if self._do2_width_min_ms is None
-                    else min(self._do2_width_min_ms, actual_width_ms)
-                )
-                self._do2_width_max_ms = (
-                    actual_width_ms
-                    if self._do2_width_max_ms is None
-                    else max(self._do2_width_max_ms, actual_width_ms)
-                )
-            log.info(
-                "Harp DO2 %s marker %d at %.6f s (%.3f ms)",
-                pulse_type,
-                pulse_index,
-                rising_elapsed,
-                actual_width_ms,
+    def stop_recording_outputs(
+        self, *, send_final: bool, automatic_stop_perf: float | None = None,
+    ) -> None:
+        # Manual Stop requests syringe cancellation without delaying DO3.
+        # Timed Stop leaves it available until its own absolute deadline.
+        if automatic_stop_perf is None:
+            # Signal DO2 immediately, but do not join its acknowledgement/retry
+            # work before DO3 finishes its independent final-marker protocol.
+            self._outputs[2].request_stop()
+        try:
+            self._outputs[3].finish_markers(
+                send_final=send_final, deadline=automatic_stop_perf
             )
-            return not interrupted
+        finally:
+            if automatic_stop_perf is not None:
+                PulseOutput.wait_until(automatic_stop_perf)
+            self._outputs[2].cancel()
+            self._force_outputs_low()
 
     @staticmethod
-    def _do2_frame(*, active: bool) -> bytes:
+    def _output_frame(channel: int, *, active: bool) -> bytes:
+        if channel not in (2, 3):
+            raise ValueError("Output must be DO2 or DO3")
         return build_harp_message(
             MSG_WRITE,
             Reg.OUTPUT_SET if active else Reg.OUTPUT_CLEAR,
             PayloadType.U16,
-            int(DigitalOutputs.DO2),
+            int(DigitalOutputs.DO2 if channel == 2 else DigitalOutputs.DO3),
         )
 
-    def _write_do2_level(self, active: bool) -> None:
-        """Write a DO2 edge without pausing/resetting the event stream."""
+    def _write_command_locked(
+        self, frame: bytes, *, before_write: Callable[[], None] | None = None,
+    ) -> float:
+        """One short, paced transaction; caller holds only the write lock."""
         serial_port = self._serial
         if serial_port is None:
             raise RuntimeError("Harp controller is not open")
-        frame = self._do2_frame(active=active)
-        with self._serial_lock:
-            serial_port.write(frame)
-            serial_port.flush()
+        # USB/serial writes can be coalesced even when Python writes are locked.
+        # Separate commands by 2 ms, including heartbeat and setup commands.
+        # This never waits for a pulse's width, another scheduler, or a reply.
+        PulseOutput.wait_until(self._last_command_perf + self._command_gap_s)
+        if before_write is not None:
+            before_write()
+        written = serial_port.write(frame)
+        if written != len(frame):
+            raise IOError(f"Short Harp write to register {frame[2]}")
+        serial_port.flush()
+        self._last_command_perf = time.perf_counter()
+        return self._last_command_perf
 
-    def run_test_do2_pulse(
-        self, *, width_s: float, stop_event: threading.Event
-    ) -> dict[str, Any]:
-        """Pulse DO2 through this active stream without resetting its input."""
-        requested_width_s = float(width_s)
-        if not 0.001 <= requested_width_s <= 86_400.0:
-            raise ValueError(
-                "DO2 test pulse width must be between 0.001 and "
-                "86,400 seconds"
-            )
-        if stop_event.is_set():
-            return {
-                "requested_width_s": requested_width_s,
-                "actual_width_s": 0.0,
-                "completed": False,
-                "cancelled_before_start": True,
-            }
-        with self._do2_lock:
-            rising_perf: float | None = None
-            falling_perf: float | None = None
-            interrupted = False
-            try:
-                self._write_do2_level(True)
-                rising_perf = time.perf_counter()
-                target = rising_perf + requested_width_s
-                coarse_wait = requested_width_s - 0.020
-                if coarse_wait > 0:
-                    interrupted = stop_event.wait(coarse_wait)
-                while not interrupted and time.perf_counter() < target:
-                    if stop_event.is_set():
-                        interrupted = True
-                        break
-                self._write_do2_level(False)
-                falling_perf = time.perf_counter()
-            finally:
-                try:
-                    self._write_do2_level(False)
-                except Exception:
-                    log.exception("Could not force DO2 low after shared test")
-        actual_width_s = (
-            max(0.0, falling_perf - rising_perf)
-            if rising_perf is not None and falling_perf is not None
-            else 0.0
+    def _write_output_level(
+        self, channel: int, active: bool, *, stop_event: threading.Event | None = None,
+    ) -> float:
+        serial_port = self._serial
+        if serial_port is None:
+            raise RuntimeError("Harp controller is not open")
+        frame = self._output_frame(channel, active=active)
+        # The serial driver's success is not proof that the board accepted a
+        # command. Match BOTH register and mask, so DO3 SET cannot confirm DO2
+        # SET, and a CLEAR reply cannot confirm a rising edge.
+        # Never hold the write lock while waiting: DO3 and Piezo remain live.
+        verify = (
+            self._reader_thread is not None
+            and not self._stop_reader.is_set()
         )
-        return {
-            "requested_width_s": requested_width_s,
-            "actual_width_s": actual_width_s,
-            "completed": not interrupted and rising_perf is not None,
-            "cancelled_before_start": rising_perf is None,
-        }
+        mask = int(DigitalOutputs.DO2 if channel == 2 else DigitalOutputs.DO3)
+        key = (int(frame[2]), mask)
+        edge_name = "set" if active else "clear"
+        level_name = "HIGH" if active else "LOW"
 
-    def _record_do2_error(self, exc: Exception) -> None:
-        message = str(exc)
-        with self._state_lock:
-            if self._do2_mode == "single":
-                self._do2_single_status = "error"
-            if not self._do2_error:
-                self._do2_error = message
-            elif message and message not in self._do2_error:
-                self._do2_error += f"; {message}"
-        log.warning("Harp DO2 marker error: %s", exc)
+        def check_rising_allowed() -> None:
+            if active and (
+                (stop_event is not None and stop_event.is_set())
+                or not self._outputs[channel].rising_permitted()
+            ):
+                raise IOError(f"DO{channel} HIGH cancelled before confirmation; forcing LOW")
+
+        for attempt in range(3 if verify else 1):
+            pending: dict[str, Any] = {"event": threading.Event(), "error": False}
+            if verify:
+                with self._output_reply_lock:
+                    self._pending_outputs[key] = pending
+            try:
+                with self._serial_lock:
+                    sent_perf = self._write_command_locked(frame, before_write=check_rising_allowed)
+                if not verify:
+                    return sent_perf
+                reply_deadline = sent_perf + self._output_reply_timeout_s
+                # A sent HIGH may already be on the wire when Stop arrives.
+                # Allow this bounded reply wait to finish; the pulse scheduler
+                # clears immediately afterward. Check cancellation before any
+                # new transmission, so Stop never causes a HIGH retry.
+                pending["event"].wait(max(0.0, reply_deadline - time.perf_counter()))
+                if pending["event"].is_set() and not pending["error"]:
+                    with self._output_reply_lock:
+                        self._output_stats[channel, active]["confirmed"] += 1
+                    log.info("DO%d %s confirmed (attempt %d, command %.6f s)",
+                             channel, level_name, attempt + 1, sent_perf - self._t0)
+                    return sent_perf
+                if attempt < 2:
+                    with self._output_reply_lock:
+                        self._output_stats[channel, active]["retries"] += 1
+                    log.warning("DO%d %s not acknowledged; retrying only DO%d", channel, edge_name, channel)
+            finally:
+                if verify:
+                    with self._output_reply_lock:
+                        if self._pending_outputs.get(key) is pending:
+                            del self._pending_outputs[key]
+        with self._output_reply_lock:
+            self._output_stats[channel, active]["unconfirmed"] += 1
+        raise IOError(f"DO{channel} {level_name} was not confirmed by Harp after 3 {edge_name} attempts; check the physical TTL line")
+
+    def _handle_output_reply(self, frame: bytes) -> None:
+        if frame[2] not in (int(Reg.OUTPUT_SET), int(Reg.OUTPUT_CLEAR)) or (frame[0] & ~MSG_ERROR_FLAG) != MSG_WRITE:
+            return
+        if (frame[4] & ~0x10) != int(PayloadType.U16):
+            return
+        offset = 11 if frame[4] & 0x10 else 5
+        if len(frame) != offset + 3:
+            return
+        mask = int.from_bytes(frame[offset:offset + 2], "little")
+        with self._output_reply_lock:
+            pending = self._pending_outputs.get((int(frame[2]), mask))
+            if pending is not None:
+                pending["error"] = bool(frame[0] & MSG_ERROR_FLAG)
+                pending["event"].set()
+
+    def _force_outputs_low(self) -> None:
+        if self._serial is None:
+            return
+        for channel in (2, 3):
+            try:
+                self._write_output_level(channel, False)
+            except Exception as exc:
+                self._outputs[channel]._record_error(exc)
+
+    def run_test_pulse(
+        self, *, channel: int, width_s: float, stop_event: threading.Event,
+    ) -> dict[str, Any]:
+        """Test one line through the active reader without resetting input."""
+        if channel not in (2, 3):
+            raise ValueError("Test output must be DO2 or DO3")
+        width = float(width_s)
+        if not 0.001 <= width <= (60.0 if channel == 3 else 86_400.0):
+            raise ValueError(f"DO{channel} test pulse width is out of range")
+        if stop_event.is_set():
+            return {"actual_width_s": 0.0, "completed": False,
+                    "cancelled_before_start": True}
+        rising = None
+        falling = None
+        try:
+            rising = self._write_output_level(channel, True, stop_event=stop_event)
+            completed = PulseOutput.wait_until(rising + width, stop_event)
+            falling = self._write_output_level(channel, False)
+        finally:
+            self._write_output_level(channel, False)
+        return {
+            "requested_width_s": width,
+            "actual_width_s": falling - rising,
+            "completed": completed,
+            "cancelled_before_start": False,
+        }
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         try:
-            self.stop_do2_markers(send_final=False)
+            self.stop_recording_outputs(send_final=False)
         except Exception:
-            log.exception("Could not stop the Harp DO2 marker scheduler")
+            log.exception("Could not stop the Harp output schedulers")
         if self._serial is not None:
             try:
-                self._write_do2_level(False)
+                self._force_outputs_low()
             except Exception:
-                log.exception("Could not force Harp DO2 low during close")
+                log.exception("Could not force Harp outputs low during close")
         if self._serial is not None and self._camera_events:
             try:
                 self.stop_all_outputs()
@@ -1148,8 +981,7 @@ class HarpCameraController:
                     except Exception:
                         pass
                 for frame in frames:
-                    serial_port.write(frame)
-                serial_port.flush()
+                    self._write_command_locked(frame)
             if settle_s:
                 time.sleep(settle_s)
         finally:
@@ -1204,20 +1036,14 @@ class HarpCameraController:
         # Called by the reader thread itself: serialize the full-duplex write,
         # but never pause/reset the incoming event stream.
         with self._serial_lock:
-            serial_port.write(frame)
-            serial_port.flush()
+            self._write_command_locked(frame)
 
     def _consume_frames(self, buffer: bytes) -> bytes:
         """Parse complete frames and resynchronize after corrupt boundaries."""
         while True:
             if len(buffer) < 2:
                 return buffer
-            if buffer[0] not in (
-                MSG_READ,
-                MSG_WRITE,
-                MSG_EVENT,
-                MSG_ERROR,
-            ):
+            if buffer[0] not in VALID_MESSAGE_TYPES:
                 buffer = buffer[1:]
                 self.parser_errors += 1
                 continue
@@ -1248,12 +1074,7 @@ class HarpCameraController:
     @staticmethod
     def _find_complete_frame_start(buffer: bytes) -> int | None:
         for index in range(1, max(1, len(buffer) - 1)):
-            if buffer[index] not in (
-                MSG_READ,
-                MSG_WRITE,
-                MSG_EVENT,
-                MSG_ERROR,
-            ):
+            if buffer[index] not in VALID_MESSAGE_TYPES:
                 continue
             length = int(buffer[index + 1])
             if length < 4 or length > 126:
@@ -1276,6 +1097,7 @@ class HarpCameraController:
                 self.parsed_addresses.get(address, 0) + 1
             )
         if int(frame[0]) != MSG_EVENT:
+            self._handle_output_reply(frame)
             return
         payload_type = int(frame[4])
         timestamped = bool(payload_type & 0x10)
@@ -1311,7 +1133,7 @@ class HarpCameraController:
             self._pulse_counts[channel] = pulse_index + 1
 
         self._pulse_writers[channel].writerow(
-            [pulse_index, f"{elapsed:.6f}"]
+            [f"{elapsed:.6f}"]
         )
         if pulse_index == 0:
             log.info(
@@ -1408,14 +1230,8 @@ class HarpCameraController:
                 pass
             self._piezo_file = None
             self._piezo_writer = None
-        if self._do2_file is not None:
-            try:
-                self._do2_file.flush()
-                self._do2_file.close()
-            except Exception:
-                pass
-            self._do2_file = None
-            self._do2_writer = None
+        for output in self._outputs.values():
+            output.close()
         if self._serial is not None:
             try:
                 self._serial.close()

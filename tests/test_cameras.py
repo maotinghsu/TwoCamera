@@ -283,8 +283,12 @@ def test_camera_one_only_keeps_cam1_paths_and_saves_timestamps(tmp_path):
     assert camera.TriggerMode.value == FakePySpin.TriggerMode_Off
     assert camera.deinitialized
     rows = session.video_timestamps_path(1).read_text().strip().splitlines()
-    assert rows[0] == "frame_index,host_elapsed_s,camera_timestamp_ns"
+    assert rows[0] == "host_elapsed_s,camera_timestamp_ns"
     assert len(rows) == 3
+    values = [row.split(",") for row in rows[1:]]
+    assert all(len(row) == 2 for row in values)
+    assert all(float(row[0]) >= 0 for row in values)
+    assert [int(row[1]) for row in values] == [1_000_000_000, 1_016_666_667]
 
 
 def test_writer_failure_rolls_back_every_initialized_camera(tmp_path):

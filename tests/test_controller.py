@@ -5,10 +5,12 @@ import csv
 import json
 import time
 
+import pytest
+
 from two_camera.controller import ControllerState, RecordingController
 from two_camera.harp import HarpCameraController, Reg
 from two_camera.session import RecordingSession
-from two_camera.settings import DO2_MODE_SINGLE, RecorderSettings
+from two_camera.settings import RecorderSettings
 
 from .test_harp import FakeSerial
 
@@ -73,15 +75,9 @@ class FakeHarp:
         self.parser_errors = 0
         self.reader_error = ""
         self.pulse_counts = {channel: 10 for channel in channels}
-        self.do2_counts = {
-            "start": 0,
-            "periodic": 0,
-            "stop": 0,
-            "single": 0,
-        }
-        self.do2_error = ""
-        self.do2_kwargs = {}
-        self.do2_mode = "markers"
+        self.settings = session.settings if session else RecorderSettings()
+        self.do3_counts = {"start": 0, "periodic": 0, "stop": 0}
+        self.do3_error = ""
         self.do2_single_status = "not_reached"
         FakeHarp.instances.append(self)
 
@@ -98,26 +94,25 @@ class FakeHarp:
         self.calls.append("start")
         lifecycle_calls.append("camera_outputs_start")
 
-    def start_do2_markers(self, **kwargs):
-        self.do2_kwargs = dict(kwargs)
-        self.do2_mode = kwargs.get("mode", "markers")
-        self.calls.append(("do2_start", dict(kwargs)))
-        if self.do2_mode == "markers":
-            self.do2_counts["start"] += 1
-        else:
+    def start_recording_outputs(self, **kwargs):
+        self.calls.append(("outputs_start", dict(kwargs)))
+        if self.settings.do3_enabled:
+            self.do3_counts["start"] += 1
+        if self.settings.do2_enabled:
             self.do2_single_status = "waiting"
-        lifecycle_calls.append("do2_start")
+        lifecycle_calls.append("outputs_start")
 
-    def stop_do2_markers(self, *, send_final):
-        self.calls.append(("do2_stop", send_final))
-        if send_final and self.do2_mode == "markers":
-            time.sleep(
-                self.do2_kwargs.get("pulse_width_ms", 0) / 1000.0
-            )
-            self.do2_counts["stop"] += 1
-            lifecycle_calls.append("do2_stop")
-        elif self.do2_mode == "single":
-            self.do2_single_status = "not_reached"
+    def request_syringe_stop(self):
+        self.do2_single_status = "not_reached"
+
+    def stop_recording_outputs(self, *, send_final, automatic_stop_perf=None):
+        self.calls.append(("outputs_stop", send_final))
+        if automatic_stop_perf is not None:
+            time.sleep(max(0, automatic_stop_perf - time.perf_counter()))
+        if send_final and self.settings.do3_enabled:
+            self.do3_counts["stop"] += 1
+            lifecycle_calls.append("outputs_stop")
+        self.do2_single_status = "not_reached"
 
     def close(self):
         self.calls.append("close")
@@ -133,8 +128,8 @@ class FakeHarp:
             "error": "",
         }
 
-    def run_test_do2_pulse(self, *, width_s, stop_event):
-        self.calls.append(("do2_test", width_s))
+    def run_test_pulse(self, *, channel, width_s, stop_event):
+        self.calls.append(("test", channel, width_s))
         return {
             "requested_width_s": width_s,
             "actual_width_s": width_s,
@@ -150,18 +145,17 @@ class FakeHarp:
             "parsed_addresses": {},
             "parser_errors": self.parser_errors,
             "reader_error": self.reader_error,
-            "do2_pulse_counts": dict(self.do2_counts),
-            "do2_pulse_total": sum(self.do2_counts.values()),
-            "do2_width_stats_ms": {
-                "count": sum(self.do2_counts.values()),
-                "minimum": 100.0,
-                "maximum": 100.0,
-                "mean": 100.0,
+            "do2": {
+                "enabled": self.settings.do2_enabled,
+                "single_status": self.do2_single_status,
+                "pulse_counts": {"single": 0}, "pulse_total": 0, "error": "",
             },
-            "do2_error": self.do2_error,
-            "do2_active": False,
-            "do2_mode": self.do2_mode,
-            "do2_single_status": self.do2_single_status,
+            "do3": {
+                "enabled": self.settings.do3_enabled,
+                "pulse_counts": dict(self.do3_counts),
+                "pulse_total": sum(self.do3_counts.values()),
+                "error": self.do3_error,
+            },
             "piezo": {
                 "enabled": bool(self.piezo and self.piezo.enabled),
                 "sample_count": 0,
@@ -177,13 +171,14 @@ class FakeHarp:
         }
 
 
-class FakeDO2Tester:
+class FakePulseTester:
     instances = []
 
-    def __init__(self, port):
+    def __init__(self, port, *, channel=2):
+        self.channel = channel
         self.port = port
         self.width_s = None
-        FakeDO2Tester.instances.append(self)
+        FakePulseTester.instances.append(self)
 
     def run(self, *, width_s, stop_event):
         self.width_s = width_s
@@ -220,18 +215,18 @@ def make_settings(tmp_path, duration=0):
 def test_do2_test_pulse_runs_without_starting_camera_or_recording(tmp_path):
     FakeCapture.instances.clear()
     FakeHarp.instances.clear()
-    FakeDO2Tester.instances.clear()
+    FakePulseTester.instances.clear()
     controller = RecordingController(
         camera_factory=FakeCapture,
         harp_factory=FakeHarp,
-        do2_test_factory=FakeDO2Tester,
+        pulse_test_factory=FakePulseTester,
         session_factory=RecordingSession,
     )
 
     assert controller.test_do2_pulse("COM5", 0.25)
     wait_state(controller, ControllerState.IDLE)
 
-    tester = FakeDO2Tester.instances[-1]
+    tester = FakePulseTester.instances[-1]
     assert tester.port == "COM5"
     assert tester.width_s == 0.25
     assert FakeCapture.instances == []
@@ -248,12 +243,12 @@ def test_preview_source_combinations_and_shared_do2_test(tmp_path):
 
     FakeCapture.instances.clear()
     FakeHarp.instances.clear()
-    FakeDO2Tester.instances.clear()
+    FakePulseTester.instances.clear()
     piezo_only = dataclasses.replace(base, cameras=no_cameras)
     controller = RecordingController(
         camera_factory=FakeCapture,
         harp_factory=FakeHarp,
-        do2_test_factory=FakeDO2Tester,
+        pulse_test_factory=FakePulseTester,
     )
     assert controller.start_preview(piezo_only)
     wait_state(controller, ControllerState.PREVIEWING)
@@ -264,8 +259,8 @@ def test_preview_source_combinations_and_shared_do2_test(tmp_path):
 
     assert controller.test_do2_pulse("COM5", 0.01)
     wait_state(controller, ControllerState.PREVIEWING)
-    assert ("do2_test", 0.01) in harp.calls
-    assert FakeDO2Tester.instances == []
+    assert ("test", 2, 0.01) in harp.calls
+    assert FakePulseTester.instances == []
     assert controller.stop_preview()
     wait_state(controller, ControllerState.IDLE)
     assert controller.shutdown()
@@ -392,21 +387,21 @@ def test_preview_to_recording_to_stop_is_serialized(tmp_path):
         ("set", {0: 200, 1: 60}),
         "start",
     ]
-    assert harp.calls[4][0] == "do2_start"
+    assert harp.calls[4][0] == "outputs_start"
     assert lifecycle_calls.index("capture_start") < lifecycle_calls.index(
         "camera_outputs_start"
     )
     assert lifecycle_calls.index("camera_outputs_start") < lifecycle_calls.index(
-        "do2_start"
+        "outputs_start"
     )
 
     assert controller.stop_recording()
     wait_state(controller, ControllerState.IDLE)
-    assert harp.calls[-3:] == [("do2_stop", True), "stop", "close"]
+    assert harp.calls[-3:] == [("outputs_stop", True), "stop", "close"]
     assert max(
         index
         for index, value in enumerate(lifecycle_calls)
-        if value == "do2_stop"
+        if value == "outputs_stop"
     ) < max(
         index
         for index, value in enumerate(lifecycle_calls)
@@ -427,45 +422,28 @@ def test_optional_duration_stops_recording_automatically(tmp_path):
     wait_state(controller, ControllerState.RECORDING)
     wait_state(controller, ControllerState.IDLE, timeout=3.0)
     assert time.perf_counter() - started >= 0.95
-    assert FakeHarp.instances[-1].do2_counts["stop"] == 1
+    assert FakeHarp.instances[-1].do3_counts["stop"] == 1
     assert controller.shutdown()
 
 
-def test_single_mode_uses_delay_width_and_never_sends_final_marker(tmp_path):
-    FakeCapture.instances.clear()
-    FakeHarp.instances.clear()
+def test_syringe_only_uses_delay_width_without_markers(tmp_path):
     settings = dataclasses.replace(
         make_settings(tmp_path, duration=1),
-        do2_mode=DO2_MODE_SINGLE,
-        do2_single_delay_s=30.0,
-        do2_single_width_s=15.0,
+        do2_enabled=True, do3_enabled=False,
     )
-    controller = RecordingController(
-        camera_factory=FakeCapture,
-        harp_factory=FakeHarp,
-        session_factory=RecordingSession,
-    )
-    started = time.perf_counter()
+    controller = RecordingController(camera_factory=FakeCapture, harp_factory=FakeHarp)
     assert controller.start_recording(settings)
     wait_state(controller, ControllerState.RECORDING)
     harp = FakeHarp.instances[-1]
-    start_call = next(
-        call for call in harp.calls if isinstance(call, tuple)
-        and call[0] == "do2_start"
-    )
-    assert start_call[1]["mode"] == DO2_MODE_SINGLE
-    assert start_call[1]["single_delay_s"] == 30.0
-    assert start_call[1]["single_width_s"] == 15.0
-    assert harp.do2_counts["start"] == 0
-
-    wait_state(controller, ControllerState.IDLE, timeout=3.0)
-    assert time.perf_counter() - started >= 0.95
-    assert harp.calls[-3:] == [("do2_stop", False), "stop", "close"]
-    summary_path = next(tmp_path.rglob("recording_summary.json"))
-    summary = json.loads(summary_path.read_text())
-    assert summary["do2"]["mode"] == DO2_MODE_SINGLE
+    assert harp.settings.do2_single_delay_s == 30
+    assert harp.settings.do2_single_width_s == 15
+    started = time.perf_counter()
+    wait_state(controller, ControllerState.IDLE)
+    assert time.perf_counter() - started >= 0.9
+    assert harp.do3_counts == {"start": 0, "periodic": 0, "stop": 0}
+    summary = json.loads(next(tmp_path.rglob("recording_summary.json")).read_text())
     assert summary["do2"]["single_status"] == "not_reached"
-    assert summary["do2"]["pulse_total"] == 0
+    assert summary["do3"]["enabled"] is False
     assert controller.shutdown()
 
 
@@ -482,7 +460,7 @@ def test_single_pulse_is_truncated_at_automatic_stop(tmp_path):
 
     settings = dataclasses.replace(
         make_settings(tmp_path, duration=1),
-        do2_mode=DO2_MODE_SINGLE,
+        do2_enabled=True,
         do2_single_delay_s=0.1,
         do2_single_width_s=2.0,
     )
@@ -495,7 +473,7 @@ def test_single_pulse_is_truncated_at_automatic_stop(tmp_path):
     wait_state(controller, ControllerState.RECORDING)
     deadline = time.perf_counter() + 2.0
     while time.perf_counter() < deadline:
-        if controller.harp_snapshot().get("do2_single_status") == "high":
+        if controller.harp_snapshot().get("do2", {}).get("single_status") == "high":
             break
         time.sleep(0.01)
     else:
@@ -519,7 +497,7 @@ def test_delayed_single_write_failure_does_not_stop_video(tmp_path):
     class FailOnSetSerial(FakeSerial):
         def write(self, data):
             frame = bytes(data)
-            if frame[2] == int(Reg.OUTPUT_SET):
+            if frame[2] == int(Reg.OUTPUT_SET) and frame[5:7] == b"\x00\x10":
                 raise RuntimeError("delayed DO2 write failed")
             return super().write(frame)
 
@@ -535,7 +513,7 @@ def test_delayed_single_write_failure_does_not_stop_video(tmp_path):
 
     settings = dataclasses.replace(
         make_settings(tmp_path),
-        do2_mode=DO2_MODE_SINGLE,
+        do2_enabled=True,
         do2_single_delay_s=0.0,
         do2_single_width_s=0.1,
     )
@@ -549,14 +527,14 @@ def test_delayed_single_write_failure_does_not_stop_video(tmp_path):
     deadline = time.perf_counter() + 2.0
     while time.perf_counter() < deadline:
         snapshot = controller.harp_snapshot()
-        if snapshot.get("do2_single_status") == "error":
+        if snapshot.get("do2", {}).get("single_status") == "error":
             break
         time.sleep(0.01)
     else:
         raise AssertionError("delayed DO2 failure was not reported")
 
     assert controller.state == ControllerState.RECORDING
-    assert "delayed DO2 write failed" in snapshot["do2_error"]
+    assert "delayed DO2 write failed" in snapshot["do2"]["error"]
     assert controller.stop_recording()
     wait_state(controller, ControllerState.IDLE)
     summary_path = next(tmp_path.rglob("recording_summary.json"))
@@ -567,19 +545,19 @@ def test_delayed_single_write_failure_does_not_stop_video(tmp_path):
 
 
 class InitialMarkerFailHarp(FakeHarp):
-    def start_do2_markers(self, **kwargs):
-        self.calls.append(("do2_start", dict(kwargs)))
-        raise RuntimeError("initial DO2 marker failed")
+    def start_recording_outputs(self, **kwargs):
+        self.calls.append(("outputs_start", dict(kwargs)))
+        raise RuntimeError("initial DO3 marker failed")
 
 
 class FinalMarkerFailHarp(FakeHarp):
-    def stop_do2_markers(self, *, send_final):
-        self.calls.append(("do2_stop", send_final))
-        self.do2_error = "final DO2 marker failed"
-        raise RuntimeError(self.do2_error)
+    def stop_recording_outputs(self, *, send_final, automatic_stop_perf=None):
+        self.calls.append(("outputs_stop", send_final))
+        self.do3_error = "final DO3 marker failed"
+        raise RuntimeError(self.do3_error)
 
 
-def test_initial_do2_failure_rolls_back_recording_start(tmp_path):
+def test_initial_do3_failure_rolls_back_recording_start(tmp_path):
     FakeCapture.instances.clear()
     FakeHarp.instances.clear()
     controller = RecordingController(
@@ -598,11 +576,11 @@ def test_initial_do2_failure_rolls_back_recording_start(tmp_path):
     assert len(summaries) == 1
     summary = json.loads(summaries[0].read_text())
     assert summary["result"] == "startup_failed"
-    assert "initial DO2 marker failed" in summary["error"]
+    assert "initial DO3 marker failed" in summary["error"]
     assert controller.shutdown()
 
 
-def test_final_do2_failure_is_reported_but_hardware_is_released(tmp_path):
+def test_final_do3_failure_is_reported_but_hardware_is_released(tmp_path):
     FakeCapture.instances.clear()
     FakeHarp.instances.clear()
     controller = RecordingController(
@@ -621,5 +599,5 @@ def test_final_do2_failure_is_reported_but_hardware_is_released(tmp_path):
     assert harp.calls[-2:] == ["stop", "close"]
     summaries = list(tmp_path.rglob("recording_summary.json"))
     summary = json.loads(summaries[0].read_text())
-    assert summary["do2"]["error"] == "final DO2 marker failed"
+    assert summary["do3"]["error"] == "final DO3 marker failed"
     assert controller.shutdown()

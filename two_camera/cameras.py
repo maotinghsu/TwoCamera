@@ -399,7 +399,7 @@ class SpinnakerRecorder:
         )
         timestamp_writer = csv.writer(fh)
         timestamp_writer.writerow(
-            ["frame_index", "host_elapsed_s", "camera_timestamp_ns"]
+            ["host_elapsed_s", "camera_timestamp_ns"]
         )
         fh.flush()
         self._timestamp_files[spec.channel] = fh
@@ -627,12 +627,11 @@ class SpinnakerRecorder:
                 continue
             if item is None:
                 return
-            frame_index, host_elapsed, camera_timestamp, array = item
+            _frame_index, host_elapsed, camera_timestamp, array = item
             try:
                 writer.write(array)
                 timestamp_writer.writerow(
                     [
-                        frame_index,
                         f"{host_elapsed:.6f}",
                         camera_timestamp,
                     ]
