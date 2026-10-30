@@ -15,9 +15,11 @@ from typing import Any
 from PySide6 import QtCore
 
 from .cameras import CameraSpec, SpinnakerRecorder
-from .harp import HarpCameraController, HarpPulseTester
+from .harp import HarpCameraController, HarpPulseTester, output_label
 from .session import RecordingSession
-from .settings import RecorderSettings
+from .settings import RecorderSettings, PROGRAM_SOUND
+from .sound import SoundCard
+from .trials import TrialCoordinator
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +58,7 @@ class RecordingController(QtCore.QObject):
         harp_factory: HarpFactory = HarpCameraController,
         pulse_test_factory: PulseTestFactory = HarpPulseTester,
         session_factory: SessionFactory = RecordingSession,
+        sound_factory: Callable[..., SoundCard] = SoundCard,
         parent: QtCore.QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -63,6 +66,9 @@ class RecordingController(QtCore.QObject):
         self._harp_factory = harp_factory
         self._pulse_test_factory = pulse_test_factory
         self._session_factory = session_factory
+        self._sound_factory = sound_factory
+        self._sound: SoundCard | None = None
+        self._trials: TrialCoordinator | None = None
         self._commands: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._state_lock = threading.Lock()
         self._state = ControllerState.IDLE
@@ -114,7 +120,10 @@ class RecordingController(QtCore.QObject):
             return {}
         diagnostics = getattr(harp, "diagnostics", None)
         if diagnostics is not None:
-            return dict(diagnostics)
+            result = dict(diagnostics)
+            result["trials"] = self._trials.diagnostics if self._trials is not None else {}
+            result["sound"] = self._sound.diagnostics if self._sound is not None else {}
+            return result
         return {
             "pulse_counts": dict(getattr(harp, "pulse_counts", {})),
             "parsed_frames": 0,
@@ -214,6 +223,8 @@ class RecordingController(QtCore.QObject):
                 return False
             self._state = ControllerState.STOPPING
         self._cancel_auto_stop()
+        if self._trials is not None:
+            self._trials.request_stop()
         if not automatic and self._harp is not None:
             self._harp.request_syringe_stop()
         self.state_changed.emit(ControllerState.STOPPING.value)
@@ -230,16 +241,41 @@ class RecordingController(QtCore.QObject):
     def test_do3_pulse(self, behavior_port: str, width_s: float) -> bool:
         return self.test_pulse(behavior_port, width_s, channel=3)
 
-    def test_pulse(self, behavior_port: str, width_s: float, *, channel: int) -> bool:
+    def test_p1_pulse(self, behavior_port: str, width_s: float) -> bool:
+        return self.test_pulse(behavior_port, width_s, channel=1)
+
+    def test_delivery_pulse(self, behavior_port: str, width_s: float, *, channel: int) -> bool:
+        return self.test_pulse(behavior_port, width_s, channel=channel, mirror_do3=True)
+
+    def test_sound(self, port: str, sound_id: int, duration_s: float, *, behavior_port: str) -> bool:
+        if (not port.strip() or port.strip().casefold() == behavior_port.strip().casefold()
+                or not isinstance(sound_id, int) or not 0 <= sound_id <= 31
+                or not 0.001 <= duration_s <= 86_400):
+            self.error_message.emit("Sound test requires a separate COM port, Sound ID 0–31, and a valid duration.")
+            return False
+        with self._state_lock:
+            if self._state not in (ControllerState.IDLE, ControllerState.PREVIEWING):
+                return False
+            self._pulse_test_return_state = self._state
+            self._state = ControllerState.TESTING_OUTPUT
+        self._pulse_test_stop.clear()
+        self.state_changed.emit(ControllerState.TESTING_OUTPUT.value)
+        self.status_message.emit(f"Playing Sound ID {sound_id} on {port}...")
+        self._commands.put(("test_sound", (port.strip(), sound_id, duration_s)))
+        return True
+
+    def test_pulse(self, behavior_port: str, width_s: float, *, channel: int,
+                   mirror_do3: bool = False) -> bool:
         """Queue one immediate pulse while idle or previewing."""
         port = str(behavior_port).strip()
         width = float(width_s)
         if not port:
             self.error_message.emit("Harp Behavior port is required.")
             return False
-        if channel not in (2, 3) or not 0.001 <= width <= (60.0 if channel == 3 else 86_400.0):
+        allowed = (0, 2) if mirror_do3 else (1, 2, 3)
+        if channel not in allowed or not 0.001 <= width <= (86_400.0 if channel == 2 else 60.0):
             self.error_message.emit(
-                f"DO{channel} test pulse width is out of range."
+                f"{output_label(channel)} test pulse width is out of range."
             )
             return False
         with self._state_lock:
@@ -253,10 +289,11 @@ class RecordingController(QtCore.QObject):
         self._pulse_test_stop.clear()
         self.state_changed.emit(ControllerState.TESTING_OUTPUT.value)
         self.status_message.emit(
-            f"Sending one {width:g}-second DO{channel} test pulse on {port}..."
+            f"Sending one {width:g}-second {output_label(channel)} test pulse on {port}..."
         )
         self._commands.put(
-            ("test_pulse", {"behavior_port": port, "width_s": width, "channel": channel})
+            ("test_pulse", {"behavior_port": port, "width_s": width, "channel": channel,
+                            "mirror_do3": mirror_do3})
         )
         return True
 
@@ -264,6 +301,8 @@ class RecordingController(QtCore.QObject):
         if self._shutdown_requested:
             return self._shutdown_complete.wait(timeout_s)
         self._shutdown_requested = True
+        if self._trials is not None:
+            self._trials.request_stop()
         if self._harp is not None:
             self._harp.request_syringe_stop()
         self._pulse_test_stop.set()
@@ -294,6 +333,20 @@ class RecordingController(QtCore.QObject):
                     self.recording_stopped.emit(summary)
                 elif command == "test_pulse":
                     self._handle_test_pulse(payload)
+                elif command == "test_sound":
+                    self._handle_test_sound(payload)
+                elif command == "trial_tail":
+                    session, deadline = payload
+                    if self._session is session and self.state == ControllerState.RECORDING:
+                        self._schedule_stop(deadline, session.settings)
+                elif command == "trial_error":
+                    session, message = payload
+                    if self._session is session:
+                        self._set_state(ControllerState.STOPPING)
+                        summary = self._stop_resources(finalize=True, result="error", error=message)
+                        self._set_state(ControllerState.IDLE)
+                        self.recording_stopped.emit(summary)
+                        self.error_message.emit(f"Trial program stopped: {message}")
                 elif command == "shutdown":
                     result = (
                         "application_closed"
@@ -372,16 +425,41 @@ class RecordingController(QtCore.QObject):
 
     def _handle_test_pulse(self, payload: dict[str, Any]) -> None:
         return_state = self._pulse_test_return_state
-        label = f"DO{payload['channel']}"
+        mirrored = payload.get("mirror_do3", False)
+        label = output_label(payload['channel']) + (" + DO3" if mirrored else "")
         try:
             with self._state_lock:
                 shared_harp = self._harp
-            if return_state == ControllerState.PREVIEWING and shared_harp is not None:
+            if mirrored:
+                tester = shared_harp
+                owned = tester is None
+                try:
+                    if owned:
+                        tester = self._harp_factory(payload["behavior_port"], set(), None,
+                                                    camera_events=False, output_only=True)
+                        tester.open(t0=time.perf_counter())
+                    result = tester.run_test_delivery(
+                        channel=payload["channel"], width_s=payload["width_s"],
+                        stop_event=self._pulse_test_stop,
+                    )
+                finally:
+                    if owned and tester is not None:
+                        tester.close()
+            elif return_state == ControllerState.PREVIEWING and shared_harp is not None:
                 result = shared_harp.run_test_pulse(
                     channel=payload["channel"],
                     width_s=float(payload["width_s"]),
                     stop_event=self._pulse_test_stop,
                 )
+            elif payload["channel"] == 1:
+                tester = self._harp_factory(payload["behavior_port"], set(), None,
+                                            camera_events=False, output_only=True)
+                try:
+                    tester.open(t0=time.perf_counter())
+                    result = tester.run_test_pulse(channel=1, width_s=payload["width_s"],
+                                                  stop_event=self._pulse_test_stop)
+                finally:
+                    tester.close()
             else:
                 tester = self._pulse_test_factory(
                     payload["behavior_port"], channel=payload["channel"]
@@ -415,11 +493,27 @@ class RecordingController(QtCore.QObject):
                     return_state = ControllerState.IDLE
             self._set_state(return_state)
 
+    def _handle_test_sound(self, payload) -> None:
+        card = self._sound_factory(payload[0])
+        try:
+            card.open(t0=time.perf_counter())
+            result = card.play(payload[1], payload[2], self._pulse_test_stop)
+            self.status_message.emit("Sound test completed." if result["completed"] else "Sound test cancelled.")
+        except Exception as exc:
+            log.exception("Sound test failed")
+            self.error_message.emit(f"Sound test failed: {exc}")
+        finally:
+            card.close()
+            self._pulse_test_stop.clear()
+            self._set_state(self._pulse_test_return_state)
+
     def _handle_start_recording(self, settings: RecorderSettings) -> None:
         self._stop_resources(finalize=False, result="preview_to_record")
         session: RecordingSession | None = None
         harp: HarpCameraController | None = None
         capture: SpinnakerRecorder | None = None
+        sound: SoundCard | None = None
+        trials: TrialCoordinator | None = None
         channels: set[int] = set()
         try:
             session = self._session_factory(settings)
@@ -437,10 +531,25 @@ class RecordingController(QtCore.QObject):
                 camera_events=bool(channels),
             )
             if specs:
-                capture = self._make_capture(settings, save_video=True)
+                capture = self._make_capture(settings, save_video=settings.save_video)
 
             # Validated, sequence-sensitive rig order.
             harp.open(t0=t0)
+            if settings.program == PROGRAM_SOUND:
+                sound = self._sound_factory(settings.sound_port)
+                sound.open(t0=t0, path=session.sound_playback_path())
+            if settings.is_trial_program:
+                def tail_ready(deadline):
+                    harp.set_recording_deadline(deadline)
+                    self._commands.put(("trial_tail", (session, deadline)))
+                trials = TrialCoordinator(
+                    settings, harp, sound, on_tail=tail_ready,
+                    on_error=lambda message: self._commands.put(("trial_error", (session, message))),
+                )
+                trials.open_log(session.trials_path(), t0=t0)
+                with self._state_lock:
+                    self._trials = trials
+                    self._sound = sound
             if channels:
                 harp.stop_all_outputs()
                 harp.set_frequencies(rates)
@@ -451,16 +560,20 @@ class RecordingController(QtCore.QObject):
             recording_started_perf = time.perf_counter()
             automatic_stop_perf = (
                 recording_started_perf + settings.duration_s
-                if settings.duration_s > 0
+                if settings.duration_s > 0 and not settings.is_trial_program
                 else None
             )
             with self._state_lock:
                 self._harp = harp
             if self._shutdown_requested:
                 raise RuntimeError("Recording startup cancelled while closing")
+            output_options = {}
+            if trials is not None:
+                output_options["on_trials_armed"] = lambda: trials.start(origin=recording_started_perf)
             harp.start_recording_outputs(
                 recording_start_perf=recording_started_perf,
                 automatic_stop_perf=automatic_stop_perf,
+                **output_options,
             )
 
             with self._state_lock:
@@ -478,27 +591,19 @@ class RecordingController(QtCore.QObject):
             ]
             if settings.piezo.enabled:
                 selected_sources.append("Piezo")
+            camera_mode = ("saving videos" if settings.save_video else "cameras preview only; no videos saved") if specs else "no cameras selected"
             self.status_message.emit(
-                f"Recording {', '.join(selected_sources)} to {session.folder}"
+                f"Task running: {', '.join(selected_sources)} ({camera_mode}). Data: {session.folder}"
             )
-            if settings.duration_s > 0:
-                if settings.do3_enabled:
-                    stop_command_perf = (
-                        automatic_stop_perf
-                        - settings.do3_pulse_width_ms / 1000.0
-                    )
-                else:
-                    # With markers disabled there is no reserved final window.
-                    stop_command_perf = automatic_stop_perf
-                delay_s = max(
-                    0.0, stop_command_perf - time.perf_counter()
-                )
-                self._auto_stop_timer = threading.Timer(
-                    delay_s, lambda: self.stop_recording(automatic=True)
-                )
-                self._auto_stop_timer.daemon = True
-                self._auto_stop_timer.start()
+            if automatic_stop_perf is not None:
+                self._schedule_stop(automatic_stop_perf, settings)
         except Exception as exc:
+            for resource in (trials, sound):
+                if resource is not None:
+                    try:
+                        resource.close()
+                    except Exception:
+                        log.exception("Could not close trial/sound resource after startup failure")
             if harp is not None:
                 try:
                     harp.stop_recording_outputs(send_final=False)
@@ -521,22 +626,38 @@ class RecordingController(QtCore.QObject):
                     log.exception("Could not release Harp after startup failure")
             with self._state_lock:
                 self._harp = None
+                self._trials = None
+                self._sound = None
             if session is not None:
                 try:
                     session.finish(
                         {
                             "result": "startup_failed",
+                            "save_video": settings.save_video,
                             "ended_at": dt.datetime.now().isoformat(
                                 timespec="seconds"
                             ),
                             "error": str(exc),
                             "do2": harp.diagnostics["do2"] if harp is not None else {},
                             "do3": harp.diagnostics["do3"] if harp is not None else {},
+                            "p1": harp.diagnostics.get("p1", {}) if harp is not None else {},
+                            "p0": harp.diagnostics.get("p0", {}) if harp is not None else {},
+                            "sound": sound.diagnostics if sound is not None else {},
+                            "trials": trials.diagnostics if trials is not None else {},
                         }
                     )
                 except Exception:
                     log.exception("Could not save startup-failure summary")
             raise
+
+    def _schedule_stop(self, deadline: float, settings: RecorderSettings) -> None:
+        self._cancel_auto_stop()
+        self._automatic_stop_perf = deadline
+        due = deadline - (settings.do3_pulse_width_ms / 1000 if settings.independent_do3_markers else 0)
+        self._auto_stop_timer = threading.Timer(max(0.0, due - time.perf_counter()),
+                                               lambda: self.stop_recording(automatic=True))
+        self._auto_stop_timer.daemon = True
+        self._auto_stop_timer.start()
 
     def _make_capture(
         self, settings: RecorderSettings, *, save_video: bool
@@ -598,6 +719,14 @@ class RecordingController(QtCore.QObject):
             started_perf = self._recording_started_perf
             started_wall = self._recording_started_wall
 
+        trials, sound = self._trials, self._sound
+        if trials is not None:
+            try:
+                trials.close()
+            except Exception as exc:
+                log.exception("Could not finalize trials")
+                error = "; ".join(filter(None, (error, str(exc))))
+
         if harp is not None and started_perf is not None:
             try:
                 harp.stop_recording_outputs(
@@ -619,6 +748,14 @@ class RecordingController(QtCore.QObject):
                 capture.stop()
             except Exception as exc:
                 log.exception("Could not completely release cameras")
+                error = "; ".join(filter(None, (error, str(exc))))
+        # Trial cancellation already stops active playback. Port closure's
+        # redundant Stop handshake must not consume DO3's reserved final window.
+        if sound is not None:
+            try:
+                sound.close()
+            except Exception as exc:
+                log.exception("Could not close Sound Card")
                 error = "; ".join(filter(None, (error, str(exc))))
         try:
             camera_summary = capture.summary() if capture is not None else {}
@@ -664,6 +801,7 @@ class RecordingController(QtCore.QObject):
             ),
             "ended_at": dt.datetime.now().isoformat(timespec="seconds"),
             "duration_s": round(duration, 6),
+            "save_video": session.settings.save_video if session is not None else False,
             "cameras": camera_summary,
             "harp_pulse_counts": pulse_counts,
             "harp_parsed_frames": harp_diagnostics.get(
@@ -676,6 +814,11 @@ class RecordingController(QtCore.QObject):
             "harp_reader_error": reader_error,
             "do2": dict(harp_diagnostics.get("do2", {})),
             "do3": dict(harp_diagnostics.get("do3", {})),
+            "p1": dict(harp_diagnostics.get("p1", {})),
+            "p0": dict(harp_diagnostics.get("p0", {})),
+            "sound": sound.diagnostics if sound is not None else {},
+            "trials": trials.diagnostics if trials is not None else {},
+            "program": session.settings.program if session is not None else None,
             "piezo": {
                 "selected": (
                     session.settings.piezo.enabled
@@ -725,6 +868,8 @@ class RecordingController(QtCore.QObject):
             self._capture = None
             self._harp = None
             self._session = None
+            self._trials = None
+            self._sound = None
             self._automatic_stop_perf = None
             self._recording_started_perf = None
             self._recording_started_wall = None

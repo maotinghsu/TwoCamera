@@ -1,8 +1,8 @@
 """Camera/piezo Harp Behavior controller.
 
-This intentionally contains no lick, reward, or sound-card behavior.  It uses
-the same camera registers and pause/flush timing as the validated Go/NoGo rig
-implementation.
+This contains no lick scoring or sound-card behavior. P0/P1 supply pulses use
+the same paced output transport as DO2/DO3. Camera setup retains the validated
+Go/NoGo rig sequence.
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .session import RecordingSession
-from .settings import PiezoSettings, RecorderSettings
-from .outputs import PulseOutput
+from .settings import PiezoSettings, RecorderSettings, PROGRAM_P1, PROGRAM_RANDOM_REWARD
+from .outputs import PulseOutput, MirroredPulseOutput
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +39,7 @@ class Reg(enum.IntEnum):
     OUTPUT_SET = 34
     OUTPUT_CLEAR = 35
     ANALOG_DATA = 44
+    OUTPUT_PULSE_ENABLE = 45
     EVENT_ENABLE = 77
     START_CAMERAS = 78
     STOP_CAMERAS = 79
@@ -67,8 +68,18 @@ class CameraEvents(enum.IntFlag):
 
 
 class DigitalOutputs(enum.IntFlag):
+    P0 = 0x0008  # SupplyPort0 (12 V reward valve).
+    P1 = 0x0010  # SupplyPort1 (12 V), NOT DOPort1 (0x0002).
     DO2 = 0x1000
     DO3 = 0x2000
+
+
+OUTPUT_MASKS = {0: DigitalOutputs.P0, 1: DigitalOutputs.P1,
+                2: DigitalOutputs.DO2, 3: DigitalOutputs.DO3}
+
+
+def output_label(channel: int) -> str:
+    return f"P{channel}" if channel in (0, 1) else f"DO{channel}"
 
 
 _TYPE_STRUCT = {
@@ -364,18 +375,26 @@ class HarpCameraController:
         serial_factory: Callable[..., Any] | None = None,
         heartbeat_interval_s: float = 1.0,
         clear_reply_timeout_s: float = 0.05,
+        output_only: bool = False,
     ) -> None:
         selected = tuple(sorted(set(int(channel) for channel in channels)))
         piezo_settings = piezo or PiezoSettings(enabled=False)
         if any(channel not in (0, 1) for channel in selected):
             raise ValueError("channels may contain only Camera 0 and Camera 1")
-        if not selected and not piezo_settings.enabled:
+        if not selected and not piezo_settings.enabled and not output_only:
             raise ValueError("select at least one camera event or Piezo")
         self.behavior_port = behavior_port
         self.channels = selected
         self.session = session
         self.piezo = piezo_settings
         self._camera_events = bool(camera_events and selected)
+        self._output_only = output_only
+        self._p1_prepared = False
+        self._p1_original_pulse_mask: int | None = None
+        self._delivery_channels: tuple[int, int] | None = None
+        self._delivery_original_pulse_mask: int | None = None
+        self._config_lock = threading.Lock()
+        self._pending_config: dict[tuple[int, int], dict[str, Any]] = {}
         self._serial_factory = serial_factory
         self._heartbeat_interval_s = max(
             0.01, float(heartbeat_interval_s)
@@ -390,7 +409,7 @@ class HarpCameraController:
         self._pending_outputs: dict[tuple[int, int], dict[str, Any]] = {}
         self._output_stats = {
             (channel, active): {"confirmed": 0, "retries": 0, "unconfirmed": 0}
-            for channel in (2, 3) for active in (False, True)
+            for channel in (0, 1, 2, 3) for active in (False, True)
         }
         self._pause_reader = threading.Event()
         self._stop_reader = threading.Event()
@@ -425,11 +444,20 @@ class HarpCameraController:
         self._piezo_last_flush = 0.0
         self._piezo_error = ""
         settings = session.settings if session is not None else RecorderSettings()
+        self._trial_program = session is not None and settings.is_trial_program
+        self._random_reward = session is not None and settings.program == PROGRAM_RANDOM_REWARD
         self._outputs = {
+            0: PulseOutput(0, self._write_output_level, enabled=False,
+                           width_s=settings.random_reward.p0_width_ms / 1000),
+            1: PulseOutput(
+                1, self._write_output_level,
+                enabled=session is not None and settings.program == PROGRAM_P1,
+                width_s=settings.p1_pulse_width_ms / 1000,
+            ),
             2: PulseOutput(
                 2, self._write_output_level,
                 enabled=session is not None and settings.do2_enabled,
-                width_s=settings.do2_single_width_s,
+                width_s=settings.syringe_width_s,
                 delay_s=settings.do2_single_delay_s,
             ),
             3: PulseOutput(
@@ -439,6 +467,18 @@ class HarpCameraController:
                 interval_s=settings.do3_interval_s,
             ),
         }
+        self._delivery: MirroredPulseOutput | None = None
+        if self._random_reward:
+            channel = settings.random_reward.channel
+            self._outputs[2].enabled = channel == 2
+            self._outputs[3] = PulseOutput(
+                3, self._write_output_level, enabled=True,
+                width_s=settings.random_reward.width_s, marker_mode=False,
+            )
+            self._delivery = self._make_delivery_output(
+                channel, settings.random_reward.width_s, self._outputs[3],
+            )
+            self._outputs[channel] = self._delivery
         self.parser_errors = 0
         self.reader_error = ""
         self.parsed_frames = 0
@@ -469,6 +509,12 @@ class HarpCameraController:
                 "do3": {**self._outputs[3].diagnostics,
                         "set_confirmation": output_stats[3, True],
                         "clear_confirmation": output_stats[3, False]},
+                "p1": {**self._outputs[1].diagnostics,
+                       "set_confirmation": output_stats[1, True],
+                       "clear_confirmation": output_stats[1, False]},
+                "p0": {**self._outputs[0].diagnostics,
+                       "set_confirmation": output_stats[0, True],
+                       "clear_confirmation": output_stats[0, False]},
                 "piezo": {
                     "enabled": self.piezo.enabled,
                     "sample_count": self._piezo_sample_count,
@@ -543,7 +589,9 @@ class HarpCameraController:
             if self.session is not None:
                 for channel, output in self._outputs.items():
                     path = (
-                        self.session.do2_pulses_path() if channel == 2
+                        self.session.p0_pulses_path() if channel == 0
+                        else self.session.p1_pulses_path() if channel == 1
+                        else self.session.do2_pulses_path() if channel == 2
                         else self.session.do3_pulses_path()
                     )
                     output.open_log(path, t0=self._t0)
@@ -575,7 +623,7 @@ class HarpCameraController:
                 MSG_WRITE,
                 Reg.EVENT_ENABLE,
                 PayloadType.U8,
-                event_mask(
+                int(CameraEvents.CAMERA0) if self._output_only else event_mask(
                     self.channels if self._camera_events else (),
                     include_piezo=self.piezo.enabled,
                 ),
@@ -605,6 +653,10 @@ class HarpCameraController:
                 daemon=True,
             )
             self._reader_thread.start()
+            if self._outputs[1].enabled:
+                self.prepare_p1()
+            if self._delivery is not None:
+                self.prepare_delivery(self._delivery.channel)
             log.info(
                 "Harp stream opened in Active mode "
                 "(%s; camera_events=%s; piezo=%s)",
@@ -613,32 +665,9 @@ class HarpCameraController:
                 self.piezo.enabled,
             )
         except Exception:
-            if self._serial is not None:
-                try:
-                    self._force_outputs_low()
-                    self._write_frames(
-                        [
-                            build_harp_message(
-                                MSG_WRITE,
-                                Reg.OPERATION_CONTROL,
-                                PayloadType.U8,
-                                OP_MODE_STANDBY,
-                            ),
-                            build_harp_message(
-                                MSG_WRITE,
-                                Reg.EVENT_ENABLE,
-                                PayloadType.U8,
-                                0,
-                            ),
-                        ],
-                        reset_input=False,
-                        settle_s=0.0,
-                    )
-                except Exception:
-                    log.exception(
-                        "Could not return Harp to Standby after open failure"
-                    )
-            self._close_files_and_serial()
+            # Configuration can now fail after the reader starts. Stop/join it,
+            # restore P1 configuration, and enter Standby before releasing COM5.
+            self.close()
             raise
 
     def stop_all_outputs(self) -> None:
@@ -688,34 +717,88 @@ class HarpCameraController:
     def start_recording_outputs(
         self, *, recording_start_perf: float,
         automatic_stop_perf: float | None = None,
+        on_trials_armed: Callable[[], None] | None = None,
     ) -> None:
         # DO2 is armed before waiting for the complete DO3 start marker. Its
         # zero-delay deadline must not be postponed by the marker width.
         try:
-            self._outputs[2].start(
-                origin=recording_start_perf, deadline=automatic_stop_perf
-            )
+            if self._delivery is not None:
+                self._delivery.arm_trials(origin=recording_start_perf)
+                self._outputs[3].arm_trials(origin=recording_start_perf)
+                if on_trials_armed is not None:
+                    on_trials_armed()
+                return
+            if self._trial_program:
+                for channel in (1, 2):
+                    self._outputs[channel].arm_trials(origin=recording_start_perf)
+                if on_trials_armed is not None:
+                    on_trials_armed()
+            else:
+                self._outputs[2].start(
+                    origin=recording_start_perf, deadline=automatic_stop_perf
+                )
             self._outputs[3].start(
                 origin=recording_start_perf, deadline=automatic_stop_perf
             )
         except Exception:
+            if self._delivery is not None:
+                self._delivery.cancel()
             self._outputs[2].cancel()
             self._outputs[3].cancel()
             self._force_outputs_low()
             raise
 
     def request_syringe_stop(self) -> None:
+        if self._delivery is not None:
+            self._delivery.request_stop()
         self._outputs[2].request_stop()
+        self._outputs[1].request_stop()
+
+    def trial_pulse(self, channel: int) -> dict[str, Any]:
+        if channel not in (1, 2) or not self._outputs[channel].enabled:
+            raise ValueError("Trial output is not selected")
+        return self._outputs[channel].trial_pulse()
+
+    def trial_delivery_pulse(self) -> dict[str, Any]:
+        if self._delivery is None:
+            raise ValueError("Random reward/infusion is not selected")
+        return self._delivery.trial_pulse()
+
+    def _make_delivery_output(self, channel, width_s, mirror, *,
+                              record_pulses=True, stop_event=None):
+        def write_level(_channel, active):
+            sent = self._write_output_mask_level(
+                (channel, 3), active, stop_event=delivery._stop,
+            )
+            if active:
+                mirror._state = "high"
+            return sent
+        delivery = MirroredPulseOutput(
+            channel, write_level, mirror=mirror, width_s=width_s,
+            record_pulses=record_pulses, stop_event=stop_event,
+        )
+        return delivery
+
+    def set_recording_deadline(self, deadline: float) -> None:
+        if not self._random_reward:
+            self._outputs[3].set_deadline(deadline)
 
     def stop_recording_outputs(
         self, *, send_final: bool, automatic_stop_perf: float | None = None,
     ) -> None:
+        if self._random_reward:
+            self._delivery.cancel()
+            if automatic_stop_perf is not None:
+                PulseOutput.wait_until(automatic_stop_perf)
+            self._force_outputs_low()
+            return
         # Manual Stop requests syringe cancellation without delaying DO3.
         # Timed Stop leaves it available until its own absolute deadline.
         if automatic_stop_perf is None:
             # Signal DO2 immediately, but do not join its acknowledgement/retry
             # work before DO3 finishes its independent final-marker protocol.
             self._outputs[2].request_stop()
+            self._outputs[1].request_stop()
         try:
             self._outputs[3].finish_markers(
                 send_final=send_final, deadline=automatic_stop_perf
@@ -724,17 +807,18 @@ class HarpCameraController:
             if automatic_stop_perf is not None:
                 PulseOutput.wait_until(automatic_stop_perf)
             self._outputs[2].cancel()
+            self._outputs[1].cancel()
             self._force_outputs_low()
 
     @staticmethod
     def _output_frame(channel: int, *, active: bool) -> bytes:
-        if channel not in (2, 3):
-            raise ValueError("Output must be DO2 or DO3")
+        if channel not in OUTPUT_MASKS:
+            raise ValueError("Output must be P0, P1, DO2 or DO3")
         return build_harp_message(
             MSG_WRITE,
             Reg.OUTPUT_SET if active else Reg.OUTPUT_CLEAR,
             PayloadType.U16,
-            int(DigitalOutputs.DO2 if channel == 2 else DigitalOutputs.DO3),
+            int(OUTPUT_MASKS[channel]),
         )
 
     def _write_command_locked(
@@ -760,10 +844,18 @@ class HarpCameraController:
     def _write_output_level(
         self, channel: int, active: bool, *, stop_event: threading.Event | None = None,
     ) -> float:
+        return self._write_output_mask_level((channel,), active, stop_event=stop_event)
+
+    def _write_output_mask_level(
+        self, channels: tuple[int, ...], active: bool, *,
+        stop_event: threading.Event | None = None,
+    ) -> float:
         serial_port = self._serial
         if serial_port is None:
             raise RuntimeError("Harp controller is not open")
-        frame = self._output_frame(channel, active=active)
+        mask = sum(int(OUTPUT_MASKS[channel]) for channel in channels)
+        frame = build_harp_message(MSG_WRITE, Reg.OUTPUT_SET if active else Reg.OUTPUT_CLEAR,
+                                   PayloadType.U16, mask)
         # The serial driver's success is not proof that the board accepted a
         # command. Match BOTH register and mask, so DO3 SET cannot confirm DO2
         # SET, and a CLEAR reply cannot confirm a rising edge.
@@ -772,17 +864,17 @@ class HarpCameraController:
             self._reader_thread is not None
             and not self._stop_reader.is_set()
         )
-        mask = int(DigitalOutputs.DO2 if channel == 2 else DigitalOutputs.DO3)
         key = (int(frame[2]), mask)
         edge_name = "set" if active else "clear"
         level_name = "HIGH" if active else "LOW"
+        label = " + ".join(output_label(channel) for channel in channels)
 
         def check_rising_allowed() -> None:
             if active and (
                 (stop_event is not None and stop_event.is_set())
-                or not self._outputs[channel].rising_permitted()
+                or any(not self._outputs[channel].rising_permitted() for channel in channels)
             ):
-                raise IOError(f"DO{channel} HIGH cancelled before confirmation; forcing LOW")
+                raise IOError(f"{label} HIGH cancelled before confirmation; forcing LOW")
 
         for attempt in range(3 if verify else 1):
             pending: dict[str, Any] = {"event": threading.Event(), "error": False}
@@ -802,24 +894,28 @@ class HarpCameraController:
                 pending["event"].wait(max(0.0, reply_deadline - time.perf_counter()))
                 if pending["event"].is_set() and not pending["error"]:
                     with self._output_reply_lock:
-                        self._output_stats[channel, active]["confirmed"] += 1
-                    log.info("DO%d %s confirmed (attempt %d, command %.6f s)",
-                             channel, level_name, attempt + 1, sent_perf - self._t0)
+                        for channel in channels:
+                            self._output_stats[channel, active]["confirmed"] += 1
+                    log.info("%s %s confirmed (attempt %d, command %.6f s)",
+                             label, level_name, attempt + 1, sent_perf - self._t0)
                     return sent_perf
                 if attempt < 2:
                     with self._output_reply_lock:
-                        self._output_stats[channel, active]["retries"] += 1
-                    log.warning("DO%d %s not acknowledged; retrying only DO%d", channel, edge_name, channel)
+                        for channel in channels:
+                            self._output_stats[channel, active]["retries"] += 1
+                    log.warning("%s %s not acknowledged; retrying only %s", label, edge_name, label)
             finally:
                 if verify:
                     with self._output_reply_lock:
                         if self._pending_outputs.get(key) is pending:
                             del self._pending_outputs[key]
         with self._output_reply_lock:
-            self._output_stats[channel, active]["unconfirmed"] += 1
-        raise IOError(f"DO{channel} {level_name} was not confirmed by Harp after 3 {edge_name} attempts; check the physical TTL line")
+            for channel in channels:
+                self._output_stats[channel, active]["unconfirmed"] += 1
+        raise IOError(f"{label} {level_name} was not confirmed by Harp after 3 {edge_name} attempts; check the physical output line")
 
     def _handle_output_reply(self, frame: bytes) -> None:
+        self._handle_config_reply(frame)
         if frame[2] not in (int(Reg.OUTPUT_SET), int(Reg.OUTPUT_CLEAR)) or (frame[0] & ~MSG_ERROR_FLAG) != MSG_WRITE:
             return
         if (frame[4] & ~0x10) != int(PayloadType.U16):
@@ -837,20 +933,125 @@ class HarpCameraController:
     def _force_outputs_low(self) -> None:
         if self._serial is None:
             return
-        for channel in (2, 3):
+        if self._delivery_channels is not None:
+            try:
+                self._write_output_mask_level(self._delivery_channels, False)
+            except Exception as exc:
+                for channel in self._delivery_channels:
+                    self._outputs[channel]._record_error(exc)
+        for channel in ((1, 2, 3) if self._p1_prepared else (2, 3)):
+            if self._delivery_channels is not None and channel in self._delivery_channels:
+                continue
             try:
                 self._write_output_level(channel, False)
             except Exception as exc:
                 self._outputs[channel]._record_error(exc)
 
+    def prepare_p1(self) -> None:
+        """Disable only P1's autonomous pulse timer; keep all other bits intact."""
+        with self._config_lock:
+            if self._p1_prepared:
+                return
+            # Flag before I/O so cleanup also clears a partially configured line.
+            self._p1_prepared = True
+            self._write_output_level(1, False)
+            original = self._config_exchange(MSG_READ)
+            self._p1_original_pulse_mask = original
+            self._config_exchange(MSG_WRITE, original & ~int(DigitalOutputs.P1))
+
+    def prepare_delivery(self, channel: int) -> None:
+        if channel not in (0, 2):
+            raise ValueError("Delivery output must be P0 or DO2")
+        with self._config_lock:
+            if self._delivery_channels == (channel, 3):
+                return
+            if self._delivery_channels is not None:
+                raise RuntimeError("A different delivery output is already prepared")
+            # Track ownership before I/O so even partial startup is cleared.
+            self._delivery_channels = (channel, 3)
+            self._write_output_mask_level(self._delivery_channels, False)
+            original = self._config_exchange(MSG_READ)
+            self._delivery_original_pulse_mask = original
+            mask = int(OUTPUT_MASKS[channel] | DigitalOutputs.DO3)
+            self._config_exchange(MSG_WRITE, original & ~mask)
+
+    def _restore_delivery(self) -> None:
+        with self._config_lock:
+            if self._delivery_original_pulse_mask is not None:
+                self._config_exchange(MSG_WRITE, self._delivery_original_pulse_mask)
+                self._delivery_original_pulse_mask = None
+            self._delivery_channels = None
+
+    def run_test_delivery(self, *, channel: int, width_s: float,
+                          stop_event: threading.Event) -> dict[str, Any]:
+        """Use the recording pulse path without opening recording files."""
+        if channel not in (0, 2) or not 0.001 <= width_s <= (60 if channel == 0 else 86_400):
+            raise ValueError("Delivery test pulse width is out of range")
+        if stop_event.is_set():
+            return {"actual_width_s": 0.0, "completed": False,
+                    "cancelled_before_start": True}
+        mirror = PulseOutput(3, self._write_output_level, enabled=True,
+                             width_s=width_s, marker_mode=False)
+        delivery = self._make_delivery_output(channel, width_s, mirror,
+                                             record_pulses=False, stop_event=stop_event)
+        try:
+            self.prepare_delivery(channel)
+            result = delivery.trial_pulse()
+            edges = result["edges"]
+            return {**result, "requested_width_s": width_s,
+                    "actual_width_s": edges[1] - edges[0] if edges else 0.0,
+                    "cancelled_before_start": edges is None}
+        finally:
+            # Restore only after clearing the pair, even when HIGH was unconfirmed.
+            try:
+                self._write_output_mask_level((channel, 3), False)
+            finally:
+                self._restore_delivery()
+
+    def _config_exchange(self, msg_type: int, value: int = 0) -> int:
+        address = int(Reg.OUTPUT_PULSE_ENABLE)
+        if msg_type == MSG_READ:
+            body = bytes([MSG_READ, 4, address, 0xFF, int(PayloadType.U16)])
+            frame = body + bytes([sum(body) & 0xFF])
+        else:
+            frame = build_harp_message(MSG_WRITE, address, PayloadType.U16, value)
+        key = (msg_type, address)
+        for _ in range(3):
+            pending = {"event": threading.Event(), "error": False, "value": None,
+                       "expected": value if msg_type == MSG_WRITE else None}
+            with self._output_reply_lock:
+                self._pending_config[key] = pending
+            try:
+                with self._serial_lock:
+                    self._write_command_locked(frame)
+                if pending["event"].wait(self._output_reply_timeout_s) and not pending["error"]:
+                    return pending["value"]
+            finally:
+                with self._output_reply_lock:
+                    self._pending_config.pop(key, None)
+        raise IOError("Could not confirm output direct-control configuration (register 45)")
+
+    def _handle_config_reply(self, frame: bytes) -> None:
+        key = (frame[0] & ~MSG_ERROR_FLAG, frame[2])
+        offset = 11 if frame[4] & 0x10 else 5
+        if (frame[4] & ~0x10) != PayloadType.U16 or len(frame) != offset + 3:
+            return
+        value = int.from_bytes(frame[offset:offset + 2], "little")
+        with self._output_reply_lock:
+            pending = self._pending_config.get(key)
+            if pending is not None and (pending["expected"] is None or pending["expected"] == value):
+                pending["error"] = bool(frame[0] & MSG_ERROR_FLAG)
+                pending["value"] = value
+                pending["event"].set()
+
     def run_test_pulse(
         self, *, channel: int, width_s: float, stop_event: threading.Event,
     ) -> dict[str, Any]:
         """Test one line through the active reader without resetting input."""
-        if channel not in (2, 3):
-            raise ValueError("Test output must be DO2 or DO3")
+        if channel not in OUTPUT_MASKS:
+            raise ValueError("Test output must be P1, DO2 or DO3")
         width = float(width_s)
-        if not 0.001 <= width <= (60.0 if channel == 3 else 86_400.0):
+        if not 0.001 <= width <= (86_400.0 if channel == 2 else 60.0):
             raise ValueError(f"DO{channel} test pulse width is out of range")
         if stop_event.is_set():
             return {"actual_width_s": 0.0, "completed": False,
@@ -858,6 +1059,8 @@ class HarpCameraController:
         rising = None
         falling = None
         try:
+            if channel == 1:
+                self.prepare_p1()
             rising = self._write_output_level(channel, True, stop_event=stop_event)
             completed = PulseOutput.wait_until(rising + width, stop_event)
             falling = self._write_output_level(channel, False)
@@ -888,6 +1091,16 @@ class HarpCameraController:
                 self.stop_all_outputs()
             except Exception:
                 log.exception("Could not stop Harp camera outputs during close")
+        if self._p1_original_pulse_mask is not None:
+            try:
+                self._config_exchange(MSG_WRITE, self._p1_original_pulse_mask)
+            except Exception as exc:
+                self._outputs[1]._record_error(exc)
+        try:
+            self._restore_delivery()
+        except Exception as exc:
+            for channel in self._delivery_channels or ():
+                self._outputs[channel]._record_error(exc)
         # Stop the keepalive reader before writing Standby so it cannot
         # immediately re-assert Active mode after cleanup.
         self._stop_reader.set()

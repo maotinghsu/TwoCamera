@@ -339,3 +339,33 @@ def test_stop_waits_for_get_next_image_before_end_acquisition():
     assert not camera.end_during_get
     assert camera.deinitialized
     assert pyspin.system.released
+
+
+@pytest.mark.parametrize("triggered", [False, True])
+def test_preview_acquires_without_video_dependencies_or_files(tmp_path, triggered):
+    settings, session = make_session(tmp_path, enabled=(1,))
+    camera = FakeCamera("22038047", images=(FakeImage(1_000_000_000), FakeImage(1_016_666_667)))
+    pyspin = FakePySpin({"22038047": camera})
+    recorder = SpinnakerRecorder(
+        (CameraSpec.from_settings(settings.selected_cameras[0]),),
+        save_video=False, pyspin=pyspin,
+    )
+    try:
+        if triggered:
+            recorder.start(session, t0=time.perf_counter(), triggered=True)
+        else:
+            recorder.start_preview()
+        wait_until(lambda: recorder.preview_snapshot()[1]["captured"] == 2)
+        snapshot = recorder.preview_snapshot()[1]
+        assert snapshot["frame"] is not None and snapshot["saved"] == 0
+        assert snapshot["triggered"] is triggered and snapshot["save_video"] is False
+        assert camera.TriggerMode.value == (pyspin.TriggerMode_On if triggered else pyspin.TriggerMode_Off)
+        assert not recorder._writers and not recorder._timestamp_files
+        assert not recorder._queues and not recorder._save_threads
+        assert recorder._cv2 is None  # Preview must not import/require OpenCV.
+        assert not list(session.folder.glob("*.avi"))
+        assert not list(session.folder.glob("VideoTimestamps*.csv"))
+    finally:
+        recorder.stop()
+    assert recorder.summary()[1]["triggered"] is triggered
+    assert camera.deinitialized and pyspin.system.released

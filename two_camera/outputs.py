@@ -23,9 +23,11 @@ class PulseOutput:
     def __init__(
         self, channel: int, write_level: Callable[[int, bool], float | None], *,
         enabled: bool, width_s: float, delay_s: float = 0.0,
-        interval_s: float = 10.0,
+        interval_s: float = 10.0, marker_mode: bool | None = None,
     ) -> None:
         self.channel = channel
+        self.label = f"P{channel}" if channel in (0, 1) else f"DO{channel}"
+        self.marker_mode = channel == 3 if marker_mode is None else marker_mode
         self.enabled = enabled
         self.width_s = width_s
         self.delay_s = delay_s
@@ -43,8 +45,9 @@ class PulseOutput:
         self._started = False
         self._final_attempted = False
         self._error = ""
+        self._last_edges: tuple[float, float] | None = None
         self._state = "not_reached" if channel == 2 else "idle"
-        self._counts = {"single": 0} if channel == 2 else {
+        self._counts = {"single": 0} if not self.marker_mode else {
             "start": 0, "periodic": 0, "stop": 0,
         }
         self._width_count = 0
@@ -59,8 +62,9 @@ class PulseOutput:
                 "enabled": self.enabled,
                 "requested_single_delay_s": self.delay_s if self.channel == 2 else None,
                 "requested_single_width_s": self.width_s if self.channel == 2 else None,
-                "requested_pulse_width_ms": self.width_s * 1000 if self.channel == 3 else None,
-                "requested_interval_s": self.interval_s if self.channel == 3 else None,
+                "requested_pulse_width_ms": self.width_s * 1000 if self.channel != 2 else None,
+                "requested_interval_s": self.interval_s if self.marker_mode else None,
+                "marker_mode": self.marker_mode,
                 "pulse_counts": dict(self._counts),
                 "pulse_total": sum(self._counts.values()),
                 "state": self._state,
@@ -91,7 +95,7 @@ class PulseOutput:
         if not self.enabled:
             return
         if self._started:
-            raise RuntimeError(f"DO{self.channel} scheduler is already active")
+            raise RuntimeError(f"{self.label} scheduler is already active")
         self._origin = origin
         self._deadline = deadline
         # Each recording owns fresh output objects. Never erase a cancellation
@@ -99,7 +103,7 @@ class PulseOutput:
         if self.channel == 2 and self._stop.is_set():
             return
         self._started = True
-        if self.channel == 3:
+        if self.marker_mode:
             # The complete start marker is part of atomic recording startup.
             self._emit("start")
             self._state = "running"
@@ -115,11 +119,26 @@ class PulseOutput:
     def request_stop(self) -> None:
         self._stop.set()
 
+    def arm_trials(self, *, origin: float) -> None:
+        """Allow repeated externally scheduled pulses, without a single timer."""
+        self._origin = origin
+        self._started = True
+        self._state = "waiting"
+
+    def set_deadline(self, deadline: float) -> None:
+        self._deadline = deadline
+
+    def trial_pulse(self) -> dict[str, Any]:
+        self._last_edges = None
+        completed = self._emit("single", interruptible=True)
+        self._state = "completed" if completed else "truncated"
+        return {"completed": completed, "edges": self._last_edges}
+
     def rising_permitted(self) -> bool:
         """Do not retry a delayed HIGH after Stop or the recording endpoint."""
         if not self._started:
             return True  # Preview's explicit test pulse owns its cancellation.
-        if self.channel == 2 and self._stop.is_set():
+        if not self.marker_mode and self._stop.is_set():
             return False
         return self._deadline is None or time.perf_counter() < self._deadline
 
@@ -201,6 +220,7 @@ class PulseOutput:
                 return
             now = time.perf_counter()
             # Do not start a late marker inside the final marker's window.
+            final_start = self._deadline - self.width_s if self._deadline is not None else None
             if final_start is not None and now + self.width_s > final_start:
                 return
             try:
@@ -232,7 +252,7 @@ class PulseOutput:
             try:
                 sent = self._write_level(self.channel, True)
                 rising = time.perf_counter() if sent is None else sent
-                if self.channel == 2:
+                if not self.marker_mode:
                     self._state = "high"
                 nominal_end = rising + self.width_s
                 target = min(nominal_end, end_perf) if end_perf is not None else nominal_end
@@ -244,12 +264,12 @@ class PulseOutput:
                 )
             except Exception as exc:
                 failure = exc
-                self._record_error(exc)
                 try:
                     sent = self._write_level(self.channel, False)
                     falling = time.perf_counter() if sent is None else sent
                 except Exception as low_exc:
                     self._record_error(low_exc)
+                self._record_error(exc)
             if rising is not None and falling is not None:
                 try:
                     self._log_pulse(pulse_type, rising, falling)
@@ -262,7 +282,7 @@ class PulseOutput:
 
     def _log_pulse(self, pulse_type: str, rising: float, falling: float) -> None:
         if self._writer is None or self._file is None:
-            raise RuntimeError(f"DO{self.channel} pulse log is not open")
+            raise RuntimeError(f"{self.label} pulse log is not open")
         width_ms = (falling - rising) * 1000
         with self._lock:
             index = sum(self._counts.values())
@@ -271,14 +291,15 @@ class PulseOutput:
             f"{falling - self._t0:.6f}", f"{width_ms:.3f}",
         ])
         self._file.flush()
+        self._last_edges = (rising, falling)
         with self._lock:
             self._counts[pulse_type] += 1
             self._width_count += 1
             self._width_total += width_ms
             self._width_min = width_ms if self._width_min is None else min(self._width_min, width_ms)
             self._width_max = width_ms if self._width_max is None else max(self._width_max, width_ms)
-        log.info("DO%d %s pulse %d at %.6f s (%.3f ms)",
-                 self.channel, pulse_type, index, rising - self._t0, width_ms)
+        log.info("%s %s pulse %d at %.6f s (%.3f ms)",
+                 self.label, pulse_type, index, rising - self._t0, width_ms)
 
     def _record_error(self, exc: Exception) -> None:
         with self._lock:
@@ -286,7 +307,7 @@ class PulseOutput:
             if message not in self._error:
                 self._error = "; ".join(filter(None, (self._error, message)))
             self._state = "error"
-        log.warning("DO%d output error: %s", self.channel, exc)
+        log.warning("%s output error: %s", self.label, exc)
 
     def close(self) -> None:
         self.cancel()
@@ -302,3 +323,40 @@ class PulseOutput:
                     self._record_error(exc)
                 self._file = None
                 self._writer = None
+
+
+class MirroredPulseOutput(PulseOutput):
+    """One timed operation and one transport command per edge for two lines."""
+
+    def __init__(self, channel, write_level, *, mirror: PulseOutput, width_s: float,
+                 record_pulses: bool = True, stop_event: threading.Event | None = None):
+        super().__init__(channel, write_level, enabled=True, width_s=width_s)
+        self.mirror = mirror
+        self._record_pulses = record_pulses
+        if stop_event is not None:
+            self._stop = stop_event
+
+    def trial_pulse(self) -> dict[str, Any]:
+        try:
+            return super().trial_pulse()
+        finally:
+            self.mirror._state = self._state
+
+    def _log_pulse(self, pulse_type: str, rising: float, falling: float) -> None:
+        if not self._record_pulses:
+            self._last_edges = (rising, falling)
+            return
+        # Both logs describe the same serial transactions, not two schedulers.
+        # Attempt both writes even if one disk write fails.
+        failure = None
+        for output in (self, self.mirror):
+            try:
+                PulseOutput._log_pulse(output, pulse_type, rising, falling)
+            except Exception as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
+
+    def _record_error(self, exc: Exception) -> None:
+        super()._record_error(exc)
+        self.mirror._record_error(exc)

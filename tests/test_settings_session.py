@@ -77,6 +77,7 @@ def test_settings_round_trip(tmp_path):
         subject_id="Subject 1",
         session_name="Face and body",
         duration_s=12,
+        save_video=False,
         do3_pulse_width_ms=250,
         do3_interval_s=12.5,
         do2_enabled=True,
@@ -87,6 +88,17 @@ def test_settings_round_trip(tmp_path):
     save_settings(settings, target)
     loaded = load_settings(target)
     assert loaded == settings
+
+
+def test_video_mode_legacy_default_and_codec_validation():
+    legacy = RecorderSettings.from_dict({})
+    assert legacy.save_video is True
+    invalid_codec = dataclasses.replace(legacy, camera_codec="invalid")
+    assert any("codec" in error for error in invalid_codec.validate())
+    assert not invalid_codec.validate(for_recording=False)
+    assert not dataclasses.replace(invalid_codec, save_video=False).validate()
+    restored = RecorderSettings.from_dict({"save_video": False})
+    assert restored.save_video is False
 
 
 def test_legacy_settings_migrate_to_independent_outputs(tmp_path):

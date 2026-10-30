@@ -19,6 +19,13 @@ from .controller import ControllerState, RecordingController
 from .settings import (
     CameraSettings,
     RecorderSettings,
+    TrialSettings,
+    RandomRewardSettings,
+    PROGRAM_ALIGNMENT,
+    PROGRAM_P1,
+    PROGRAM_SOUND,
+    PROGRAM_RANDOM_REWARD,
+    PROGRAM_LABELS,
     config_path,
     layout_path,
     load_settings,
@@ -233,6 +240,25 @@ class MainWindow(QtWidgets.QMainWindow):
         duration_layout.addWidget(self._duration_enabled)
         duration_layout.addWidget(self._duration)
         duration_layout.addStretch(1)
+        self._duration_widget = duration_widget
+        self._program_profiles = {PROGRAM_P1: self._initial.p1_trials,
+                                  PROGRAM_SOUND: self._initial.sound_trials,
+                                  PROGRAM_RANDOM_REWARD: self._initial.random_reward}
+        self._alignment_width = self._initial.do2_single_width_s
+        self._shown_program = PROGRAM_ALIGNMENT
+        self._program = QtWidgets.QComboBox()
+        for key, label in PROGRAM_LABELS.items():
+            self._program.addItem(label, key)
+        self._program.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self._program.setMinimumContentsLength(20)
+        self._camera_mode = QtWidgets.QComboBox()
+        self._camera_mode.addItem("Record videos", True)
+        self._camera_mode.addItem("Preview only", False)
+        self._camera_mode.setCurrentIndex(self._camera_mode.findData(self._initial.save_video))
+        self._camera_mode.setToolTip(
+            "Applies to all selected cameras during a task. Preview only keeps live "
+            "images and task logs, without AVI files or video frame timestamps."
+        )
 
         self._do2_enabled = QtWidgets.QCheckBox("DO2 — Syringe pulse")
         self._do2_enabled.setChecked(self._initial.do2_enabled)
@@ -285,15 +311,81 @@ class MainWindow(QtWidgets.QMainWindow):
         session_form.addRow("Session name", self._session_name)
         session_form.addRow("Harp Behavior", self._behavior_port)
         session_form.addRow("Duration", duration_widget)
+        session_form.addRow("Program", self._program)
+        session_form.addRow("Camera mode", self._camera_mode)
         session_form.addRow(self._do2_enabled)
         session_form.addRow("Syringe delay", self._do2_single_delay)
         session_form.addRow("Syringe width", self._do2_single_width)
         session_form.addRow(self._do3_enabled)
         session_form.addRow("Marker width", self._do3_width)
         session_form.addRow("Marker interval", self._do3_interval)
+        self._trial_box = QtWidgets.QGroupBox("Paired trials")
+        trial_form = QtWidgets.QFormLayout(self._trial_box)
+        self._trial_form = trial_form
+        self._trial_delay = self._seconds_control(0, 86_400, 30)
+        self._trial_count = QtWidgets.QSpinBox()
+        self._trial_count.setRange(1, 1_000_000)
+        self._iti_min = self._seconds_control(0, 86_400, 5)
+        self._iti_max = self._seconds_control(0, 86_400, 7)
+        self._syringe_offset = self._seconds_control(-86_400, 86_400, 0)
+        self._syringe_offset.setToolTip("Relative to P1/sound onset: negative = syringe first; positive = syringe later.")
+        self._post_trial = self._seconds_control(0, 86_400, 5)
+        for label, widget in (("Initial delay", self._trial_delay), ("Total trials", self._trial_count),
+                              ("ITI minimum", self._iti_min), ("ITI maximum", self._iti_max),
+                              ("Syringe offset", self._syringe_offset), ("Post-trial recording", self._post_trial)):
+            trial_form.addRow(label, widget)
+        self._trial_note = QtWidgets.QLabel()
+        self._trial_note.setWordWrap(True)
+        trial_form.addRow(self._trial_note)
+        self._reward_box = QtWidgets.QGroupBox("Reward / infusion delivery")
+        self._reward_form = QtWidgets.QFormLayout(self._reward_box)
+        self._reward_output = QtWidgets.QComboBox()
+        self._reward_output.addItem("P0 reward", "p0")
+        self._reward_output.addItem("DO2 syringe pump", "do2")
+        self._reward_output.setCurrentIndex(max(0, self._reward_output.findData(self._initial.random_reward.output)))
+        self._reward_p0_width = QtWidgets.QSpinBox()
+        self._reward_p0_width.setRange(1, 60_000)
+        self._reward_p0_width.setSuffix(" ms")
+        self._reward_p0_width.setValue(self._initial.random_reward.p0_width_ms)
+        self._reward_do2_width = self._seconds_control(0.001, 86_400, self._initial.random_reward.do2_width_s)
+        self._reward_form.addRow("Delivery output", self._reward_output)
+        self._reward_form.addRow("P0 pulse width", self._reward_p0_width)
+        self._reward_form.addRow("DO2 pulse width", self._reward_do2_width)
+        reward_note = QtWidgets.QLabel("DO3 mirrors every delivery pulse with the same width.\nNo independent recording markers are sent.")
+        reward_note.setWordWrap(True)
+        self._reward_form.addRow(reward_note)
+        self._reward_output.currentIndexChanged.connect(self._update_delivery_controls)
+        self._update_delivery_controls()
+        self._p1_box = QtWidgets.QGroupBox("P1 — 12 V supply output")
+        p1_form = QtWidgets.QFormLayout(self._p1_box)
+        self._p1_width = QtWidgets.QSpinBox()
+        self._p1_width.setRange(1, 60_000)
+        self._p1_width.setSuffix(" ms")
+        self._p1_width.setValue(self._initial.p1_pulse_width_ms)
+        p1_form.addRow("Pulse width", self._p1_width)
+        self._sound_box = QtWidgets.QGroupBox("Sound Card")
+        sound_form = QtWidgets.QFormLayout(self._sound_box)
+        self._sound_port = QtWidgets.QLineEdit(self._initial.sound_port)
+        self._sound_id = QtWidgets.QSpinBox()
+        self._sound_id.setRange(0, 31)
+        self._sound_id.setValue(self._initial.sound_id)
+        self._sound_duration = self._seconds_control(0.001, 86_400, self._initial.sound_duration_s)
+        sound_form.addRow("Port", self._sound_port)
+        sound_form.addRow("Stored Sound ID", self._sound_id)
+        sound_form.addRow("Playback duration", self._sound_duration)
+        session_form.addRow(self._reward_box)
+        session_form.addRow(self._trial_box)
+        session_form.addRow(self._p1_box)
+        session_form.addRow(self._sound_box)
+        self._session_form = session_form
+        self._program.currentIndexChanged.connect(self._change_program)
         session_form.addRow("Video format", QtWidgets.QLabel("Mono8 / FMP4 AVI"))
         self._update_output_controls()
-        self._top_splitter.addWidget(self._session_box)
+        self._session_scroll = QtWidgets.QScrollArea()
+        self._session_scroll.setWidgetResizable(True)
+        self._session_scroll.setMinimumSize(230, 100)
+        self._session_scroll.setWidget(self._session_box)
+        self._top_splitter.addWidget(self._session_scroll)
 
         self._camera_settings_box = QtWidgets.QGroupBox("Camera Settings")
         self._camera_settings_box.setMinimumSize(300, 180)
@@ -309,6 +401,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for channel in (0, 1):
             card = CameraControls(cameras_by_channel[channel])
             self._camera_controls[channel] = card
+            card.enabled.toggled.connect(self._update_camera_mode)
             camera_layout.addWidget(card.enabled, 0, channel + 1)
             camera_layout.addWidget(card.serial, 1, channel + 1)
             camera_layout.addWidget(card.frame_rate, 2, channel + 1)
@@ -395,12 +488,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._stop_preview_button.clicked.connect(
             self._controller.stop_preview
         )
-        self._record_button = QtWidgets.QPushButton("Record")
+        self._record_button = QtWidgets.QPushButton("Start task")
         self._record_button.setStyleSheet(
             "QPushButton { font-weight:bold; color:#b00020; }"
         )
         self._record_button.clicked.connect(self._start_recording)
-        self._stop_record_button = QtWidgets.QPushButton("Stop Recording")
+        self._stop_record_button = QtWidgets.QPushButton("Stop task")
         self._stop_record_button.clicked.connect(
             self._controller.stop_recording
         )
@@ -414,13 +507,17 @@ class MainWindow(QtWidgets.QMainWindow):
             "Send one immediate DO3 pulse using the displayed marker width."
         )
         self._test_do3_button.clicked.connect(self._test_do3_pulse)
+        self._test_p1_button = QtWidgets.QPushButton("Test P1 Pulse")
+        self._test_p1_button.clicked.connect(self._test_p1_pulse)
+        self._test_sound_button = QtWidgets.QPushButton("Test Sound")
+        self._test_sound_button.clicked.connect(self._test_sound)
+        self._test_delivery_button = QtWidgets.QPushButton("Test delivery + DO3")
+        self._test_delivery_button.clicked.connect(self._test_delivery_pulse)
         for button in (
             self._preview_button,
             self._stop_preview_button,
             self._record_button,
             self._stop_record_button,
-            self._test_do2_button,
-            self._test_do3_button,
         ):
             button.setMinimumHeight(34)
             controls.addWidget(button)
@@ -435,6 +532,13 @@ class MainWindow(QtWidgets.QMainWindow):
         controls.addWidget(self._recording_indicator)
         controls.addWidget(self._elapsed)
         outer.addLayout(controls)
+        test_controls = QtWidgets.QHBoxLayout()
+        for button in (self._test_do2_button, self._test_do3_button, self._test_p1_button,
+                       self._test_sound_button, self._test_delivery_button):
+            button.setMinimumHeight(28)
+            test_controls.addWidget(button)
+        test_controls.addStretch(1)
+        outer.addLayout(test_controls)
 
         status_box = QtWidgets.QGroupBox("Status")
         status_layout = QtWidgets.QVBoxLayout(status_box)
@@ -452,9 +556,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._error = QtWidgets.QLabel("")
         self._error.setWordWrap(True)
         self._error.setStyleSheet("color:#b00020; font-weight:bold;")
+        self._program_status = QtWidgets.QLabel("")
+        self._program_status.setWordWrap(True)
         status_layout.addWidget(self._status)
         status_layout.addWidget(self._output)
         status_layout.addWidget(self._harp_status)
+        status_layout.addWidget(self._program_status)
         status_layout.addWidget(self._error)
         outer.addWidget(status_box)
 
@@ -463,7 +570,91 @@ class MainWindow(QtWidgets.QMainWindow):
             self._camera_settings_box,
         ]
         self._set_piezo_visual_enabled(self._piezo_box.isChecked())
+        self._program.setCurrentIndex(max(0, self._program.findData(self._initial.program)))
+        self._change_program()
+        self._update_camera_mode()
         self.resize(1450, 900)
+
+    @staticmethod
+    def _seconds_control(minimum, maximum, value):
+        widget = QtWidgets.QDoubleSpinBox()
+        widget.setRange(minimum, maximum)
+        widget.setDecimals(3)
+        widget.setSuffix(" s")
+        widget.setValue(value)
+        return widget
+
+    def _remember_profile(self) -> None:
+        if self._shown_program == PROGRAM_ALIGNMENT:
+            self._alignment_width = self._do2_single_width.value()
+        elif self._shown_program == PROGRAM_RANDOM_REWARD:
+            self._program_profiles[PROGRAM_RANDOM_REWARD] = RandomRewardSettings(
+                output=self._reward_output.currentData(), p0_width_ms=self._reward_p0_width.value(),
+                do2_width_s=self._reward_do2_width.value(), initial_delay_s=self._trial_delay.value(),
+                total_trials=self._trial_count.value(), iti_min_s=self._iti_min.value(),
+                iti_max_s=self._iti_max.value(), post_trial_s=self._post_trial.value(),
+            )
+        else:
+            self._program_profiles[self._shown_program] = TrialSettings(
+                initial_delay_s=self._trial_delay.value(), total_trials=self._trial_count.value(),
+                iti_min_s=self._iti_min.value(), iti_max_s=self._iti_max.value(),
+                syringe_offset_s=self._syringe_offset.value(), syringe_width_s=self._do2_single_width.value(),
+                post_trial_s=self._post_trial.value())
+
+    def _change_program(self, *_args) -> None:
+        self._remember_profile()
+        program = self._program.currentData()
+        self._shown_program = program
+        is_trial = program != PROGRAM_ALIGNMENT
+        is_reward = program == PROGRAM_RANDOM_REWARD
+        if is_trial:
+            profile = self._program_profiles[program]
+            for widget, value in ((self._trial_delay, profile.initial_delay_s), (self._trial_count, profile.total_trials),
+                                  (self._iti_min, profile.iti_min_s), (self._iti_max, profile.iti_max_s),
+                                  (self._post_trial, profile.post_trial_s)):
+                widget.setValue(value)
+            if is_reward:
+                self._reward_output.setCurrentIndex(self._reward_output.findData(profile.output))
+                self._reward_p0_width.setValue(profile.p0_width_ms)
+                self._reward_do2_width.setValue(profile.do2_width_s)
+            else:
+                self._syringe_offset.setValue(profile.syringe_offset_s)
+                self._do2_single_width.setValue(profile.syringe_width_s)
+        else:
+            self._do2_single_width.setValue(self._alignment_width)
+        self._trial_box.setVisible(is_trial)
+        self._trial_box.setTitle("Delivery trials" if is_reward else "Paired trials")
+        self._trial_note.setText(("ITI: pulse ends → next pulse starts." if is_reward else
+                                 "ITI: both activities finish → next trial starts.") +
+                                "\nEqual bounds give a fixed interval.")
+        self._reward_box.setVisible(is_reward)
+        self._syringe_offset.setVisible(not is_reward)
+        self._trial_form.labelForField(self._syringe_offset).setVisible(not is_reward)
+        for widget in (self._do2_enabled, self._do3_enabled, self._do2_single_width,
+                       self._do3_width, self._do3_interval):
+            widget.setVisible(not is_reward)
+            label = self._session_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(not is_reward)
+        self._p1_box.setVisible(program == PROGRAM_P1)
+        self._sound_box.setVisible(program == PROGRAM_SOUND)
+        self._duration_widget.setEnabled(not is_trial)
+        self._duration_widget.setToolTip("Trial count plus post-trial recording controls automatic Stop." if is_trial else "")
+        self._do2_single_delay.setVisible(not is_trial)
+        self._session_form.labelForField(self._do2_single_delay).setVisible(not is_trial)
+        self._do2_single_width.setToolTip("Syringe width for each trial." if is_trial else "Width of the single delayed syringe pulse.")
+        self._test_p1_button.setVisible(program == PROGRAM_P1)
+        self._test_sound_button.setVisible(program == PROGRAM_SOUND)
+        self._test_delivery_button.setVisible(is_reward)
+        self._test_do2_button.setVisible(not is_reward)
+        self._test_do3_button.setVisible(not is_reward)
+        self._update_output_controls()
+
+    def _update_delivery_controls(self, *_args) -> None:
+        is_p0 = self._reward_output.currentData() == "p0"
+        for widget, visible in ((self._reward_p0_width, is_p0), (self._reward_do2_width, not is_p0)):
+            widget.setVisible(visible)
+            self._reward_form.labelForField(widget).setVisible(visible)
 
     @staticmethod
     def _make_splitter(
@@ -491,6 +682,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     def _collect_settings(self) -> RecorderSettings:
+        self._remember_profile()
         duration = (
             QtCore.QTime(0, 0, 0).secsTo(self._duration.time())
             if self._duration_enabled.isChecked()
@@ -507,7 +699,16 @@ class MainWindow(QtWidgets.QMainWindow):
             do3_pulse_width_ms=self._do3_width.value(),
             do3_interval_s=self._do3_interval.value(),
             do2_single_delay_s=self._do2_single_delay.value(),
-            do2_single_width_s=self._do2_single_width.value(),
+            do2_single_width_s=self._alignment_width,
+            program=self._program.currentData(),
+            p1_trials=self._program_profiles[PROGRAM_P1],
+            sound_trials=self._program_profiles[PROGRAM_SOUND],
+            random_reward=self._program_profiles[PROGRAM_RANDOM_REWARD],
+            p1_pulse_width_ms=self._p1_width.value(),
+            sound_port=self._sound_port.text().strip(),
+            sound_id=self._sound_id.value(),
+            sound_duration_s=self._sound_duration.value(),
+            save_video=bool(self._camera_mode.currentData()),
             camera_codec="FMP4",
             pixel_format="Mono8",
             piezo=dataclasses.replace(
@@ -541,11 +742,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self._piezo_metrics.setText("Not selected")
 
     @QtCore.Slot()
+    def _update_camera_mode(self, *_args) -> None:
+        self._camera_mode.setEnabled(any(card.isChecked() for card in self._camera_controls.values()))
+
+    @QtCore.Slot()
     def _update_output_controls(self) -> None:
         self._do3_width.setEnabled(self._do3_enabled.isChecked())
         self._do3_interval.setEnabled(self._do3_enabled.isChecked())
         self._do2_single_delay.setEnabled(self._do2_enabled.isChecked())
         self._do2_single_width.setEnabled(self._do2_enabled.isChecked())
+        if hasattr(self, "_syringe_offset"):
+            self._syringe_offset.setEnabled(self._do2_enabled.isChecked())
 
     def _start_preview(self) -> None:
         settings = self._collect_settings()
@@ -565,11 +772,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _test_do2_pulse(self) -> None:
         settings = self._collect_settings()
-        width_s = settings.do2_single_width_s
+        width_s = settings.syringe_width_s
         self._error.clear()
         if self._controller.test_do2_pulse(
             settings.behavior_port, width_s
         ):
+            save_settings(settings, self._settings_path)
+
+    def _test_delivery_pulse(self) -> None:
+        settings = self._collect_settings()
+        profile = settings.random_reward
+        self._error.clear()
+        if self._controller.test_delivery_pulse(settings.behavior_port, profile.width_s,
+                                                channel=profile.channel):
             save_settings(settings, self._settings_path)
 
     def _test_do3_pulse(self) -> None:
@@ -588,6 +803,19 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         if selected:
             self._data_root.setText(selected)
+
+    def _test_p1_pulse(self) -> None:
+        settings = self._collect_settings()
+        self._error.clear()
+        if self._controller.test_p1_pulse(settings.behavior_port, settings.p1_pulse_width_ms / 1000):
+            save_settings(settings, self._settings_path)
+
+    def _test_sound(self) -> None:
+        settings = self._collect_settings()
+        self._error.clear()
+        if self._controller.test_sound(settings.sound_port, settings.sound_id, settings.sound_duration_s,
+                                       behavior_port=settings.behavior_port):
+            save_settings(settings, self._settings_path)
 
     @QtCore.Slot(str)
     def _on_state_changed(self, state_text: str) -> None:
@@ -618,9 +846,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._stop_record_button.setEnabled(recording)
         self._test_do2_button.setEnabled(editable)
         self._test_do3_button.setEnabled(editable)
+        self._test_p1_button.setEnabled(editable)
+        self._test_sound_button.setEnabled(editable)
+        self._test_delivery_button.setEnabled(editable)
 
         if recording:
-            self._recording_indicator.setText("● RECORDING")
+            mode = "SAVING VIDEO" if self._camera_mode.currentData() else "PREVIEW ONLY"
+            if not any(card.isChecked() for card in self._camera_controls.values()):
+                mode = "NO CAMERAS"
+            self._recording_indicator.setText(f"● RUNNING · {mode}")
             self._recording_indicator.setStyleSheet(
                 "background:#b00020; color:white; font-weight:bold; "
                 "padding:6px; border-radius:3px;"
@@ -659,6 +893,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_output_folder = folder
         self._output.setText(f"Output: {folder}")
         self._error.clear()
+        self._program_status.setText(PROGRAM_LABELS[self._program.currentData()])
 
     @QtCore.Slot(object)
     def _on_recording_stopped(self, summary: object) -> None:
@@ -673,10 +908,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 cameras.items(), key=lambda pair: int(pair[0])
             ):
                 if isinstance(values, dict):
-                    camera_parts.append(
-                        f"cam{channel}: {values.get('saved', 0)} saved, "
-                        f"{values.get('dropped', 0)} dropped"
-                    )
+                    if values.get("save_video", summary.get("save_video", True)):
+                        camera_parts.append(
+                            f"cam{channel}: {values.get('saved', 0)} saved, "
+                            f"{values.get('dropped', 0)} dropped"
+                        )
+                    else:
+                        camera_parts.append(
+                            f"cam{channel}: preview only, {values.get('captured', 0)} captured; no video saved"
+                        )
         piezo_summary = summary.get("piezo", {})
         if isinstance(piezo_summary, dict) and piezo_summary.get("selected"):
             camera_parts.append(
@@ -689,7 +929,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 warnings.append(f"Piezo error: {piezo_error}")
         detail = "; ".join(camera_parts)
         self._status.setText(
-            f"Recording finalized ({duration:.1f} s). {detail}"
+            f"Task finalized ({duration:.1f} s). {detail}"
         )
         pulse_counts = summary.get("harp_pulse_counts", {})
         missing_pulses = []
@@ -709,26 +949,41 @@ class MainWindow(QtWidgets.QMainWindow):
                     missing_pulses.append(str(channel))
         if missing_pulses:
             warnings.append(
-                "Video was saved, but no Harp pulse timestamps were received "
+                "Camera frames arrived, but no Harp pulse timestamps were received "
                 "for Camera " + ", Camera ".join(missing_pulses) + "."
             )
         output_parts = []
-        for channel in (2, 3):
-            output = summary.get(f"do{channel}", {})
+        trials = summary.get("trials", {})
+        if trials:
+            self._program_status.setText(f"{PROGRAM_LABELS.get(trials.get('program'), '')}: "
+                f"{trials.get('completed_trials', 0)}/{trials.get('total_trials', 0)} trials completed; "
+                f"{trials.get('aborted_trials', 0)} aborted. {trials.get('state', '')}")
+        else:
+            self._program_status.clear()
+        for key in ("p0", "p1", "sound", "trials"):
+            if summary.get(key, {}).get("error"):
+                warnings.append(f"{key}: {summary[key]['error']}")
+        if summary.get("error"):
+            warnings.append(str(summary["error"]))
+        for channel in (0, 2, 3):
+            key = "p0" if channel == 0 else f"do{channel}"
+            output = summary.get(key, {})
             if not isinstance(output, dict) or not output.get("enabled"):
                 continue
-            if channel == 2:
+            if channel == 0:
+                output_parts.append(f"P0 reward: {output.get('pulse_total', 0)} pulses")
+            elif channel == 2:
                 state = str(output.get("single_status", "not_reached")).replace("_", " ")
                 output_parts.append(f"DO2 syringe: {state}")
             else:
                 output_parts.append(f"DO3 markers: {output.get('pulse_total', 0)}")
                 counts = output.get("pulse_counts", {})
-                if counts.get("start", 0) < 1 or counts.get("stop", 0) < 1:
+                if output.get("marker_mode", True) and (counts.get("start", 0) < 1 or counts.get("stop", 0) < 1):
                     warnings.append("DO3 alignment is incomplete: missing start or stop marker.")
             if output.get("error"):
-                warnings.append(f"DO{channel} output error: {output['error']}")
+                warnings.append(f"{key.upper()} output error: {output['error']}")
         self._status.setText(
-            f"Recording finalized ({duration:.1f} s). "
+            f"Task finalized ({duration:.1f} s). "
             + "; ".join(filter(None, [detail, *output_parts]))
         )
         self._error.setText(" ".join(warnings))
@@ -753,6 +1008,20 @@ class MainWindow(QtWidgets.QMainWindow):
             if controls.isChecked()
         }
         if self._controller.state == ControllerState.RECORDING:
+            trials = harp.get("trials", {})
+            if trials:
+                if trials.get("program") == PROGRAM_RANDOM_REWARD:
+                    selected_output = trials.get("requested", {}).get("output", "p0")
+                    activity = (f"{selected_output.upper()}: {harp.get(selected_output, {}).get('pulse_total', 0)} pulses | "
+                                f"DO3 alignment: {harp.get('do3', {}).get('pulse_total', 0)} pulses")
+                else:
+                    activity = (f"P1: {harp.get('p1', {}).get('pulse_total', 0)} pulses | "
+                                f"Sound: {harp.get('sound', {}).get('state', 'off')}")
+                self._program_status.setText(
+                    f"{PROGRAM_LABELS.get(trials.get('program'), '')} | Trial "
+                    f"{trials.get('current_trial', 0)}/{trials.get('total_trials', 0)} | "
+                    f"{trials.get('state', '').replace('_', ' ')} | "
+                    + activity)
             pulse_counts = harp.get("pulse_counts", {})
             count_text = ", ".join(
                 f"cam{channel}: "
@@ -773,18 +1042,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
                 piezo_error = str(piezo_diag.get("error", "")).strip()
             output_errors = []
-            for channel in (2, 3):
-                output = harp.get(f"do{channel}", {})
+            for channel in (0, 2, 3):
+                key = "p0" if channel == 0 else f"do{channel}"
+                output = harp.get(key, {})
                 if not output.get("enabled"):
                     continue
-                if channel == 2:
+                if channel == 0:
+                    label = f"P0 reward: {output.get('state', 'waiting').upper()}"
+                elif channel == 2:
                     state = str(output.get("single_status", "waiting")).replace("_", " ").upper()
                     label = f"DO2 syringe: {state}"
                 else:
                     label = f"DO3 markers: {output.get('pulse_total', 0)}"
                 count_text = " | ".join(filter(None, (count_text, label)))
                 if output.get("error"):
-                    output_errors.append(f"DO{channel}: {output['error']}")
+                    output_errors.append(f"{key.upper()}: {output['error']}")
             missing = [
                 channel
                 for channel in selected
@@ -839,14 +1111,16 @@ class MainWindow(QtWidgets.QMainWindow):
             camera_fps = float(values.get("fps_camera", 0.0))
             host_fps = float(values.get("fps_host", 0.0))
             mode = str(values.get("mode", ""))
-            if mode == "recording" and camera_fps > 0 and set_fps > 0:
+            triggered = bool(values.get("triggered", mode == "recording"))
+            save_video = bool(values.get("save_video", mode == "recording"))
+            if triggered and camera_fps > 0 and set_fps > 0:
                 on_rate = abs(camera_fps - set_fps) / set_fps <= 0.05
                 color = "#208020" if on_rate else "#b00020"
                 rate_text = (
                     f"<span style='color:{color}'><b>"
                     f"{'PASS' if on_rate else 'WARN'}</b></span>"
                 )
-            elif camera_fps > 0:
+            elif not triggered and camera_fps > 0:
                 rate_text = "FREE-RUN"
             else:
                 rate_text = "MEASURING"
@@ -856,12 +1130,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 if error
                 else ""
             )
+            saving_text = (f"saved {values.get('saved', 0)} | dropped {values.get('dropped', 0)}"
+                           if save_video else "preview only; no video saved")
             self._metrics[channel].setText(
                 f"{rate_text} | set {set_fps:.0f} Hz | camera "
                 f"{camera_fps:.1f} Hz | PC {host_fps:.1f} Hz<br>"
                 f"captured {values.get('captured', 0)} | "
-                f"saved {values.get('saved', 0)} | "
-                f"dropped {values.get('dropped', 0)}"
+                f"{saving_text}"
                 f"{error_text}"
             )
 

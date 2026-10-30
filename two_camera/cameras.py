@@ -84,6 +84,7 @@ class SpinnakerRecorder:
         self._t0 = 0.0
         self._started = False
         self.mode = "idle"
+        self.triggered = False
 
         self._metrics_lock = threading.Lock()
         self._latest_frames: dict[int, Any] = {}
@@ -128,6 +129,7 @@ class SpinnakerRecorder:
         self._load_dependencies()
         self._stop_flag.clear()
         self._t0 = float(t0)
+        self.triggered = bool(triggered)
         self.mode = "recording" if self.save_video else "preview"
         try:
             self._system = self._PySpin.System.GetInstance()
@@ -307,6 +309,8 @@ class SpinnakerRecorder:
                     "error": self._errors.get(spec.channel, ""),
                     "set_fps": spec.frame_rate_hz,
                     "mode": self.mode,
+                    "triggered": self.triggered,
+                    "save_video": self.save_video,
                 }
                 for spec in self.specs
             }

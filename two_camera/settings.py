@@ -15,6 +15,16 @@ log = logging.getLogger(__name__)
 
 DEFAULT_DATA_ROOT = r"C:\Users\sippylab\Desktop\Data\Videos"
 DO2_MODE_SINGLE = "single"
+PROGRAM_ALIGNMENT = "alignment"
+PROGRAM_P1 = "p1"
+PROGRAM_SOUND = "sound"
+PROGRAM_RANDOM_REWARD = "random_reward"
+PROGRAM_LABELS = {
+    PROGRAM_ALIGNMENT: "Syringe pulse + DO3 alignment",
+    PROGRAM_P1: "Syringe pulse + P1 trigger",
+    PROGRAM_SOUND: "Syringe pulse + Sound player",
+    PROGRAM_RANDOM_REWARD: "Random reward/infusion",
+}
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -122,6 +132,92 @@ def default_cameras() -> tuple[CameraSettings, CameraSettings]:
 
 
 @dataclasses.dataclass(frozen=True)
+class TrialSettings:
+    """Independent persisted profile for each paired-trial program."""
+
+    initial_delay_s: float = 30.0
+    total_trials: int = 1
+    iti_min_s: float = 5.0
+    iti_max_s: float = 7.0
+    syringe_offset_s: float = 0.0
+    syringe_width_s: float = 15.0
+    post_trial_s: float = 5.0
+
+    @classmethod
+    def from_dict(cls, value: Any, *, syringe_width_s: float) -> "TrialSettings":
+        base = cls(syringe_width_s=syringe_width_s)
+        raw = value if isinstance(value, dict) else {}
+        return cls(**{
+            field.name: (int if field.name == "total_trials" else float)(
+                raw.get(field.name, getattr(base, field.name))
+            ) for field in dataclasses.fields(cls)
+        })
+
+    def validate(self, *, syringe: bool, marker_width_s: float) -> list[str]:
+        errors = []
+        for name in ("initial_delay_s", "iti_min_s", "iti_max_s", "post_trial_s"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0 <= value <= 86_400:
+                errors.append(f"{name} must be between 0 and 86,400 seconds.")
+        if self.iti_min_s > self.iti_max_s:
+            errors.append("ITI minimum must not exceed its maximum.")
+        if isinstance(self.total_trials, bool) or not isinstance(self.total_trials, int) or not 1 <= self.total_trials <= 1_000_000:
+            errors.append("Total trials must be an integer from 1 to 1,000,000.")
+        if syringe:
+            if not math.isfinite(self.syringe_offset_s) or not -86_400 <= self.syringe_offset_s <= 86_400:
+                errors.append("Syringe offset must be between -86,400 and 86,400 seconds.")
+            if not math.isfinite(self.syringe_width_s) or not 0.001 <= self.syringe_width_s <= 86_400:
+                errors.append("Trial syringe width must be between 0.001 and 86,400 seconds.")
+        if self.post_trial_s < 2 * marker_width_s:
+            errors.append("Post-trial recording must be at least two DO3 marker widths.")
+        return errors
+
+
+@dataclasses.dataclass(frozen=True)
+class RandomRewardSettings:
+    """Independent profile for repeated delivery with a mirrored DO3 pulse."""
+
+    output: str = "p0"
+    p0_width_ms: int = 100
+    do2_width_s: float = 15.0
+    initial_delay_s: float = 30.0
+    total_trials: int = 1
+    iti_min_s: float = 5.0
+    iti_max_s: float = 7.0
+    post_trial_s: float = 5.0
+
+    @property
+    def channel(self) -> int:
+        return 0 if self.output == "p0" else 2
+
+    @property
+    def width_s(self) -> float:
+        return self.p0_width_ms / 1000 if self.output == "p0" else self.do2_width_s
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "RandomRewardSettings":
+        base = cls()
+        raw = value if isinstance(value, dict) else {}
+        # Do not coerce fractional trial counts into valid integers.
+        return cls(**{field.name: raw.get(field.name, getattr(base, field.name))
+                      for field in dataclasses.fields(cls)})
+
+    def validate(self) -> list[str]:
+        errors = TrialSettings(
+            initial_delay_s=self.initial_delay_s, total_trials=self.total_trials,
+            iti_min_s=self.iti_min_s, iti_max_s=self.iti_max_s,
+            post_trial_s=self.post_trial_s,
+        ).validate(syringe=False, marker_width_s=0)
+        if self.output not in ("p0", "do2"):
+            errors.append("Select P0 reward or DO2 syringe pump.")
+        if not math.isfinite(self.p0_width_ms) or not 1 <= self.p0_width_ms <= 60_000:
+            errors.append("P0 pulse width must be between 1 and 60,000 ms.")
+        if not math.isfinite(self.do2_width_s) or not 0.001 <= self.do2_width_s <= 86_400:
+            errors.append("DO2 pulse width must be between 0.001 and 86,400 seconds.")
+        return errors
+
+
+@dataclasses.dataclass(frozen=True)
 class RecorderSettings:
     """Complete settings snapshot used for a preview or recording."""
 
@@ -136,6 +232,15 @@ class RecorderSettings:
     do3_interval_s: float = 10.0
     do2_single_delay_s: float = 30.0
     do2_single_width_s: float = 15.0
+    program: str = PROGRAM_ALIGNMENT
+    p1_trials: TrialSettings = dataclasses.field(default_factory=TrialSettings)
+    sound_trials: TrialSettings = dataclasses.field(default_factory=TrialSettings)
+    random_reward: RandomRewardSettings = dataclasses.field(default_factory=RandomRewardSettings)
+    p1_pulse_width_ms: int = 100
+    sound_port: str = "COM3"
+    sound_id: int = 29
+    sound_duration_s: float = 1.0
+    save_video: bool = True
     camera_codec: str = "FMP4"
     pixel_format: str = "Mono8"
     piezo: PiezoSettings = dataclasses.field(default_factory=PiezoSettings)
@@ -144,6 +249,26 @@ class RecorderSettings:
     @property
     def selected_cameras(self) -> tuple[CameraSettings, ...]:
         return tuple(camera for camera in self.cameras if camera.enabled)
+
+    @property
+    def is_trial_program(self) -> bool:
+        return self.program in (PROGRAM_P1, PROGRAM_SOUND, PROGRAM_RANDOM_REWARD)
+
+    @property
+    def independent_do3_markers(self) -> bool:
+        return self.do3_enabled and self.program != PROGRAM_RANDOM_REWARD
+
+    @property
+    def trial_settings(self) -> TrialSettings | RandomRewardSettings:
+        if self.program == PROGRAM_RANDOM_REWARD:
+            return self.random_reward
+        return self.p1_trials if self.program == PROGRAM_P1 else self.sound_trials
+
+    @property
+    def syringe_width_s(self) -> float:
+        if self.program == PROGRAM_RANDOM_REWARD:
+            return self.random_reward.do2_width_s
+        return self.trial_settings.syringe_width_s if self.is_trial_program else self.do2_single_width_s
 
     def validate(self, *, for_recording: bool = True) -> list[str]:
         errors: list[str] = []
@@ -156,11 +281,11 @@ class RecorderSettings:
         for camera in self.cameras:
             errors.extend(camera.validate())
         errors.extend(self.piezo.validate())
-        if selected and len(self.camera_codec) != 4:
+        if for_recording and selected and self.save_video and len(self.camera_codec) != 4:
             errors.append("The video codec must contain exactly four characters.")
-        if self.duration_s < 0:
+        if not self.is_trial_program and self.duration_s < 0:
             errors.append("Automatic recording duration cannot be negative.")
-        if self.do3_enabled:
+        if self.independent_do3_markers:
             width_ms = self.do3_pulse_width_ms
             interval_s = self.do3_interval_s
             if not math.isfinite(width_ms) or not 1 <= width_ms <= 60_000:
@@ -169,9 +294,9 @@ class RecorderSettings:
                 errors.append("DO3 marker interval must be between 0.1 and 86,400 seconds.")
             elif interval_s <= width_ms / 1000.0:
                 errors.append("DO3 marker interval must exceed the marker width.")
-            if 0 < self.duration_s < 2.0 * width_ms / 1000.0:
+            if not self.is_trial_program and 0 < self.duration_s < 2.0 * width_ms / 1000.0:
                 errors.append("Automatic recording duration must be at least two DO3 marker widths.")
-        if self.do2_enabled:
+        if self.do2_enabled and not self.is_trial_program:
             if (
                 not math.isfinite(self.do2_single_delay_s)
                 or not 0.0 <= self.do2_single_delay_s <= 86_400.0
@@ -183,6 +308,26 @@ class RecorderSettings:
             ):
                 errors.append("DO2 syringe width must be between 0.001 and 86,400 seconds.")
         if for_recording:
+            if self.program not in PROGRAM_LABELS:
+                errors.append("Select a supported recording program.")
+            if self.program == PROGRAM_RANDOM_REWARD:
+                errors.extend(self.random_reward.validate())
+            elif self.is_trial_program:
+                errors.extend(self.trial_settings.validate(
+                    syringe=self.do2_enabled,
+                    marker_width_s=self.do3_pulse_width_ms / 1000 if self.do3_enabled else 0,
+                ))
+            if self.program == PROGRAM_P1 and (
+                not math.isfinite(self.p1_pulse_width_ms) or not 1 <= self.p1_pulse_width_ms <= 60_000
+            ):
+                errors.append("P1 width must be between 1 and 60,000 ms.")
+            if self.program == PROGRAM_SOUND:
+                if not self.sound_port.strip() or self.sound_port.strip().casefold() == self.behavior_port.strip().casefold():
+                    errors.append("Sound Card requires a separate COM port from Harp Behavior.")
+                if not isinstance(self.sound_id, int) or not 0 <= self.sound_id <= 31:
+                    errors.append("Stored Sound ID must be between 0 and 31.")
+                if not math.isfinite(self.sound_duration_s) or not 0.001 <= self.sound_duration_s <= 86_400:
+                    errors.append("Sound duration must be between 0.001 and 86,400 seconds.")
             if not self.data_root.strip():
                 errors.append("Data root is required.")
             if not self.subject_id.strip():
@@ -288,6 +433,14 @@ class RecorderSettings:
             session_name=str(value.get("session_name", base.session_name)),
             behavior_port=str(value.get("behavior_port", base.behavior_port)),
             duration_s=int(value.get("duration_s", base.duration_s) or 0),
+            program=str(value.get("program", PROGRAM_ALIGNMENT)),
+            p1_trials=TrialSettings.from_dict(value.get("p1_trials"), syringe_width_s=float(value.get("do2_single_width_s", 15))),
+            sound_trials=TrialSettings.from_dict(value.get("sound_trials"), syringe_width_s=float(value.get("do2_single_width_s", 15))),
+            random_reward=RandomRewardSettings.from_dict(value.get("random_reward")),
+            p1_pulse_width_ms=int(value.get("p1_pulse_width_ms", 100)),
+            sound_port=str(value.get("sound_port", "COM3")),
+            sound_id=int(value.get("sound_id", 29)),
+            sound_duration_s=float(value.get("sound_duration_s", 1)),
             do2_enabled=bool(value.get(
                 "do2_enabled", value.get("do2_mode") == DO2_MODE_SINGLE
             )),
@@ -304,6 +457,7 @@ class RecorderSettings:
             do2_single_width_s=float(
                 value.get("do2_single_width_s", base.do2_single_width_s)
             ),
+            save_video=bool(value.get("save_video", base.save_video)),
             camera_codec=str(value.get("camera_codec", base.camera_codec)),
             pixel_format=str(value.get("pixel_format", base.pixel_format)),
             piezo=piezo,

@@ -4,7 +4,8 @@ Standalone Windows recorder for one or two FLIR Spinnaker cameras and the Harp
 Behavior AnalogInput0 Piezo detector. Camera 0, Camera 1, and Piezo can be
 selected independently, including Piezo-only sessions. The GUI keeps all
 settings, previews, the live Piezo trace, recording controls, timing, output
-paths, and errors in one window.
+paths, and errors in one window. Tasks can save camera videos or show live
+camera previews while saving the other task data.
 
 The camera configuration and recording pipeline are derived from
 `C:\Users\sippylab\Desktop\gonogo_task`. Recording uses the same validated Harp
@@ -14,10 +15,12 @@ Behavior camera registers and the required startup order:
 2. Set the selected camera frequencies.
 3. Arm every selected FLIR camera.
 4. Start only the selected Harp camera outputs.
-5. Start the selected, independent DO2 syringe and DO3 marker schedules.
+5. Start the selected program and its DO3 alignment pulses.
 
-The application does not open the Harp Sound Card or configure rewards, sound,
-debounce, or lick scoring. During recording it enables only the selected camera
+The Sound Card on COM3 opens only for the sound program or an explicit sound
+test. P0 rewards are available in Random reward/infusion; the application does
+not configure debounce or lick scoring.
+During recording it enables only the selected camera
 events and the Piezo AnalogData stream when selected, puts the Behavior board
 in Active mode, and sends a one-second keepalive. Stop returns the board to
 Standby.
@@ -64,13 +67,147 @@ Python 3.10, PySide6, NumPy, OpenCV, PySerial, PySpin, and pytest.
    open Harp. Piezo Preview streams from COM5; if it fails during a mixed
    Preview, the camera previews remain active and the warning is shown inline.
 4. Adjust framing. Stop or restart preview after changing settings if desired.
-5. Click **Record**. Preview is released and the selected cameras restart in
-   hardware-triggered recording mode.
-6. Click **Stop Recording**, or enable an automatic `HH:MM:SS` duration.
+5. Set **Camera mode** to **Record videos** or **Preview only**, then click
+   **Start task**. Standalone preview is released and the selected cameras
+   restart with Harp hardware triggers in either mode.
+6. Click **Stop task**, use an automatic `HH:MM:SS` duration in the alignment
+   program, or let a trial program finish its trials and post-trial recording.
 
-Recording settings are locked while recording. After Stop, all hardware is
+Task settings, including Camera mode, are locked while running. After Stop, all hardware is
 released and the last displayed frames remain visible. Start Preview explicitly
 for another framing check.
+
+## Camera mode during a task
+
+**Camera mode** applies to all selected cameras and is saved between launches.
+It defaults to **Record videos**, including when loading older settings.
+
+| Mode | Live camera images | AVI + video frame timestamps | Other task data |
+|---|---|---|---|
+| Record videos | Yes | Saved for each selected camera | Saved |
+| Preview only | Yes | Not created | Saved |
+
+Both modes keep the configured Harp camera trigger rates, exposure and ROI,
+all four programs' pulse/trial timing, and their normal stopping behavior.
+Preview-only tasks still create a session folder with `CameraPulses_cam*.csv`,
+selected Piezo data, output/trial logs, settings, and the final summary.
+They do not open AVI writers or create `VideoTimestamps_cam*.csv` files.
+
+The separate **Start Preview** button is a framing check: cameras free-run,
+no task program runs, and no session files are created. A **Preview only** task
+instead uses hardware triggers and records the task data. The running indicator
+and camera metrics state whether videos are saved; trigger-rate checks remain
+active even when videos are not saved.
+
+Choose the mode before **Start task**; changing it mid-task is not supported.
+When neither camera is selected, the selector is disabled and retains its choice
+for the next camera task. Piezo-only sessions continue to work normally.
+
+## Recording programs
+
+Choose a program in the Recording Session dropdown. Changing the dropdown
+never triggers hardware. Settings are retained independently for P1, sound,
+and random reward/infusion trials, including their pulse widths. Existing installations default
+to the original alignment program without changing saved output selections.
+
+| Program | Activity | Automatic end |
+|---|---|---|
+| Syringe pulse + DO3 alignment | One delayed syringe pulse, optional independent DO3 markers | Existing duration control, or manual Stop |
+| Syringe pulse + P1 trigger | One P1 supply pulse and optional syringe pulse per trial | Trial count, then post-trial recording |
+| Syringe pulse + Sound player | One stored sound and optional syringe pulse per trial | Trial count, then post-trial recording |
+| Random reward/infusion | One P0 reward or DO2 infusion pulse per trial, mirrored on DO3 | Trial count, then post-trial recording |
+
+DO3 is selectable in the first three programs and always mirrors delivery in
+Random reward/infusion. P1 and sound cannot be active together.
+Unchecking DO2 permits stimulus-only trials. Trial modes disable, but preserve,
+the old recording-duration setting. The P1/sound defaults are:
+
+- Initial delay: 30 s; total trials: 1; ITI: uniformly sampled from 5–7 s.
+- Syringe offset: 0 s; syringe width: the saved width (15 s for fresh settings).
+- P1 width: 100 ms (range 1–60,000 ms).
+- Sound Card: COM3; stored Sound ID 29 (range 0–31); playback duration: 1 s.
+- Post-trial recording: 5 s. With DO3 selected, this must be at least two marker widths.
+
+The **initial delay** runs from camera-triggered recording start to the first
+activity. A positive syringe offset starts the syringe after P1/sound; a
+negative offset starts it first. Negative offsets never cause an output before
+the initial delay. The **ITI** runs from the end of both activities to the next
+trial's first activity; equal minimum/maximum values give a fixed interval.
+There is no ITI after the last trial. The post-trial period includes the final
+DO3 marker. All activities use the shared clock, but independent serial commands
+can have millisecond-scale skew. Summary timing diagnostics report observed
+command lateness and pairing-offset error; they are not electrical measurements.
+
+P1 is **SupplyPort1**, mask `0x0010`, on the 12 V poke connector—not its digital
+pin (`0x0002`). The app reads register 45, disables only P1's autonomous pulse
+bit for direct Set/Clear control, and restores the original mask on close. It
+does not change P0 in the P1 program or use PWM trains. P1 must be externally powered and connected
+to a compatible load. Use 12 V-rated measurement equipment, not an unprotected
+TTL input, for validation.
+
+Sound playback uses the stored clip, unchanged in level/calibration. The app
+sends Stop at the selected duration; a shorter clip can finish earlier and is
+not looped. Sound IDs 32 and above are rejected because the card interprets
+them as frequencies. Play is not retried automatically (which could replay the
+clip); failed acknowledgements abort the trial program and trigger safe cleanup.
+
+**Test P1 Pulse** and **Test Sound** appear in their corresponding programs.
+They send one immediate stimulus using the displayed settings, without a syringe
+pulse. All tests are mutually exclusive, work only while idle/previewing, and
+never create a recording. Manual Stop, closure, or a trial error cancels pending
+activity, lowers P1/DO2 and stops sound before finalizing DO3 and acquisition.
+The session settings pane scrolls when resized; recording controls and errors
+remain outside the splitters.
+
+### Random reward/infusion
+
+Select **P0 reward** or **DO2 syringe pump**. Only the selected delivery output
+pulses, and **DO3 mirrors every pulse**, including an early falling edge on Stop.
+There are no independent start, periodic, or final DO3 markers in this program.
+The hidden DO2/DO3 selections and marker settings from other programs are
+preserved and do not control this mode.
+
+| Setting | Default | Range |
+|---|---|---|
+| Delivery output | P0 reward | P0 or DO2 |
+| P0 pulse width | 100 ms | 1–60,000 ms |
+| DO2 pulse width | 15 s | 0.001–86,400 s |
+| Initial delay | 30 s | 0–86,400 s |
+| Total trials | 1 | 1–1,000,000 |
+| ITI minimum / maximum | 5 / 7 s | 0–86,400 s; minimum ≤ maximum |
+| Post-trial recording | 5 s | 0–86,400 s |
+
+P0 and DO2 remember separate widths when switching outputs. The first pulse
+starts after the initial delay. After each completed pulse except the last,
+the app samples a uniform random ITI in the chosen range and waits from that
+pulse's falling edge to the next pulse's rising edge. Equal bounds give fixed
+intervals. Recording ends after the last pulse plus post-trial recording;
+initial and post-trial delays may both be zero. **Auto-stop after** is disabled
+and ignored here, with its saved value retained for other programs.
+
+P0 is the 12 V **SupplyPort0** reward output (`0x0008`), not the Port0 digital
+pin. Each rising edge uses one U16 write to register 34, and each falling edge
+uses one write to register 35: `0x2008` for P0 + DO3 or `0x3000` for DO2 + DO3.
+This avoids separate serial-command spacing between delivery and alignment.
+The app saves register 45, disables autonomous pulse timers only for the chosen
+delivery output and DO3, and restores the saved configuration after cleanup.
+Pulses use host timing, as in the other programs; scheduling/USB latency and
+the shared transport's 2 ms command spacing limit very short pulse accuracy.
+Physical edge skew and width must be checked on the rig, not inferred from CSVs.
+
+**Test delivery + DO3** sends one paired pulse using the displayed output and
+width while idle or previewing. It creates no recording and restores the board's
+pulse configuration afterward. Stop, closure, and errors cancel future trials
+and clear both lines together. Unconfirmed commands are retried up to three
+times; cancellation prevents additional HIGH attempts.
+
+The session contains `Trials.csv`, `DO3Pulses.csv`, and either `P0Pulses.csv` or
+`DO2Pulses.csv`. Both pulse files use the existing four columns, `pulse_type=single`,
+and identical confirmed command timestamps for each paired pulse. These are
+host command times, not measurements of the output voltages. The summary stores
+the `random_reward` settings, selected output, completed/aborted trial counts,
+and `p0`/`do2`/`do3` acknowledgement, width, and error diagnostics. Trial rows
+record the actual sampled ITI; the first row has preceding ITI zero.
 
 ## Validated rig defaults
 
@@ -142,21 +279,25 @@ is rejected because it can make a camera silently skip triggers.
 
 ## Saved data
 
-Each recording creates:
+Each task creates a session folder with the applicable files:
 
 ```text
 C:\Users\sippylab\Desktop\Data\Videos\
 └── <subject>\
     └── <subject>_<session>_<YYYY-MM-DDTHH-MM-SS>\
-        ├── <session-base>_cam0.avi
-        ├── <session-base>_cam1.avi
-        ├── VideoTimestamps_cam0.csv
-        ├── VideoTimestamps_cam1.csv
+        ├── <session-base>_cam0.avi (Record videos only)
+        ├── <session-base>_cam1.avi (Record videos only)
+        ├── VideoTimestamps_cam0.csv (Record videos only)
+        ├── VideoTimestamps_cam1.csv (Record videos only)
         ├── CameraPulses_cam0.csv
         ├── CameraPulses_cam1.csv
         ├── PiezoTrace.csv
         ├── DO2Pulses.csv
         ├── DO3Pulses.csv
+        ├── P1Pulses.csv          (P1 program only)
+        ├── SoundPlayback.csv     (sound program only)
+        ├── P0Pulses.csv          (random reward, P0 selected)
+        ├── Trials.csv            (all trial programs)
         ├── recording_settings.json
         └── recording_summary.json
 ```
@@ -166,6 +307,10 @@ Only selected camera channels produce camera-specific files. Selecting Camera
 filenames. `PiezoTrace.csv` is created only when Piezo is selected. A Piezo-only
 recording creates no AVI, frame timestamp, camera pulse, frequency, or camera
 trigger activity; timed/manual stopping and the selected digital outputs still work.
+`recording_settings.json` and `recording_summary.json` include the selected
+`save_video` boolean. Each camera summary also reports `save_video` and
+`triggered`, independently of its captured/saved frame counts; zero saved frames
+are expected in Preview only mode.
 
 Piezo samples are the complete hardware-timestamped 1 kHz AnalogInput0 stream:
 
@@ -200,7 +345,24 @@ pulse_type,rising_host_elapsed_s,falling_host_elapsed_s,actual_width_ms
 Frame and pulse indices are not saved in new CSV files. Counts remain available
 in the live status and recording summary; existing recordings are unchanged.
 
-Only selected outputs create pulse CSVs. DO2 contains at most one
+`P1Pulses.csv` uses the same four pulse columns and `pulse_type=single` for
+each trial pulse. Trial programs likewise add one `single` row per delivered
+syringe pulse to `DO2Pulses.csv`. Additional index-free columns are:
+
+```text
+SoundPlayback.csv: sound_id,start_host_elapsed_s,stop_host_elapsed_s,status
+Trials.csv: start_host_elapsed_s,end_host_elapsed_s,preceding_iti_s,status
+```
+
+Trial status is `completed`, `aborted`, or `error`; sound status is `completed`,
+`truncated`, or `error`. The first trial has preceding ITI zero (the initial
+delay is a separate setting). Unknown command times are blank on error.
+Each completed event/trial is flushed. The summary includes program, trial
+counts/state/timing diagnostics, P1 acknowledgement/width statistics, and sound
+status/errors. Sound command times do not measure acoustic onset or natural
+clip completion.
+
+Only selected outputs create pulse CSVs. In the original alignment program, DO2 contains at most one
 `pulse_type=single` row; DO3 uses `start`, `periodic`, and `stop`. Both edges
 are host command times, not measured electrical feedback. Rows are flushed
 after each completed pulse. The measured width includes early syringe
@@ -257,6 +419,10 @@ C:\Users\sippylab\anaconda3\envs\rig\python.exe -m pytest
 
 The automated suite uses fake serial, PySpin, and OpenCV devices; it does not
 send triggers or open real cameras.
+Tests cover both camera modes across all four programs, source selections,
+startup failure, Stop/restart, and settings/UI persistence. Generated test data
+under `.pytest_tmp/` is ignored by Git. See [AGENTS.md](AGENTS.md) for repository
+guidance for coding agents and contributors.
 
 ## Required on-rig checks
 
@@ -266,6 +432,9 @@ Before relying on a new installation for experiments:
   camera/Piezo selections.
 - Confirm measured camera-clock rates stay within 5% of 200 Hz and 60 Hz.
 - Confirm each AVI frame count agrees with its `VideoTimestamps` rows.
+- Run each program in **Preview only**: confirm live triggered frames, normal
+  pulse/trial timing, saved task/Piezo/camera-trigger logs, and no AVI or video
+  frame-timestamp files. Then switch back to **Record videos** for a new task.
 - Confirm `CameraPulses_cam0.csv` and `CameraPulses_cam1.csv` contain the
   selected Harp outputs.
 - Confirm selected Piezo recordings save approximately 1,000 rows per second
@@ -277,7 +446,21 @@ Before relying on a new installation for experiments:
   10, 20, 30, 40 seconds and during the final 100 ms. Compare with the separate
   pulse CSVs.
 - Test each output button and confirm only its named line goes high.
+- Verify P1's supply voltage/width with 12 V-rated equipment; check repeated
+  P1/syringe trials with positive, zero and negative offsets.
+- Verify sound IDs on COM3, requested playback stopping, pairing to DO2, and
+  continuous camera/Piezo acquisition with independent DO3 markers.
+- Verify the configured post-trial recording period and that manual Stop lowers
+  active P1/DO2 outputs, stops sound, and releases both ports. Confirm COM3 is
+  never opened in the alignment/P1 programs or ordinary Preview.
 - Repeat with DO2 only, DO3 only, and neither selected.
+- For Random reward/infusion, test both P0 and DO2 selections. Capture delivery
+  and DO3 through suitable measurement connections and compare rising/falling
+  edges, widths, ITIs, and trial counts; DO3 should have no extra markers.
+  Use 12 V-rated equipment or appropriate level conversion for P0; do not connect
+  its supply output directly to an unprotected NI TTL input. Confirm Stop during
+  a pulse lowers both lines, and verify initial/post-trial delays and automatic
+  trial completion while cameras/Piezo continue recording.
 - Test manual Stop, automatic Stop, closing during a recording, and repeated
   sessions.
 - Confirm no process other than this application or SpinView holds the cameras,
