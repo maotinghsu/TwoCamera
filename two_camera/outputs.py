@@ -350,6 +350,8 @@ class MirroredPulseOutput(PulseOutput):
         # Attempt both writes even if one disk write fails.
         failure = None
         for output in (self, self.mirror):
+            if not output.enabled:
+                continue
             try:
                 PulseOutput._log_pulse(output, pulse_type, rising, falling)
             except Exception as exc:

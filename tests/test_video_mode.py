@@ -36,10 +36,10 @@ def task_settings(tmp_path, *, save_video, program=PROGRAM_RANDOM_REWARD, channe
     )
 
 
-def make_controller(*, fail_capture=False):
+def make_controller(*, fail_capture=False, missing_channels=()):
     captures, wires, cards = [], [], []
     def camera_factory(specs, **kwargs):
-        cameras = {s.serial: FakeCamera(s.serial, images=(
+        cameras = {s.serial: FakeCamera(s.serial, images=() if s.channel in missing_channels else (
             FakeImage(1_000_000_000), FakeImage(1_000_000_000 + round(1e9 / s.frame_rate_hz)),
         )) for s in specs}
         cv2 = FakeCv2()
@@ -165,5 +165,67 @@ def test_preview_only_startup_failure_cleans_up_and_reports_mode(tmp_path):
         assert all(w.closed and not any(w.levels.values()) for w in wires)
         assert all(c._system is None for c, _ in captures)
         assert not list(tmp_path.rglob("VideoTimestamps*.csv"))
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("save_video", [False, True])
+def test_task_waits_for_a_complete_frame_from_each_camera(tmp_path, save_video):
+    controller, captures, wires, _ = make_controller(missing_channels=(0,))
+    settings = task_settings(tmp_path, save_video=save_video, program=PROGRAM_ALIGNMENT)
+    try:
+        assert controller.start_recording(settings)
+        wait_until(lambda: wires and any(f[2] == Reg.START_CAMERAS for f in wires[-1].writes))
+        capture = captures[-1][0]
+        incomplete = FakeImage(1_000_000_000)
+        incomplete.IsIncomplete = lambda: True
+        capture._cameras[0].images.put(incomplete)
+        wait_until(lambda: incomplete.released and capture.summary()[1]["captured"] > 0)
+        assert controller.state == ControllerState.STARTING_RECORDING
+        assert all(f[2] != Reg.OUTPUT_SET for f in wires[-1].writes)
+
+        capture._cameras[0].images.put(FakeImage(1_005_000_000))
+        wait_state(controller, ControllerState.RECORDING)
+        assert capture.summary()[0]["captured"] == 1
+        assert any(f[2] == Reg.OUTPUT_SET for f in wires[-1].writes)
+        assert controller.stop_recording()
+        wait_state(controller, ControllerState.IDLE)
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("end", ["timeout", "stop", "shutdown"])
+def test_failed_or_cancelled_camera_check_never_starts_task(tmp_path, end):
+    controller, captures, wires, _ = make_controller(missing_channels=(0,))
+    settings = task_settings(tmp_path, save_video=False)
+    try:
+        assert controller.start_recording(settings)
+        wait_until(lambda: wires and any(f[2] == Reg.START_CAMERAS for f in wires[-1].writes))
+        wire = wires[-1]
+        if end == "timeout":
+            # Harp trigger events can arrive even when the camera cable fails.
+            wire.push(timestamped_camera_event(0, 100) + timestamped_camera_event(1, 100))
+        elif end == "stop":
+            assert controller.stop_recording()
+        else:
+            assert controller.shutdown(timeout_s=1.5)
+        wait_state(controller, ControllerState.IDLE, timeout=4)
+        summary_path = next(tmp_path.rglob("recording_summary.json"))
+        summary = json.loads(summary_path.read_text())
+        if end == "timeout":
+            assert summary["result"] == "startup_failed"
+            assert f"Camera 0 (serial {settings.cameras[0].serial})" in summary["error"]
+            assert "Camera 1" not in summary["error"]
+            assert summary["cameras"]["0"]["captured"] == 0
+            assert summary["cameras"]["1"]["captured"] > 0
+            assert len(rows(summary_path.parent / "CameraPulses_cam0.csv")) == 1
+        else:
+            assert summary["result"] == "startup_cancelled"
+        assert rows(summary_path.parent / "Trials.csv") == []
+        registers = [f[2] for f in wire.writes]
+        assert Reg.OUTPUT_SET not in registers
+        assert Reg.STOP_CAMERAS in registers[registers.index(Reg.START_CAMERAS) + 1:]
+        assert wire.closed and not any(wire.levels.values())
+        assert captures[-1][0]._system is None
     finally:
         controller.shutdown()

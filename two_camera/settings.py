@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 from typing import Any, Iterable
+from .behavior_settings import GoNoGoSettings, AuditoryResponseSettings
 
 log = logging.getLogger(__name__)
 
@@ -19,11 +20,15 @@ PROGRAM_ALIGNMENT = "alignment"
 PROGRAM_P1 = "p1"
 PROGRAM_SOUND = "sound"
 PROGRAM_RANDOM_REWARD = "random_reward"
+PROGRAM_GONOGO = "gonogo"
+PROGRAM_AUDITORY = "aud_response"
 PROGRAM_LABELS = {
-    PROGRAM_ALIGNMENT: "Syringe pulse + DO3 alignment",
-    PROGRAM_P1: "Syringe pulse + P1 trigger",
-    PROGRAM_SOUND: "Syringe pulse + Sound player",
+    PROGRAM_ALIGNMENT: "Acute infusion",
+    PROGRAM_P1: "Acute infusion + Whisker Stimulus",
+    PROGRAM_SOUND: "Acute infusion + Sound",
     PROGRAM_RANDOM_REWARD: "Random reward/infusion",
+    PROGRAM_GONOGO: "Go/NoGo",
+    PROGRAM_AUDITORY: "Auditory Response",
 }
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -236,6 +241,9 @@ class RecorderSettings:
     p1_trials: TrialSettings = dataclasses.field(default_factory=TrialSettings)
     sound_trials: TrialSettings = dataclasses.field(default_factory=TrialSettings)
     random_reward: RandomRewardSettings = dataclasses.field(default_factory=RandomRewardSettings)
+    gonogo: GoNoGoSettings = dataclasses.field(default_factory=GoNoGoSettings)
+    aud_response: AuditoryResponseSettings = dataclasses.field(default_factory=AuditoryResponseSettings)
+    auditory_protocols: dict[str, str] = dataclasses.field(default_factory=dict)
     p1_pulse_width_ms: int = 100
     sound_port: str = "COM3"
     sound_id: int = 29
@@ -252,20 +260,32 @@ class RecorderSettings:
 
     @property
     def is_trial_program(self) -> bool:
-        return self.program in (PROGRAM_P1, PROGRAM_SOUND, PROGRAM_RANDOM_REWARD)
+        return self.program in (PROGRAM_P1, PROGRAM_SOUND, PROGRAM_RANDOM_REWARD, PROGRAM_GONOGO, PROGRAM_AUDITORY)
+
+    @property
+    def is_behavioral(self) -> bool:
+        return self.program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
+
+    @property
+    def behavioral_settings(self):
+        return self.gonogo if self.program == PROGRAM_GONOGO else self.aud_response
 
     @property
     def independent_do3_markers(self) -> bool:
-        return self.do3_enabled and self.program != PROGRAM_RANDOM_REWARD
+        return self.do3_enabled and self.program != PROGRAM_RANDOM_REWARD and not self.is_behavioral
 
     @property
-    def trial_settings(self) -> TrialSettings | RandomRewardSettings:
+    def trial_settings(self) -> TrialSettings | RandomRewardSettings | GoNoGoSettings | AuditoryResponseSettings:
+        if self.is_behavioral:
+            return self.behavioral_settings
         if self.program == PROGRAM_RANDOM_REWARD:
             return self.random_reward
         return self.p1_trials if self.program == PROGRAM_P1 else self.sound_trials
 
     @property
     def syringe_width_s(self) -> float:
+        if self.is_behavioral:
+            return self.do2_single_width_s
         if self.program == PROGRAM_RANDOM_REWARD:
             return self.random_reward.do2_width_s
         return self.trial_settings.syringe_width_s if self.is_trial_program else self.do2_single_width_s
@@ -310,7 +330,11 @@ class RecorderSettings:
         if for_recording:
             if self.program not in PROGRAM_LABELS:
                 errors.append("Select a supported recording program.")
-            if self.program == PROGRAM_RANDOM_REWARD:
+            if self.is_behavioral:
+                errors.extend(self.behavioral_settings.validate())
+                if not self.piezo.enabled:
+                    errors.append("Piezo recording is required for behavioral tasks.")
+            elif self.program == PROGRAM_RANDOM_REWARD:
                 errors.extend(self.random_reward.validate())
             elif self.is_trial_program:
                 errors.extend(self.trial_settings.validate(
@@ -321,18 +345,18 @@ class RecorderSettings:
                 not math.isfinite(self.p1_pulse_width_ms) or not 1 <= self.p1_pulse_width_ms <= 60_000
             ):
                 errors.append("P1 width must be between 1 and 60,000 ms.")
-            if self.program == PROGRAM_SOUND:
+            if self.program == PROGRAM_SOUND or self.is_behavioral:
                 if not self.sound_port.strip() or self.sound_port.strip().casefold() == self.behavior_port.strip().casefold():
                     errors.append("Sound Card requires a separate COM port from Harp Behavior.")
-                if not isinstance(self.sound_id, int) or not 0 <= self.sound_id <= 31:
+                if not self.is_behavioral and (not isinstance(self.sound_id, int) or not 0 <= self.sound_id <= 31):
                     errors.append("Stored Sound ID must be between 0 and 31.")
-                if not math.isfinite(self.sound_duration_s) or not 0.001 <= self.sound_duration_s <= 86_400:
+                if not self.is_behavioral and (not math.isfinite(self.sound_duration_s) or not 0.001 <= self.sound_duration_s <= 86_400):
                     errors.append("Sound duration must be between 0.001 and 86,400 seconds.")
-            if not self.data_root.strip():
+            if not self.is_behavioral and not self.data_root.strip():
                 errors.append("Data root is required.")
-            if not self.subject_id.strip():
+            if not self.is_behavioral and not self.subject_id.strip():
                 errors.append("Subject ID is required.")
-            if not self.session_name.strip():
+            if not self.is_behavioral and not self.session_name.strip():
                 errors.append("Session name is required.")
             if not self.behavior_port.strip():
                 errors.append("The Harp Behavior COM port is required.")
@@ -437,6 +461,9 @@ class RecorderSettings:
             p1_trials=TrialSettings.from_dict(value.get("p1_trials"), syringe_width_s=float(value.get("do2_single_width_s", 15))),
             sound_trials=TrialSettings.from_dict(value.get("sound_trials"), syringe_width_s=float(value.get("do2_single_width_s", 15))),
             random_reward=RandomRewardSettings.from_dict(value.get("random_reward")),
+            gonogo=GoNoGoSettings.from_dict(value.get("gonogo")),
+            aud_response=AuditoryResponseSettings.from_dict(value.get("aud_response")),
+            auditory_protocols=value.get("auditory_protocols", {}) if isinstance(value.get("auditory_protocols", {}), dict) else {},
             p1_pulse_width_ms=int(value.get("p1_pulse_width_ms", 100)),
             sound_port=str(value.get("sound_port", "COM3")),
             sound_id=int(value.get("sound_id", 29)),
@@ -476,18 +503,54 @@ def layout_path() -> pathlib.Path:
     return config_path().with_name("layout.json")
 
 
-def load_settings(path: pathlib.Path | None = None) -> RecorderSettings:
+def load_settings(path: pathlib.Path | None = None, *, legacy_root: pathlib.Path | None = None) -> RecorderSettings:
     target = path or config_path()
-    if not target.exists():
-        return RecorderSettings()
+    value = {}
+    persist_import = True
     try:
-        value = json.loads(target.read_text(encoding="utf-8"))
+        if target.exists():
+            value = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(value, dict):
             raise ValueError("settings root is not an object")
-        return RecorderSettings.from_dict(value)
     except Exception as exc:
         log.warning("Could not load %s (%s); using defaults.", target, exc)
-        return RecorderSettings()
+        value = {}
+        persist_import = False
+    root = legacy_root or (target.parent if path is not None else target.parent.parent)
+    imported = False
+    for key, source in (("gonogo", "gonogo_task"), ("aud_response", "aud_response_task")):
+        if key not in value:
+            imported = True
+            legacy = root / source / "last_session.json"
+            try:
+                raw = json.loads(legacy.read_text(encoding="utf-8")) if legacy.exists() else {}
+                if not isinstance(raw, dict):
+                    raise ValueError("expected a settings object")
+                value[key] = raw
+            except Exception as exc:
+                value[key] = {"import_error": f"Could not import {source}: {exc}"}
+    if "auditory_protocols" not in value:
+        imported = True
+        value["auditory_protocols"] = {}
+        legacy = root / "aud_response_task" / "protocols.json"
+        try:
+            raw = json.loads(legacy.read_text(encoding="utf-8")) if legacy.exists() else {}
+            if isinstance(raw, dict):
+                for name, body in raw.items():
+                    spec = body.get("sound_spec") if isinstance(body, dict) else body
+                    if isinstance(spec, str):
+                        value["auditory_protocols"][str(name)] = spec
+        except Exception as exc:
+            log.warning("Could not import auditory protocols: %s", exc)
+    try:
+        settings = RecorderSettings.from_dict(value)
+    except Exception as exc:
+        log.warning("Invalid recorder settings: %s", exc)
+        settings = RecorderSettings()
+        persist_import = False
+    if imported and persist_import:
+        save_settings(settings, target)
+    return settings
 
 
 def save_settings(

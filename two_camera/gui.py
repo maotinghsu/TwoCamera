@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import faulthandler
+import base64
 import dataclasses
 import json
 import logging
@@ -16,6 +17,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .controller import ControllerState, RecordingController
+from .behavior_gui import BehavioralEditor, BehavioralDashboard
 from .settings import (
     CameraSettings,
     RecorderSettings,
@@ -25,6 +27,8 @@ from .settings import (
     PROGRAM_P1,
     PROGRAM_SOUND,
     PROGRAM_RANDOM_REWARD,
+    PROGRAM_GONOGO,
+    PROGRAM_AUDITORY,
     PROGRAM_LABELS,
     config_path,
     layout_path,
@@ -107,8 +111,9 @@ class CameraControls(QtWidgets.QWidget):
                 ("Y", self.roi_y),
             )
         ):
-            roi_layout.addWidget(QtWidgets.QLabel(label), 0, column * 2)
-            roi_layout.addWidget(widget, 0, column * 2 + 1)
+            row, pair = divmod(column, 2)
+            roi_layout.addWidget(QtWidgets.QLabel(label), row, pair * 2)
+            roi_layout.addWidget(widget, row, pair * 2 + 1)
 
         self.roi_widget = roi_widget
         self.enabled.toggled.connect(self._set_controls_enabled)
@@ -164,7 +169,7 @@ class CameraControls(QtWidgets.QWidget):
 class MainWindow(QtWidgets.QMainWindow):
     """One window for all setup, preview, recording, and runtime status."""
 
-    LAYOUT_VERSION = 1
+    LAYOUT_VERSION = 2
 
     def __init__(
         self,
@@ -203,13 +208,14 @@ class MainWindow(QtWidgets.QMainWindow):
         outer = QtWidgets.QVBoxLayout(root)
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(8)
+        root.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Maximum)
+        outer.setAlignment(QtCore.Qt.AlignBottom)
         self.setCentralWidget(root)
 
-        self._top_splitter = self._make_splitter(QtCore.Qt.Horizontal)
-
-        self._session_box = QtWidgets.QGroupBox("Recording Session")
-        self._session_box.setMinimumSize(230, 180)
+        self._session_box = QtWidgets.QGroupBox()
         session_form = QtWidgets.QFormLayout(self._session_box)
+        # Let the visible rows determine the scroll content's minimum size.
+        session_form.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
         root_row = QtWidgets.QWidget()
         root_layout = QtWidgets.QHBoxLayout(root_row)
         root_layout.setContentsMargins(0, 0, 0, 0)
@@ -246,6 +252,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                   PROGRAM_RANDOM_REWARD: self._initial.random_reward}
         self._alignment_width = self._initial.do2_single_width_s
         self._shown_program = PROGRAM_ALIGNMENT
+        self._nonbehavior_piezo = self._initial.piezo.enabled
         self._program = QtWidgets.QComboBox()
         for key, label in PROGRAM_LABELS.items():
             self._program.addItem(label, key)
@@ -377,6 +384,14 @@ class MainWindow(QtWidgets.QMainWindow):
         session_form.addRow(self._trial_box)
         session_form.addRow(self._p1_box)
         session_form.addRow(self._sound_box)
+        self._behavior_editors = {
+            PROGRAM_GONOGO: BehavioralEditor(self._initial.gonogo),
+            PROGRAM_AUDITORY: BehavioralEditor(self._initial.aud_response, self._initial.auditory_protocols),
+        }
+        for editor in self._behavior_editors.values():
+            session_form.addRow(editor)
+            editor.changed.connect(self._update_behavior_threshold)
+            editor.protocols_changed.connect(lambda: save_settings(self._collect_settings(), self._settings_path))
         self._session_form = session_form
         self._program.currentIndexChanged.connect(self._change_program)
         session_form.addRow("Video format", QtWidgets.QLabel("Mono8 / FMP4 AVI"))
@@ -385,10 +400,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._session_scroll.setWidgetResizable(True)
         self._session_scroll.setMinimumSize(230, 100)
         self._session_scroll.setWidget(self._session_box)
-        self._top_splitter.addWidget(self._session_scroll)
 
-        self._camera_settings_box = QtWidgets.QGroupBox("Camera Settings")
-        self._camera_settings_box.setMinimumSize(300, 180)
+        self._camera_settings_box = QtWidgets.QGroupBox()
         camera_layout = QtWidgets.QGridLayout(self._camera_settings_box)
         camera_layout.setColumnStretch(1, 1)
         camera_layout.setColumnStretch(2, 1)
@@ -412,15 +425,18 @@ class MainWindow(QtWidgets.QMainWindow):
         ):
             camera_layout.addWidget(QtWidgets.QLabel(label), row, 0)
         camera_layout.setRowStretch(5, 1)
-        self._top_splitter.addWidget(self._camera_settings_box)
+        self._camera_settings_scroll = QtWidgets.QScrollArea()
+        self._camera_settings_scroll.setWidgetResizable(True)
+        self._camera_settings_scroll.setMinimumSize(240, 100)
+        self._camera_settings_scroll.setWidget(self._camera_settings_box)
 
         self._piezo_box = QtWidgets.QGroupBox("Piezo Detector")
         self._piezo_box.setCheckable(True)
         self._piezo_box.setChecked(self._initial.piezo.enabled)
-        self._piezo_box.setMinimumSize(260, 180)
+        self._piezo_box.setMinimumSize(260, 155)
         piezo_layout = QtWidgets.QVBoxLayout(self._piezo_box)
         self._piezo_plot = pg.PlotWidget(background="#111111")
-        self._piezo_plot.setMinimumSize(180, 100)
+        self._piezo_plot.setMinimumSize(180, 90)
         self._piezo_plot.setMouseEnabled(x=False, y=False)
         self._piezo_plot.setMenuEnabled(False)
         self._piezo_plot.showGrid(x=True, y=True, alpha=0.18)
@@ -455,14 +471,13 @@ class MainWindow(QtWidgets.QMainWindow):
         piezo_layout.addWidget(self._piezo_plot, 1)
         piezo_layout.addWidget(self._piezo_metrics)
         self._piezo_box.toggled.connect(self._on_piezo_toggled)
-        self._top_splitter.addWidget(self._piezo_box)
-        self._top_splitter.setSizes([420, 610, 420])
-
-        self._preview_splitter = self._make_splitter(QtCore.Qt.Horizontal)
+        self._camera_panels = {}
         for channel in (0, 1):
-            box = QtWidgets.QGroupBox(f"Camera {channel} preview")
+            box = QtWidgets.QGroupBox()
             box.setMinimumSize(160, 120)
             layout = QtWidgets.QVBoxLayout(box)
+            layout.setContentsMargins(6, 4, 6, 4)
+            layout.setSpacing(3)
             view = AspectImage(f"Camera {channel}: preview not started")
             metrics = QtWidgets.QLabel("Idle")
             metrics.setTextFormat(QtCore.Qt.RichText)
@@ -470,16 +485,11 @@ class MainWindow(QtWidgets.QMainWindow):
             metrics.setStyleSheet("font-family: Consolas, monospace;")
             layout.addWidget(view, 1)
             layout.addWidget(metrics)
-            self._preview_splitter.addWidget(box)
+            self._camera_panels[channel] = box
             self._views[channel] = view
             self._metrics[channel] = metrics
-        self._preview_splitter.setSizes([700, 700])
-
-        self._main_splitter = self._make_splitter(QtCore.Qt.Vertical)
-        self._main_splitter.addWidget(self._top_splitter)
-        self._main_splitter.addWidget(self._preview_splitter)
-        self._main_splitter.setSizes([390, 430])
-        outer.addWidget(self._main_splitter, 1)
+        self._behavior_dashboard = BehavioralDashboard()
+        self._behavior_dashboard.hide()
 
         controls = QtWidgets.QHBoxLayout()
         self._preview_button = QtWidgets.QPushButton("Start Preview")
@@ -532,6 +542,22 @@ class MainWindow(QtWidgets.QMainWindow):
         controls.addWidget(self._recording_indicator)
         controls.addWidget(self._elapsed)
         outer.addLayout(controls)
+        behavior_controls = QtWidgets.QHBoxLayout()
+        self._finish_trial_button = QtWidgets.QPushButton("Finish current trial")
+        self._finish_trial_button.clicked.connect(self._controller.finish_current_trial)
+        self._manual_reward_button = QtWidgets.QPushButton("Manual reward (Shift+1)")
+        self._manual_reward_button.clicked.connect(self._controller.manual_reward)
+        self._reward_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Shift+1"), self)
+        self._reward_shortcut.setContext(QtCore.Qt.ApplicationShortcut)
+        self._reward_shortcut.setAutoRepeat(False)
+        self._reward_shortcut.activated.connect(self._controller.manual_reward)
+        self._test_reward_button = QtWidgets.QPushButton("Test reward (P0)")
+        self._test_reward_button.clicked.connect(lambda: self._controller.test_reward(self._collect_settings()))
+        for button in (self._finish_trial_button, self._manual_reward_button, self._test_reward_button):
+            behavior_controls.addWidget(button)
+        self._behavior_controls = QtWidgets.QWidget()
+        self._behavior_controls.setLayout(behavior_controls)
+        outer.addWidget(self._behavior_controls)
         test_controls = QtWidgets.QHBoxLayout()
         for button in (self._test_do2_button, self._test_do3_button, self._test_p1_button,
                        self._test_sound_button, self._test_delivery_button):
@@ -540,7 +566,7 @@ class MainWindow(QtWidgets.QMainWindow):
         test_controls.addStretch(1)
         outer.addLayout(test_controls)
 
-        status_box = QtWidgets.QGroupBox("Status")
+        status_box = QtWidgets.QGroupBox()
         status_layout = QtWidgets.QVBoxLayout(status_box)
         self._status = QtWidgets.QLabel("Ready.")
         self._status.setWordWrap(True)
@@ -561,9 +587,14 @@ class MainWindow(QtWidgets.QMainWindow):
         status_layout.addWidget(self._status)
         status_layout.addWidget(self._output)
         status_layout.addWidget(self._harp_status)
-        status_layout.addWidget(self._program_status)
-        status_layout.addWidget(self._error)
-        outer.addWidget(status_box)
+        # Progress, critical errors and Stop stay outside the rearrangeable panels.
+        outer.addWidget(self._program_status)
+        outer.addWidget(self._error)
+        self._status_scroll = QtWidgets.QScrollArea()
+        self._status_scroll.setWidgetResizable(True)
+        self._status_scroll.setMinimumSize(120, 45)
+        self._status_scroll.setWidget(status_box)
+        self._install_docks(self._status_scroll)
 
         self._settings_widgets = [
             self._session_box,
@@ -585,6 +616,8 @@ class MainWindow(QtWidgets.QMainWindow):
         return widget
 
     def _remember_profile(self) -> None:
+        if self._shown_program in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
+            return
         if self._shown_program == PROGRAM_ALIGNMENT:
             self._alignment_width = self._do2_single_width.value()
         elif self._shown_program == PROGRAM_RANDOM_REWARD:
@@ -604,8 +637,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def _change_program(self, *_args) -> None:
         self._remember_profile()
         program = self._program.currentData()
+        was_behavioral = self._shown_program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
+        behavioral = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
+        if behavioral and not was_behavioral:
+            self._nonbehavior_piezo = self._piezo_box.isChecked()
         self._shown_program = program
-        is_trial = program != PROGRAM_ALIGNMENT
+        is_trial = program != PROGRAM_ALIGNMENT and not behavioral
         is_reward = program == PROGRAM_RANDOM_REWARD
         if is_trial:
             profile = self._program_profiles[program]
@@ -649,6 +686,54 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_do2_button.setVisible(not is_reward)
         self._test_do3_button.setVisible(not is_reward)
         self._update_output_controls()
+        for key, editor in self._behavior_editors.items():
+            editor.setVisible(key == program)
+        self._behavior_dashboard.setVisible(behavioral)
+        self._docks["task_results"].setVisible(behavioral)
+        self._docks["task_results" if behavioral else "status"].raise_()
+        self._behavior_controls.setVisible(behavioral)
+        self._reward_shortcut.setEnabled(behavioral)
+        if behavioral:
+            self._piezo_box.setChecked(True)
+            self._piezo_box.setToolTip("Required: the full Piezo stream is saved to CSV and binary.")
+        elif was_behavioral:
+            self._piezo_box.setChecked(self._nonbehavior_piezo)
+            self._piezo_box.setToolTip("")
+        for widget in (self._data_root.parentWidget(), self._subject, self._session_name):
+            widget.setVisible(not behavioral)
+            label = self._session_form.labelForField(widget)
+            if label:
+                label.setVisible(not behavioral)
+        self._sound_box.setVisible(program == PROGRAM_SOUND or behavioral)
+        for widget in (self._sound_id, self._sound_duration):
+            widget.setVisible(not behavioral)
+            self._sound_box.layout().labelForField(widget).setVisible(not behavioral)
+        if behavioral:
+            for widget in (self._do2_enabled, self._do3_enabled, self._do2_single_width,
+                           self._do3_width, self._do3_interval, self._do2_single_delay, self._duration_widget):
+                widget.hide()
+                label = self._session_form.labelForField(widget)
+                if label:
+                    label.hide()
+            self._test_do2_button.hide()
+            self._test_do3_button.hide()
+        else:
+            self._duration_widget.show()
+            self._session_form.labelForField(self._duration_widget).show()
+        self._finish_trial_button.setEnabled(False)
+        self._manual_reward_button.setEnabled(False)
+        self._update_behavior_threshold()
+
+    def _update_behavior_threshold(self):
+        program = self._program.currentData()
+        value = (self._behavior_editors[program].value().lick_threshold
+                 if program in self._behavior_editors else self._initial.piezo.threshold_v)
+        try:
+            value = float(value)
+            if np.isfinite(value):
+                self._piezo_threshold_line.setValue(value)
+        except (TypeError, ValueError):
+            pass
 
     def _update_delivery_controls(self, *_args) -> None:
         is_p0 = self._reward_output.currentData() == "p0"
@@ -656,18 +741,67 @@ class MainWindow(QtWidgets.QMainWindow):
             widget.setVisible(visible)
             self._reward_form.labelForField(widget).setVisible(visible)
 
-    @staticmethod
-    def _make_splitter(
-        orientation: QtCore.Qt.Orientation,
-    ) -> QtWidgets.QSplitter:
-        splitter = QtWidgets.QSplitter(orientation)
-        splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(8)
-        splitter.setStyleSheet(
-            "QSplitter::handle { background: #6b6b6b; } "
-            "QSplitter::handle:hover { background: #9a9a9a; }"
-        )
-        return splitter
+    def _install_docks(self, status_box):
+        self.setDockOptions(QtWidgets.QMainWindow.AnimatedDocks | QtWidgets.QMainWindow.AllowNestedDocks
+                            | QtWidgets.QMainWindow.AllowTabbedDocks | QtWidgets.QMainWindow.GroupedDragging)
+        self.setTabPosition(QtCore.Qt.AllDockWidgetAreas, QtWidgets.QTabWidget.North)
+        self.setStyleSheet("QMainWindow::separator { background:#6b6b6b; width:7px; height:7px; }"
+                           "QMainWindow::separator:hover { background:#3498db; }"
+                           "QDockWidget::title { padding:5px; background:#e4e8ed; font-weight:bold; }")
+        panels = {
+            "session": ("Recording Session", self._session_scroll),
+            "camera_settings": ("Camera Settings", self._camera_settings_scroll),
+            "piezo": ("Piezo Detector", self._piezo_box),
+            "camera0": ("Camera 0 preview", self._camera_panels[0]),
+            "camera1": ("Camera 1 preview", self._camera_panels[1]),
+            "task_results": ("Task results", self._behavior_dashboard),
+            "status": ("Status", status_box),
+        }
+        self._docks = {}
+        for key, (title, widget) in panels.items():
+            dock = QtWidgets.QDockWidget(title, self)
+            if key == "session":
+                # Match the standalone Go/NoGo setup dialog's platform font.
+                dock.setFont(QtWidgets.QApplication.font("QDialog"))
+            dock.setObjectName("two_camera_panel_" + key)
+            dock.setAllowedAreas(QtCore.Qt.AllDockWidgetAreas)
+            dock.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable | QtWidgets.QDockWidget.DockWidgetFloatable)
+            dock.setToolTip("Drag this title to move, stack, or float the panel. Drag a divider or floating-window edge to resize.")
+            dock.setWidget(widget)
+            # Panels cannot accidentally be closed from the native context menu.
+            dock.toggleViewAction().setEnabled(False)
+            self._docks[key] = dock
+        d = self._docks
+        self.addDockWidget(QtCore.Qt.TopDockWidgetArea, d["session"])
+        # Build full-width rows first, then divide individual rows into columns.
+        self.splitDockWidget(d["session"], d["camera0"], QtCore.Qt.Vertical)
+        self.splitDockWidget(d["camera0"], d["task_results"], QtCore.Qt.Vertical)
+        self.tabifyDockWidget(d["task_results"], d["status"])
+        self.splitDockWidget(d["session"], d["camera_settings"], QtCore.Qt.Horizontal)
+        self.splitDockWidget(d["camera_settings"], d["piezo"], QtCore.Qt.Horizontal)
+        self.splitDockWidget(d["camera0"], d["camera1"], QtCore.Qt.Horizontal)
+        self._default_dock_state = self.saveState(self.LAYOUT_VERSION)
+        self._size_default_docks()
+        menu = self.menuBar().addMenu("Layout")
+        self._reset_layout_action = menu.addAction("Reset panel layout")
+        self._reset_layout_action.triggered.connect(self._reset_panel_layout)
+        menu.addAction("Save panel layout", self._save_layout)
+
+    def _size_default_docks(self):
+        d = self._docks
+        self.resizeDocks([d[k] for k in ("session", "camera_settings", "piezo")], [420, 550, 420], QtCore.Qt.Horizontal)
+        self.resizeDocks([d["camera0"], d["camera1"]], [700, 700], QtCore.Qt.Horizontal)
+        self.resizeDocks([d[k] for k in ("session", "camera0", "task_results")], [300, 240, 220], QtCore.Qt.Vertical)
+
+    def _reset_panel_layout(self):
+        self.restoreState(self._default_dock_state, self.LAYOUT_VERSION)
+        self._show_program_docks()
+        self._size_default_docks()
+        self._docks["task_results" if self._program.currentData() in (PROGRAM_GONOGO, PROGRAM_AUDITORY) else "status"].raise_()
+
+    def _show_program_docks(self):
+        for key, dock in self._docks.items():
+            dock.setVisible(key != "task_results" or self._program.currentData() in (PROGRAM_GONOGO, PROGRAM_AUDITORY))
 
     def _connect_controller(self) -> None:
         self._controller.state_changed.connect(self._on_state_changed)
@@ -704,6 +838,9 @@ class MainWindow(QtWidgets.QMainWindow):
             p1_trials=self._program_profiles[PROGRAM_P1],
             sound_trials=self._program_profiles[PROGRAM_SOUND],
             random_reward=self._program_profiles[PROGRAM_RANDOM_REWARD],
+            gonogo=self._behavior_editors[PROGRAM_GONOGO].value(),
+            aud_response=self._behavior_editors[PROGRAM_AUDITORY].value(),
+            auditory_protocols=dict(self._behavior_editors[PROGRAM_AUDITORY].protocols),
             p1_pulse_width_ms=self._p1_width.value(),
             sound_port=self._sound_port.text().strip(),
             sound_id=self._sound_id.value(),
@@ -723,6 +860,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(bool)
     def _on_piezo_toggled(self, checked: bool) -> None:
+        if not checked and self._program.currentData() in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
+            self._piezo_box.setChecked(True)
+            return
         active = self._controller.state not in (
             ControllerState.IDLE,
             ControllerState.PREVIEWING,
@@ -843,12 +983,15 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._stop_preview_button.setEnabled(previewing)
         self._record_button.setEnabled(editable)
-        self._stop_record_button.setEnabled(recording)
+        self._stop_record_button.setEnabled(recording or state == ControllerState.STARTING_RECORDING)
         self._test_do2_button.setEnabled(editable)
         self._test_do3_button.setEnabled(editable)
         self._test_p1_button.setEnabled(editable)
         self._test_sound_button.setEnabled(editable)
         self._test_delivery_button.setEnabled(editable)
+        self._test_reward_button.setEnabled(editable)
+        self._finish_trial_button.setEnabled(recording)
+        self._manual_reward_button.setEnabled(recording)
 
         if recording:
             mode = "SAVING VIDEO" if self._camera_mode.currentData() else "PREVIEW ONLY"
@@ -890,6 +1033,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(str)
     def _on_recording_started(self, folder: str) -> None:
+        self._behavior_dashboard._last_key = None
+        self._behavior_dashboard.show_result({})
         self._last_output_folder = folder
         self._output.setText(f"Output: {folder}")
         self._error.clear()
@@ -899,9 +1044,17 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_recording_stopped(self, summary: object) -> None:
         if not isinstance(summary, dict):
             return
+        export_error = ""
+        behavioral = summary.get("trials", {})
+        if behavioral.get("program") in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
+            self._behavior_dashboard.show_result(behavioral)
+            try:
+                self._behavior_dashboard.export_performance(behavioral)
+            except Exception as exc:
+                export_error = f"Could not export performance plot: {exc}"
         duration = float(summary.get("duration_s", 0.0))
         camera_parts = []
-        warnings = []
+        warnings = [export_error] if export_error else []
         cameras = summary.get("cameras", {})
         if isinstance(cameras, dict):
             for channel, values in sorted(
@@ -1010,7 +1163,17 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._controller.state == ControllerState.RECORDING:
             trials = harp.get("trials", {})
             if trials:
-                if trials.get("program") == PROGRAM_RANDOM_REWARD:
+                if trials.get("program") in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
+                    self._behavior_dashboard.show_result(trials)
+                    active = trials.get("state") not in ("waiting", "post_trial", "error", "cancelled", "completed")
+                    self._manual_reward_button.setEnabled(active and not trials.get("manual_busy") and not trials.get("finish_requested"))
+                    self._finish_trial_button.setEnabled(active and not trials.get("finish_requested"))
+                    activity = f"Rewarded Hits: {trials.get('rewarded_hits', 0)} | Manual rewards: {trials.get('manual_rewards', 0)}"
+                    if trials.get("requested", {}).get("session_stop_mode") == "hit_trials":
+                        activity += f" | Hit target: {trials['requested']['number_of_hit_trials']}"
+                    if trials.get("finish_requested"):
+                        activity += " | Finishing current trial"
+                elif trials.get("program") == PROGRAM_RANDOM_REWARD:
                     selected_output = trials.get("requested", {}).get("output", "p0")
                     activity = (f"{selected_output.upper()}: {harp.get(selected_output, {}).get('pulse_total', 0)} pulses | "
                                 f"DO3 alignment: {harp.get('do3', {}).get('pulse_total', 0)} pulses")
@@ -1210,19 +1373,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 "height": window_rect.height(),
                 "maximized": self.isMaximized(),
             },
-            "splitters": {
-                "main": {
-                    "children": self._main_splitter.count(),
-                    "sizes": self._main_splitter.sizes(),
-                },
-                "upper": {
-                    "children": self._top_splitter.count(),
-                    "sizes": self._top_splitter.sizes(),
-                },
-                "previews": {
-                    "children": self._preview_splitter.count(),
-                    "sizes": self._preview_splitter.sizes(),
-                },
+            "dock_state": bytes(self.saveState(self.LAYOUT_VERSION).toBase64()).decode("ascii"),
+            "floating": {
+                key: {"x": dock.x(), "y": dock.y(), "width": dock.width(), "height": dock.height()}
+                for key, dock in self._docks.items() if dock.isFloating()
             },
         }
         try:
@@ -1238,35 +1392,29 @@ class MainWindow(QtWidgets.QMainWindow):
             if not self._layout_path.exists():
                 return
             payload = json.loads(self._layout_path.read_text(encoding="utf-8"))
-            if (
-                not isinstance(payload, dict)
-                or int(payload.get("version", -1)) != self.LAYOUT_VERSION
-            ):
+            if not isinstance(payload, dict):
                 return
-            splitters = payload.get("splitters", {})
-            splitter_targets = {
-                "main": self._main_splitter,
-                "upper": self._top_splitter,
-                "previews": self._preview_splitter,
-            }
-            if not isinstance(splitters, dict):
+            version = int(payload.get("version", -1))
+            # Old splitter layouts retain their window geometry and receive the
+            # new default dock arrangement; no acquisition settings are changed.
+            if version not in (1, self.LAYOUT_VERSION):
                 return
-            splitter_layout_valid = all(
-                isinstance(splitters.get(name), dict)
-                and int(splitters[name].get("children", -1))
-                == splitter.count()
-                and isinstance(splitters[name].get("sizes"), list)
-                and len(splitters[name]["sizes"]) == splitter.count()
-                for name, splitter in splitter_targets.items()
-            )
-            if splitter_layout_valid:
-                for name, splitter in splitter_targets.items():
-                    parsed = [
-                        max(0, int(size))
-                        for size in splitters[name]["sizes"]
-                    ]
-                    if sum(parsed) > 0:
-                        splitter.setSizes(parsed)
+            if version == self.LAYOUT_VERSION:
+                encoded = payload.get("dock_state", "")
+                try:
+                    state = QtCore.QByteArray(base64.b64decode(encoded, validate=True))
+                    if not self.restoreState(state, self.LAYOUT_VERSION):
+                        self._reset_panel_layout()
+                except (TypeError, ValueError):
+                    self._reset_panel_layout()
+                self._show_program_docks()
+                floating = payload.get("floating", {})
+                for key, dock in self._docks.items():
+                    saved = floating.get(key, {}) if isinstance(floating, dict) else {}
+                    if dock.isFloating():
+                        rect = QtCore.QRect(int(saved.get("x", dock.x())), int(saved.get("y", dock.y())),
+                            int(saved.get("width", dock.width())), int(saved.get("height", dock.height())))
+                        dock.setGeometry(self._clamp_panel_rect(rect))
 
             window = payload.get("window", {})
             if isinstance(window, dict):
@@ -1283,11 +1431,26 @@ class MainWindow(QtWidgets.QMainWindow):
                         self.windowState() | QtCore.Qt.WindowMaximized
                     )
         except Exception as exc:
+            self._reset_panel_layout()
             log.warning(
                 "Could not restore GUI layout %s (%s); using defaults.",
                 self._layout_path,
                 exc,
             )
+
+    @staticmethod
+    def _clamp_panel_rect(rect):
+        screens = QtWidgets.QApplication.screens()
+        if not screens:
+            return rect
+        areas = [screen.availableGeometry() for screen in screens]
+        area = max(areas, key=lambda item: item.intersected(rect).width() * item.intersected(rect).height())
+        if area.intersected(rect).isEmpty():
+            area = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        width = min(max(180, rect.width()), area.width())
+        height = min(max(120, rect.height()), area.height())
+        return QtCore.QRect(min(max(rect.x(), area.left()), area.right() - width + 1),
+                            min(max(rect.y(), area.top()), area.bottom() - height + 1), width, height)
 
     @staticmethod
     def _clamp_window_rect(rect: QtCore.QRect) -> QtCore.QRect:
@@ -1352,6 +1515,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._refresh_timer.start(20)
             event.ignore()
             return
+        QtWidgets.QApplication.processEvents()
         event.accept()
 
 

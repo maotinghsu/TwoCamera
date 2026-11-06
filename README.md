@@ -2,7 +2,8 @@
 
 Standalone Windows recorder for one or two FLIR Spinnaker cameras and the Harp
 Behavior AnalogInput0 Piezo detector. Camera 0, Camera 1, and Piezo can be
-selected independently, including Piezo-only sessions. The GUI keeps all
+selected independently, including Piezo-only sessions; Go/NoGo and Auditory
+Response require Piezo recording. The GUI keeps all
 settings, previews, the live Piezo trace, recording controls, timing, output
 paths, and errors in one window. Tasks can save camera videos or show live
 camera previews while saving the other task data.
@@ -15,11 +16,20 @@ Behavior camera registers and the required startup order:
 2. Set the selected camera frequencies.
 3. Arm every selected FLIR camera.
 4. Start only the selected Harp camera outputs.
-5. Start the selected program and its DO3 alignment pulses.
+5. Confirm that every selected camera has delivered a complete frame in
+   triggered acquisition.
+6. Start the selected program and its configured outputs.
 
-The Sound Card on COM3 opens only for the sound program or an explicit sound
-test. P0 rewards are available in Random reward/infusion; the application does
-not configure debounce or lick scoring.
+TwoCamera allows up to two seconds for camera verification in both video modes.
+If a selected camera misses the deadline, startup reports its channel and
+serial number, stops the triggers, and releases the hardware before any task
+trials or pulses begin. **Stop task** also cancels the frame check. Sessions
+with no selected cameras skip this check.
+
+The Sound Card on COM3 opens only for Acute infusion + Sound, Go/NoGo,
+Auditory Response, or an explicit sound test. P0 rewards are available in Random
+reward/infusion and the behavioral programs. Go/NoGo scores debounced Piezo licks;
+Auditory Response records passive sound presentations with ITI lick monitoring.
 During recording it enables only the selected camera
 events and the Piezo AnalogData stream when selected, puts the Behavior board
 in Active mode, and sends a one-second keepalive. Stop returns the board to
@@ -54,10 +64,11 @@ Python 3.10, PySide6, NumPy, OpenCV, PySerial, PySpin, and pytest.
 ## Normal workflow
 
 1. Select any combination of Camera 0, Camera 1, and Piezo Detector. At least
-   one source must remain selected.
+   one source must remain selected. The two behavioral programs require Piezo.
 2. Confirm serial numbers, frame rates, exposure, ROI, data root, subject, and
    session name. Independently select **DO2 — Syringe pulse** and/or
-   **DO3 — Recording markers**, or leave both unchecked.
+   **DO3 — Recording markers**, or leave both unchecked for the infusion programs.
+   Behavioral programs instead show their own session and reward settings.
    **Test DO2 Pulse** and **Test DO3 Pulse** each send one immediate pulse using
    that output's displayed width, even when its recording checkbox is unchecked.
    Tests ignore syringe delay, run one at a time, and are available only while
@@ -88,7 +99,7 @@ It defaults to **Record videos**, including when loading older settings.
 | Preview only | Yes | Not created | Saved |
 
 Both modes keep the configured Harp camera trigger rates, exposure and ROI,
-all four programs' pulse/trial timing, and their normal stopping behavior.
+all six programs' pulse/trial timing, and their normal stopping behavior.
 Preview-only tasks still create a session folder with `CameraPulses_cam*.csv`,
 selected Piezo data, output/trial logs, settings, and the final summary.
 They do not open AVI writers or create `VideoTimestamps_cam*.csv` files.
@@ -103,19 +114,160 @@ Choose the mode before **Start task**; changing it mid-task is not supported.
 When neither camera is selected, the selector is disabled and retains its choice
 for the next camera task. Piezo-only sessions continue to work normally.
 
+## Go/NoGo and Auditory Response
+
+These programs run inside TwoCamera; the standalone task projects are not runtime
+dependencies. They share TwoCamera's camera selection, video mode, exposure, ROI,
+Behavior/Sound Card ports, and Piezo calibration. Selecting a program never fires
+hardware. Task controls are locked while running.
+
+Each program has independent Session, Trials, Lick / reward, and Sound tabs.
+On first use, TwoCamera copies the task-specific settings from
+`%LOCALAPPDATA%/gonogo_task/last_session.json` and
+`%LOCALAPPDATA%/aud_response_task/last_session.json`, plus auditory sound protocols.
+It then saves its own copies in `%LOCALAPPDATA%/two_camera/settings.json` without
+modifying the originals. Shared camera/video/port settings are not imported.
+Missing values use the original task defaults; invalid values are shown in the
+settings panel and block Start until corrected. **Reset task settings to defaults**
+clears a failed import. Legacy reward-sync DO2 settings migrate to DO3.
+
+**Go/NoGo** retains independent Go and catch probability draws, catch scoring,
+late-lick ITI prolongation, separate Go/NoGo response windows, and the false-alarm
+timeout. Non-catch Hits earn P0 reward; misses and catch trials do not. Choose a
+total-trial target or a rewarded-Hit target (which has no total-trial cap).
+Alignment sounds remain on Hit and catch onset; a false alarm uses either the
+alignment sound or the selected punishment sound. The results panel shows a state
+raster and outcome counts. Rolling Hit/false-alarm rates and d-prime use the latest
+20 non-catch Go and 20 non-catch NoGo trials, shown after 50 completed trials.
+
+**Auditory Response** expands `ID:repeats`, shuffles the pool, and plays every
+scheduled presentation. Zero-repeat entries are accepted if another sound has a
+positive repeat count. Saved protocols can be selected, saved, or deleted. ITI
+licks are logged with debounce; late licks can prolong the ITI up to the original
+prolongation rule. Trials are passive: no scored response window or automatic
+reward. The results panel shows a state raster and per-sound presentation counts,
+including zero-repeat entries. A sound already presented remains in that count
+if Stop interrupts its hold, while the trial is marked aborted. Tone hold
+sets trial timing; stored clips play naturally, including into the recording tail.
+
+The **State raster** shows up to the latest 10 trials with whole-number trial
+labels and aligns each row to its own ITI start at **0 s**. Colored
+horizontal bars show state durations; vertical colored marks identify transitions
+and instantaneous outcomes. Yellow lick dots overlay the current state without
+breaking its bar. An active bar grows live and ends when its trial completes or
+is aborted, so it never extends through the recording tail. **Legend**, beside
+the raster tabs, shows the color key without covering trials. These are display
+coordinates only: the state CSVs and Piezo files retain their shared session clock.
+
+**Manual reward (Shift+1)** delivers the program's P0 pulse during an active task.
+Repeated requests cannot accumulate; reward requests are serialized with task
+rewards. **Test reward (P0)** uses the same acknowledged output path while idle or
+previewing, without resetting an active Piezo reader. Optional DO3 synchronization
+uses one combined P0/DO3 command per edge. These programs do not drive DO2/P1 or
+send independent start/periodic/stop DO3 markers. Output configuration is restored
+on shutdown. Behavioral sound values retain the original 0–255 setting range. The
+[Sound Card register specification](https://github.com/harp-tech/device.soundcard/blob/main/device.yml)
+defines 0–31 as stored sound IDs and 32+ as frequencies in Hz; these values are
+preserved rather than reinterpreted as extra stored slots. The card must acknowledge
+each command, and Play is never automatically retried. Shutdown stops sound and
+returns attenuation to the task's working level so idle muting does not silence
+a later Acute infusion + Sound session.
+
+**Stop task** is available during startup and cancels before the next startup
+stage when a device operation is in progress. During a task it immediately
+cancels the active trial and pending rewards, stops
+sound, and finalizes without a recording tail. **Finish current trial** completes
+the active trial, including any false-alarm timeout, then records the configured
+tail. Immediate Stop remains available during that wait. Manual rewards are
+disabled during stopping and the tail. Interrupted trials are marked aborted or
+error in `Trials.csv` and are not counted as completed responses or rewarded Hits.
+
+### Mandatory Piezo recording and behavioral files
+
+Piezo is always enabled for these programs, including **Preview only** camera
+mode and sessions without cameras. Every decoded Harp AnalogInput0 sample is
+saved in `PiezoTrace.csv` with the unchanged `harp_elapsed_s,voltage_v` schema.
+The UI can reduce display updates; it never decimates saved data. The same reader
+also writes `GoNoGo.bin` or `AudResponse.bin` using the original little-endian
+elapsed double followed by the original signed 16-bit ADC channel values.
+There is no NI-board dependency for Piezo acquisition.
+
+Trials wait for a valid sample after camera startup (two-second timeout). A
+one-second sample stall, reader error, or required log write failure stops the task
+and records an error. Host task events and re-anchored Harp sample timestamps use
+the same session elapsed axis; lick-derived events retain accepted sample times.
+Pulse CSV timestamps describe host commands, not measured electrical edges.
+
+Each program retains its original folder hierarchy:
+
+```
+<data_root>/<experimenter>/<experiment>/<subject>_<experiment>_<timestamp>/
+```
+
+Names are sanitized and repeated timestamps receive a collision suffix. Files
+include `recording_settings.json`, `recording_summary.json`, `task_parameters.txt`,
+`PiezoTrace.csv`, the task's binary stream, `Trials.csv`, `sounds.csv`,
+`P0Pulses.csv`, optional reward `DO3Pulses.csv`, and selected-camera trigger logs.
+Go/NoGo retains `GoTone_StateTransitions.csv`, `ResponseStat.csv`, and the
+configurable `performance_metrics.csv` / `.png` exports. Auditory Response retains
+`StateTransitions.csv`. Existing behavioral CSV columns are preserved. PNG export
+runs in the GUI after finalization, including window closure, and uses the complete
+performance CSV. Preview-only tasks create no AVI or video frame-timestamp files.
+
+Software tests use simulated serial/camera devices. Before animal use, verify on
+the rig: continuous approximately 1 kHz Piezo data through rewards, P0 delivery and
+optional DO3 electrical alignment, sound slots/levels, and actual camera rates.
+
+### Silent Chords in the Sound Card utility
+
+The current **Chords** protocol requests slots **2–9**; **Whitenoise** requests
+**15–18**. A Play acknowledgement confirms that the card accepted the command,
+not that a stored waveform is present or producing audio. If the same slot is
+silent in the card's own utility and in both task applications, inspect the
+card's stored audio and output path before changing task timing or sound IDs.
+
+The original Chords files on this rig are in:
+
+```text
+C:\Users\sippylab\Desktop\Megha\Data\Behaviour And Sounds\BonsaiSounds\Chords
+```
+
+For restoring the current protocol's original ordered bank, the mapping is:
+
+| Source file | Sound Card slot |
+|---|---|
+| chord_1.wav | 2 |
+| chord_2.wav | 3 |
+| chord_3.wav | 4 |
+| chord_4.wav | 5 |
+| chord_5.wav | 6 |
+| chord_6.wav | 7 |
+| chord_7.wav | 8 |
+| chord_8.wav | 9 |
+
+All eight originals contain nonzero, mono 16-bit PCM audio at 96 kHz, approximately
+100 ms each. The higher-numbered Chords include ultrasonic frequencies; verify
+electrical/acoustic output on the rig rather than relying on audibility alone.
+Restore only the intended Chords slots, retaining the working white-noise and
+Go/NoGo sounds. The [Harp Sound Card documentation](https://github.com/harp-tech/device.soundcard#interface)
+describes its dedicated loading utility and separate USB connection for sound
+loading. TwoCamera triggers stored sounds; it does not upload or replace them.
+
 ## Recording programs
 
 Choose a program in the Recording Session dropdown. Changing the dropdown
 never triggers hardware. Settings are retained independently for P1, sound,
-and random reward/infusion trials, including their pulse widths. Existing installations default
+random reward/infusion, Go/NoGo, and Auditory Response trials, including their pulse widths. Existing installations default
 to the original alignment program without changing saved output selections.
 
 | Program | Activity | Automatic end |
 |---|---|---|
-| Syringe pulse + DO3 alignment | One delayed syringe pulse, optional independent DO3 markers | Existing duration control, or manual Stop |
-| Syringe pulse + P1 trigger | One P1 supply pulse and optional syringe pulse per trial | Trial count, then post-trial recording |
-| Syringe pulse + Sound player | One stored sound and optional syringe pulse per trial | Trial count, then post-trial recording |
+| Acute infusion | One delayed syringe pulse, optional independent DO3 markers | Existing duration control, or manual Stop |
+| Acute infusion + Whisker Stimulus | One P1 supply pulse and optional syringe pulse per trial | Trial count, then post-trial recording |
+| Acute infusion + Sound | One stored sound and optional syringe pulse per trial | Trial count, then post-trial recording |
 | Random reward/infusion | One P0 reward or DO2 infusion pulse per trial, mirrored on DO3 | Trial count, then post-trial recording |
+| Go/NoGo | Go/NoGo/catch trials, lick scoring, P0 rewards | Total trials or rewarded Hits, then recording tail |
+| Auditory Response | Shuffled sound repetitions with Piezo recording | Sound pool exhausted, then recording tail |
 
 DO3 is selectable in the first three programs and always mirrors delivery in
 Random reward/infusion. P1 and sound cannot be active together.
@@ -156,8 +308,8 @@ They send one immediate stimulus using the displayed settings, without a syringe
 pulse. All tests are mutually exclusive, work only while idle/previewing, and
 never create a recording. Manual Stop, closure, or a trial error cancels pending
 activity, lowers P1/DO2 and stops sound before finalizing DO3 and acquisition.
-The session settings pane scrolls when resized; recording controls and errors
-remain outside the splitters.
+The settings panes scroll when resized; recording controls, trial progress, and
+errors remain in the fixed control strip.
 
 ### Random reward/infusion
 
@@ -240,8 +392,8 @@ The outputs are independent:
   Stopping before the delay sends no pulse. Manual Stop or closure immediately
   cancels pending activity and lowers an active syringe pulse, logging its
   shortened width.
-- **DO3 — Recording markers:** a start marker immediately after camera triggers
-  start, periodic markers at absolute interval deadlines throughout recording,
+- **DO3 — Recording markers:** a start marker once the selected cameras pass
+  the startup check, periodic markers at absolute interval deadlines throughout recording,
   and a distinct final marker before acquisition stops. Markers continue even
   while DO2 is high. Manual Stop lets an active DO3 marker finish before the
   final marker.
@@ -401,10 +553,25 @@ Last-used GUI values are stored in:
 %LOCALAPPDATA%\two_camera\settings.json
 ```
 
-The three upper panels, both lower camera panels, and the boundary between the
-upper and lower rows have visible drag handles. Window geometry and all panel
-sizes are restored from `%LOCALAPPDATA%\two_camera\layout.json`; corrupt or
-off-screen layouts fall back safely.
+Every content panel (Recording Session, Camera Settings, Piezo Detector, each
+camera preview, Task results, and Status) can be moved and resized:
+
+- Drag a panel's title to place it in another row or column. Drop it over another
+  panel to stack them as tabs; select a tab to bring that layer forward.
+- Double-click a title or drag it out of the window to float it. Drag its title
+  back into the main window to dock it again.
+- Drag dividers to resize docked panels, or window edges to resize floating ones.
+  Settings scroll when the panel is too small to display all fields.
+- Use **Layout > Reset panel layout** to restore the default arrangement. Status
+  and Task results share a tab group by default. **Save panel layout** saves
+  immediately; closing the application also saves the layout.
+
+Panel movement remains available during tasks, while task settings stay locked.
+Stop, trial progress, elapsed time, and critical errors stay in the main window's
+fixed control strip. Window geometry, panel sizes, tab groups, and floating
+positions are restored from `%LOCALAPPDATA%\two_camera\layout.json`. Old layouts
+receive the new default arrangement, malformed layouts reset safely, and panels
+from a disconnected monitor are brought back onto an available screen.
 
 Runtime and native-crash diagnostics are stored beside it in `recorder.log`
 and `native_fault.log`.
@@ -419,7 +586,7 @@ C:\Users\sippylab\anaconda3\envs\rig\python.exe -m pytest
 
 The automated suite uses fake serial, PySpin, and OpenCV devices; it does not
 send triggers or open real cameras.
-Tests cover both camera modes across all four programs, source selections,
+Tests cover both camera modes across all six programs, source selections,
 startup failure, Stop/restart, and settings/UI persistence. Generated test data
 under `.pytest_tmp/` is ignored by Git. See [AGENTS.md](AGENTS.md) for repository
 guidance for coding agents and contributors.
@@ -439,8 +606,8 @@ Before relying on a new installation for experiments:
   selected Harp outputs.
 - Confirm selected Piezo recordings save approximately 1,000 rows per second
   in `PiezoTrace.csv`, and verify calibration within 10 mV using known inputs.
-- Drag every panel boundary, restart the application, and confirm the saved
-  panel proportions return.
+- Move and resize panels, stack them as tabs, and float a preview. Restart the
+  application and confirm the arrangement returns; check **Reset panel layout**.
 - With both outputs selected, record 50 seconds at the defaults. Confirm one
   DO2 plateau from approximately 30–45 seconds, with DO3 markers at start,
   10, 20, 30, 40 seconds and during the final 100 ms. Compare with the separate

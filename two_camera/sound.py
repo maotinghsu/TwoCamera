@@ -26,6 +26,59 @@ class SoundCard:
         self._writer = None
         self._t0 = 0.0
         self._stats = {"enabled": True, "port": port, "state": "idle", "completed": 0, "truncated": 0, "error": ""}
+        self._control_lock = threading.RLock()
+        self._mute_timer = None
+        self._generation = 0
+        self._working_attenuation_db = None
+
+    def configure_behavioral(self, *, attenuation_db: float, idle_mute: bool, idle_attenuation_db: float):
+        """Keep idle muting from leaving later timed-playback sessions silent."""
+        self._working_attenuation_db = attenuation_db
+        self.set_attenuation(idle_attenuation_db if idle_mute else attenuation_db)
+
+    def _cancel_mute(self):
+        self._generation += 1
+        if self._mute_timer is not None:
+            self._mute_timer.cancel()
+            self._mute_timer = None
+
+    def set_attenuation(self, db: float) -> None:
+        counts = max(0, min(1023, round(db * 10)))
+        for address in (34, 35):
+            self._exchange(address, PayloadType.U16, counts)
+
+    def trigger(self, sound_id: int, cancel: threading.Event, *, attenuation_db=0.0,
+                idle_mute=False, idle_attenuation_db=130.0) -> float:
+        """Trigger the legacy sound value without blocking its response window.
+
+        Sound Card register 32 treats 0–31 as stored IDs, and 32+ as Hz.
+        Keep the task's accepted 0–255 range for existing configurations.
+        """
+        if isinstance(sound_id, bool) or not isinstance(sound_id, int) or not 0 <= sound_id <= 255:
+            raise ValueError("Behavioral sound slot must be 0–255")
+        with self._control_lock:
+            if cancel.is_set():
+                raise InterruptedError("Sound cancelled")
+            self._cancel_mute()
+            self._working_attenuation_db = attenuation_db
+            self.set_attenuation(attenuation_db)
+            sent = self._exchange(32, PayloadType.U16, sound_id, cancel=cancel)
+            self._stats.update(state="playing", requested_sound_id=sound_id)
+            if idle_mute:
+                generation = self._generation
+                def mute():
+                    with self._control_lock:
+                        if generation != self._generation or cancel.is_set():
+                            return
+                        try:
+                            self.set_attenuation(idle_attenuation_db)
+                            self._stats["state"] = "muted"
+                        except Exception as exc:
+                            self._stats["error"] = str(exc)
+                self._mute_timer = threading.Timer(1.0, mute)
+                self._mute_timer.daemon = True
+                self._mute_timer.start()
+            return sent
 
     @property
     def diagnostics(self) -> dict[str, Any]:
@@ -93,11 +146,18 @@ class SoundCard:
         raise IOError(f"Sound Card did not acknowledge register {address}")
 
     def stop(self) -> float:
+        with self._control_lock:
+            self._cancel_mute()
+            return self._stop_locked()
+
+    def _stop_locked(self) -> float:
         # Stop is idempotent; never retry Play, which could restart a stored clip.
         failure = None
         for _ in range(3):
             try:
-                return self._exchange(33, PayloadType.U8, 0)
+                sent = self._exchange(33, PayloadType.U8, 0)
+                self._stats["state"] = "idle"
+                return sent
             except Exception as exc:
                 failure = exc
         raise IOError(f"Sound Stop failed: {failure}")
@@ -150,6 +210,11 @@ class SoundCard:
             except Exception as exc:
                 self._stats["error"] = str(exc)
             finally:
+                if self._working_attenuation_db is not None:
+                    try:
+                        self.set_attenuation(self._working_attenuation_db)
+                    except Exception as exc:
+                        self._stats["error"] = str(exc)
                 try:
                     self._serial.close()
                 except Exception as exc:

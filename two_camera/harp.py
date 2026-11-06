@@ -371,6 +371,7 @@ class HarpCameraController:
         session: RecordingSession | None,
         *,
         piezo: PiezoSettings | None = None,
+        reward_test_sync: bool | None = None,
         camera_events: bool = True,
         serial_factory: Callable[..., Any] | None = None,
         heartbeat_interval_s: float = 1.0,
@@ -443,7 +444,12 @@ class HarpCameraController:
         self._piezo_max_gap_ms = 0.0
         self._piezo_last_flush = 0.0
         self._piezo_error = ""
+        self._piezo_last_received_perf = 0.0
+        self._raw_piezo_file = None
+        self.on_piezo_sample = None
         settings = session.settings if session is not None else RecorderSettings()
+        self._behavioral = reward_test_sync is not None or (session is not None and settings.is_behavioral)
+        self._reward_sync = reward_test_sync if reward_test_sync is not None else (self._behavioral and settings.behavioral_settings.reward_sync_pulse_enabled)
         self._trial_program = session is not None and settings.is_trial_program
         self._random_reward = session is not None and settings.program == PROGRAM_RANDOM_REWARD
         self._outputs = {
@@ -480,6 +486,13 @@ class HarpCameraController:
             )
             self._outputs[channel] = self._delivery
         self.parser_errors = 0
+        if self._behavioral:
+            width = settings.behavioral_settings.reward_pulse_period_ms / 1000
+            self._outputs[1].enabled = self._outputs[2].enabled = False
+            self._outputs[3] = PulseOutput(3, self._write_output_level,
+                enabled=self._reward_sync, width_s=width, marker_mode=False)
+            self._delivery = self._make_delivery_output(0, width, self._outputs[3], sync=self._reward_sync)
+            self._outputs[0] = self._delivery
         self.reader_error = ""
         self.parsed_frames = 0
         self.parsed_addresses: dict[int, int] = {}
@@ -526,6 +539,7 @@ class HarpCameraController:
                     "gap_count_over_2ms": self._piezo_gap_count,
                     "maximum_gap_ms": self._piezo_max_gap_ms,
                     "error": piezo_error,
+                    "last_received_perf": self._piezo_last_received_perf,
                 },
             }
 
@@ -610,11 +624,14 @@ class HarpCameraController:
                     ]
                 )
                 self._piezo_file.flush()
+                if self._behavioral:
+                    name = "GoNoGo.bin" if self.session.settings.program == "gonogo" else "AudResponse.bin"
+                    self._raw_piezo_file = open(self.session.folder / name, "wb")
 
-            # A previous process could have exited with either line high.
-            # Force both low before enabling recording-time outputs.
+            # Clear only this program's lines before enabling its outputs.
+            startup_channels = ((0, 3) if self._reward_sync else (0,)) if self._behavioral else (2, 3)
             self._write_frames(
-                [self._output_frame(2, active=False), self._output_frame(3, active=False)],
+                [self._output_frame(c, active=False) for c in startup_channels],
                 reset_input=False,
                 settle_s=0.02,
             )
@@ -656,7 +673,7 @@ class HarpCameraController:
             if self._outputs[1].enabled:
                 self.prepare_p1()
             if self._delivery is not None:
-                self.prepare_delivery(self._delivery.channel)
+                self.prepare_delivery(self._delivery.channel, sync=self._reward_sync if self._behavioral else True)
             log.info(
                 "Harp stream opened in Active mode "
                 "(%s; camera_events=%s; piezo=%s)",
@@ -765,10 +782,10 @@ class HarpCameraController:
         return self._delivery.trial_pulse()
 
     def _make_delivery_output(self, channel, width_s, mirror, *,
-                              record_pulses=True, stop_event=None):
+                              record_pulses=True, stop_event=None, sync=True):
         def write_level(_channel, active):
             sent = self._write_output_mask_level(
-                (channel, 3), active, stop_event=delivery._stop,
+                (channel, 3) if sync else (channel,), active, stop_event=delivery._stop,
             )
             if active:
                 mirror._state = "high"
@@ -780,13 +797,13 @@ class HarpCameraController:
         return delivery
 
     def set_recording_deadline(self, deadline: float) -> None:
-        if not self._random_reward:
+        if not self._random_reward and not self._behavioral:
             self._outputs[3].set_deadline(deadline)
 
     def stop_recording_outputs(
         self, *, send_final: bool, automatic_stop_perf: float | None = None,
     ) -> None:
-        if self._random_reward:
+        if self._random_reward or self._behavioral:
             self._delivery.cancel()
             if automatic_stop_perf is not None:
                 PulseOutput.wait_until(automatic_stop_perf)
@@ -939,7 +956,8 @@ class HarpCameraController:
             except Exception as exc:
                 for channel in self._delivery_channels:
                     self._outputs[channel]._record_error(exc)
-        for channel in ((1, 2, 3) if self._p1_prepared else (2, 3)):
+        channels = ((0, 3) if self._reward_sync else (0,)) if self._behavioral else ((1, 2, 3) if self._p1_prepared else (2, 3))
+        for channel in channels:
             if self._delivery_channels is not None and channel in self._delivery_channels:
                 continue
             try:
@@ -959,20 +977,21 @@ class HarpCameraController:
             self._p1_original_pulse_mask = original
             self._config_exchange(MSG_WRITE, original & ~int(DigitalOutputs.P1))
 
-    def prepare_delivery(self, channel: int) -> None:
+    def prepare_delivery(self, channel: int, *, sync: bool = True) -> None:
         if channel not in (0, 2):
             raise ValueError("Delivery output must be P0 or DO2")
         with self._config_lock:
-            if self._delivery_channels == (channel, 3):
+            owned = (channel, 3) if sync else (channel,)
+            if self._delivery_channels == owned:
                 return
             if self._delivery_channels is not None:
                 raise RuntimeError("A different delivery output is already prepared")
             # Track ownership before I/O so even partial startup is cleared.
-            self._delivery_channels = (channel, 3)
+            self._delivery_channels = owned
             self._write_output_mask_level(self._delivery_channels, False)
             original = self._config_exchange(MSG_READ)
             self._delivery_original_pulse_mask = original
-            mask = int(OUTPUT_MASKS[channel] | DigitalOutputs.DO3)
+            mask = sum(int(OUTPUT_MASKS[c]) for c in owned)
             self._config_exchange(MSG_WRITE, original & ~mask)
 
     def _restore_delivery(self) -> None:
@@ -981,6 +1000,21 @@ class HarpCameraController:
                 self._config_exchange(MSG_WRITE, self._delivery_original_pulse_mask)
                 self._delivery_original_pulse_mask = None
             self._delivery_channels = None
+
+    def run_test_reward(self, *, width_s: float, sync: bool, stop_event: threading.Event):
+        if stop_event.is_set():
+            return {"completed": False, "edges": None}
+        mirror = PulseOutput(3, self._write_output_level, enabled=sync, width_s=width_s, marker_mode=False)
+        pulse = self._make_delivery_output(0, width_s, mirror, sync=sync,
+                                          record_pulses=False, stop_event=stop_event)
+        try:
+            self.prepare_delivery(0, sync=sync)
+            return pulse.trial_pulse()
+        finally:
+            try:
+                self._write_output_mask_level((0, 3) if sync else (0,), False)
+            finally:
+                self._restore_delivery()
 
     def run_test_delivery(self, *, channel: int, width_s: float,
                           stop_event: threading.Event) -> dict[str, Any]:
@@ -1374,6 +1408,7 @@ class HarpCameraController:
         voltage_v = (
             raw_counts - self.piezo.adc_offset_counts
         ) / self.piezo.adc_gain_counts_per_v
+        self._piezo_last_received_perf = time.perf_counter()
 
         with self._state_lock:
             previous_elapsed = self._piezo_last_elapsed
@@ -1405,6 +1440,8 @@ class HarpCameraController:
         fh = self._piezo_file
         if writer is not None and fh is not None:
             try:
+                if self._raw_piezo_file is not None:
+                    self._raw_piezo_file.write(struct.pack("<d", elapsed) + payload[:channel_count * 2])
                 writer.writerow(
                     [
                         f"{elapsed:.6f}",
@@ -1414,6 +1451,8 @@ class HarpCameraController:
                 now = time.perf_counter()
                 if now - self._piezo_last_flush >= 1.0:
                     fh.flush()
+                    if self._raw_piezo_file is not None:
+                        self._raw_piezo_file.flush()
                     self._piezo_last_flush = now
             except Exception as exc:
                 with self._state_lock:
@@ -1425,8 +1464,17 @@ class HarpCameraController:
                     pass
                 self._piezo_file = None
                 self._piezo_writer = None
+        callback = self.on_piezo_sample
+        if callback is not None and not self._piezo_error:
+            callback(elapsed, voltage_v)
 
     def _close_files_and_serial(self) -> None:
+        if self._raw_piezo_file is not None:
+            try:
+                self._raw_piezo_file.close()
+            except Exception as exc:
+                self._piezo_error = str(exc)
+            self._raw_piezo_file = None
         for fh in self._pulse_files.values():
             try:
                 fh.flush()
@@ -1438,9 +1486,13 @@ class HarpCameraController:
         if self._piezo_file is not None:
             try:
                 self._piezo_file.flush()
-                self._piezo_file.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._piezo_error = str(exc)
+            finally:
+                try:
+                    self._piezo_file.close()
+                except Exception as exc:
+                    self._piezo_error = str(exc)
             self._piezo_file = None
             self._piezo_writer = None
         for output in self._outputs.values():

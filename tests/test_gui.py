@@ -8,7 +8,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6 import QtWidgets, QtGui
+from PySide6 import QtWidgets, QtGui, QtCore
 
 from two_camera.controller import ControllerState, RecordingController
 from two_camera.gui import MainWindow
@@ -32,7 +32,7 @@ def test_program_dropdown_profiles_visibility_persistence_and_resizing(tmp_path)
     try:
         window.show()
         app.processEvents()
-        assert window._program.count() == 4
+        assert window._program.count() == 6
         assert window._trial_box.isHidden()
         window._program.setCurrentIndex(window._program.findData(PROGRAM_P1))
         app.processEvents()
@@ -61,9 +61,10 @@ def test_program_dropdown_profiles_visibility_persistence_and_resizing(tmp_path)
         assert not window._test_p1_button.isEnabled()
         assert not window._test_sound_button.isEnabled()
         assert window._stop_record_button.isEnabled()
+        assert window._reward_shortcut.context() == QtCore.Qt.ApplicationShortcut
         window._apply_state(ControllerState.IDLE)
         window.resize(1100, 720)
-        window._main_splitter.setSizes([220, 240])
+        window.resizeDocks([window._docks["session"], window._docks["camera0"]], [220, 240], QtCore.Qt.Vertical)
         app.processEvents()
         assert window._session_scroll.verticalScrollBar().maximum() > 0
         assert window._stop_record_button.isVisible() and window._error.isVisible()
@@ -72,7 +73,7 @@ def test_program_dropdown_profiles_visibility_persistence_and_resizing(tmp_path)
         app.processEvents()
         window.grab().save(str(tmp_path / "sound-gui.png"))
         window.resize(1450, 900)
-        window._main_splitter.setSizes([510, 230])
+        window.resizeDocks([window._docks["session"], window._docks["camera0"]], [510, 230], QtCore.Qt.Vertical)
         window._session_scroll.verticalScrollBar().setValue(window._session_scroll.verticalScrollBar().maximum())
         app.processEvents()
         window.grab().save(str(tmp_path / "sound-controls.png"))
@@ -129,6 +130,51 @@ def test_program_test_buttons_use_displayed_values_only(tmp_path):
         assert controller.calls == [("p1", "COM5", 0.05), ("sound", "COM3", 12, 0.3, "COM5")]
         assert not window._do2_enabled.isChecked()
     finally:
+        window.close()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("floating", [False, True])
+def test_short_recording_session_keeps_full_height_rows_for_every_program(tmp_path, floating):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    if not QtGui.QFontDatabase.families():
+        QtGui.QFontDatabase.addApplicationFont("C:/Windows/Fonts/arial.ttf")
+        app.setFont(QtGui.QFont("Arial", 9))
+    window = MainWindow(
+        controller=RecordingController(camera_factory=FakeCapture, harp_factory=FakeHarp),
+        initial_settings=RecorderSettings(),
+        settings_path=tmp_path / "settings.json", layout_path_override=tmp_path / "layout.json",
+    )
+    dock = window._docks["session"]
+    try:
+        window.show()
+        if floating:
+            dock.setFloating(True)
+            dock.resize(480, 235)
+        else:
+            window.resize(1100, 720)
+            window.resizeDocks([dock, window._docks["camera0"]], [220, 250], QtCore.Qt.Vertical)
+        scroll = window._session_scroll
+        form = window._session_form
+        last_field = form.itemAt(form.rowCount() - 1, QtWidgets.QFormLayout.FieldRole).widget()
+        for index in range(window._program.count()):
+            window._program.setCurrentIndex(index)
+            app.processEvents()
+            assert window._session_box.height() >= form.minimumSize().height()
+            for field in (window._behavior_port, window._program, window._camera_mode):
+                assert field.height() >= field.minimumSizeHint().height()
+            if window._program.currentData() not in ("gonogo", "aud_response"):
+                assert form.labelForField(window._duration_widget).isVisible()
+            bar = scroll.verticalScrollBar()
+            assert bar.maximum() > 0
+            if window._program.currentData() == PROGRAM_ALIGNMENT:
+                bar.setValue(0)
+                assert dock.grab().save(str(tmp_path / "session-short.png"))
+            bar.setValue(bar.maximum())
+            top = last_field.mapTo(scroll.viewport(), QtCore.QPoint()).y()
+            assert 0 <= top and top + last_field.height() <= scroll.viewport().height()
+    finally:
+        dock.setFloating(False)
         window.close()
         app.processEvents()
 
@@ -250,12 +296,12 @@ def test_main_window_contains_setup_preview_and_recording_controls(tmp_path):
     assert window._do2_single_delay.value() == 30.0
     assert window._do2_single_width.value() == 15.0
     assert window._piezo_box.isChecked()
-    assert window._top_splitter.count() == 3
-    assert window._preview_splitter.count() == 2
-    assert window._main_splitter.count() == 2
-    assert window._top_splitter.handleWidth() == 8
-    assert window._preview_splitter.handleWidth() == 8
-    assert window._main_splitter.handleWidth() == 8
+    assert set(window._docks) == {"session", "camera_settings", "piezo", "camera0", "camera1", "task_results", "status"}
+    assert window.isDockNestingEnabled()
+    for dock in window._docks.values():
+        assert dock.features() & QtWidgets.QDockWidget.DockWidgetMovable
+        assert dock.features() & QtWidgets.QDockWidget.DockWidgetFloatable
+        assert not dock.features() & QtWidgets.QDockWidget.DockWidgetClosable
     collected = window._collect_settings()
     assert not collected.do2_enabled
     assert collected.do3_enabled
@@ -268,7 +314,7 @@ def test_main_window_contains_setup_preview_and_recording_controls(tmp_path):
     app.processEvents()
 
 
-def test_piezo_selection_and_splitter_layout_persist(tmp_path):
+def test_piezo_selection_and_dock_layout_persist(tmp_path):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     settings = dataclasses.replace(
         RecorderSettings(),
@@ -291,15 +337,12 @@ def test_piezo_selection_and_splitter_layout_persist(tmp_path):
     app.processEvents()
     window._piezo_box.setChecked(False)
     assert window._collect_settings().piezo.enabled is False
-    window._top_splitter.setSizes([250, 500, 390])
-    window._preview_splitter.setSizes([430, 710])
-    window._main_splitter.setSizes([310, 350])
+    window.tabifyDockWidget(window._docks["session"], window._docks["camera_settings"])
+    window.addDockWidget(QtCore.Qt.RightDockWidgetArea, window._docks["piezo"])
+    window._docks["camera1"].setFloating(True)
+    window._docks["camera1"].setGeometry(100, 100, 440, 270)
     app.processEvents()
-    expected = {
-        "upper": window._top_splitter.sizes(),
-        "previews": window._preview_splitter.sizes(),
-        "main": window._main_splitter.sizes(),
-    }
+    expected_float = window._docks["camera1"].size()
     window._save_layout()
     payload = json.loads(layout_file.read_text())
     assert payload["version"] == MainWindow.LAYOUT_VERSION
@@ -318,18 +361,15 @@ def test_piezo_selection_and_splitter_layout_persist(tmp_path):
     )
     window2.show()
     app.processEvents()
-    for actual, wanted in (
-        (window2._top_splitter.sizes(), expected["upper"]),
-        (window2._preview_splitter.sizes(), expected["previews"]),
-        (window2._main_splitter.sizes(), expected["main"]),
-    ):
-        assert len(actual) == len(wanted)
-        actual_total = sum(actual)
-        wanted_total = sum(wanted)
-        assert all(
-            abs(a / actual_total - b / wanted_total) <= 0.08
-            for a, b in zip(actual, wanted)
-        )
+    assert window2._docks["camera_settings"] in window2.tabifiedDockWidgets(window2._docks["session"])
+    assert window2.dockWidgetArea(window2._docks["piezo"]) == QtCore.Qt.RightDockWidgetArea
+    assert window2._docks["camera1"].isFloating()
+    assert abs(window2._docks["camera1"].width() - expected_float.width()) < 10
+    assert abs(window2._docks["camera1"].height() - expected_float.height()) < 10
+    window2._reset_panel_layout()
+    app.processEvents()
+    assert all(not dock.isFloating() for dock in window2._docks.values())
+    assert not window2.tabifiedDockWidgets(window2._docks["session"])
 
     available = app.primaryScreen().availableGeometry()
     recovered = MainWindow._clamp_window_rect(
@@ -357,12 +397,91 @@ def test_corrupt_layout_uses_balanced_defaults(tmp_path):
     window.show()
     app.processEvents()
 
-    upper = window._top_splitter.sizes()
+    upper = [window._docks[k].width() for k in ("session", "camera_settings", "piezo")]
     assert len(upper) == 3
     assert all(size > 0 for size in upper)
     assert max(upper) / min(upper) < 2.0
     window.close()
     app.processEvents()
+
+
+def test_panels_move_and_resize_during_task_without_unlocking_settings(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = MainWindow(
+        controller=RecordingController(camera_factory=FakeCapture, harp_factory=FakeHarp),
+        initial_settings=dataclasses.replace(RecorderSettings(), program="gonogo"),
+        settings_path=tmp_path / "settings.json", layout_path_override=tmp_path / "layout.json")
+    try:
+        window.show()
+        window._apply_state(ControllerState.RECORDING)
+        window.addDockWidget(QtCore.Qt.LeftDockWidgetArea, window._docks["piezo"])
+        window.splitDockWidget(window._docks["piezo"], window._docks["camera0"], QtCore.Qt.Vertical)
+        window.tabifyDockWidget(window._docks["session"], window._docks["camera_settings"])
+        window._docks["camera1"].setFloating(True)
+        window._docks["camera1"].resize(440, 280)
+        app.processEvents()
+        assert window.dockWidgetArea(window._docks["camera0"]) == QtCore.Qt.LeftDockWidgetArea
+        assert window._docks["camera1"].size() == QtCore.QSize(440, 280)
+        assert not window._session_box.isEnabled()
+        assert not window._camera_settings_box.isEnabled()
+        assert all(dock.isEnabled() for dock in window._docks.values())
+        assert window.centralWidget().isAncestorOf(window._stop_record_button)
+        assert window.centralWidget().isAncestorOf(window._program_status)
+        assert window.centralWidget().isAncestorOf(window._error)
+        assert window._stop_record_button.isEnabled()
+        window._apply_state(ControllerState.IDLE)
+        for program in ("aud_response", "alignment", "gonogo"):
+            window._program.setCurrentIndex(window._program.findData(program))
+            assert window._docks["camera1"].isFloating()
+            assert window.dockWidgetArea(window._docks["camera0"]) == QtCore.Qt.LeftDockWidgetArea
+        window._reset_layout_action.trigger()
+        app.processEvents()
+        assert all(not dock.isFloating() for dock in window._docks.values())
+        assert window._docks["status"] in window.tabifiedDockWidgets(window._docks["task_results"])
+    finally:
+        window.close()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("variant", ["legacy", "offscreen", "malformed"])
+def test_layout_migration_and_floating_panel_recovery(tmp_path, variant):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    path = tmp_path / "layout.json"
+    def create():
+        return MainWindow(
+            controller=RecordingController(camera_factory=FakeCapture, harp_factory=FakeHarp),
+            initial_settings=RecorderSettings(), settings_path=tmp_path / "settings.json",
+            layout_path_override=path)
+    window = create()
+    window.show()
+    window._docks["camera1"].setFloating(True)
+    window._docks["camera1"].setGeometry(100, 100, 400, 240)
+    window.close()
+    app.processEvents()
+    payload = json.loads(path.read_text())
+    if variant == "legacy":
+        payload = {"version": 1, "window": {"x": 20, "y": 20, "width": 960, "height": 720},
+                   "splitters": {"top": [200, 500, 300]}}
+    elif variant == "offscreen":
+        payload["floating"]["camera1"] = {"x": 100000, "y": -100000, "width": 400, "height": 240}
+    else:
+        payload["floating"]["camera1"] = "malformed geometry"
+    path.write_text(json.dumps(payload))
+    restored = create()
+    try:
+        restored.show()
+        app.processEvents()
+        panel = restored._docks["camera1"]
+        if variant == "offscreen":
+            assert panel.isFloating()
+            assert app.primaryScreen().availableGeometry().contains(panel.geometry())
+        else:
+            assert not panel.isFloating()
+            assert all(restored.dockWidgetArea(dock) == QtCore.Qt.TopDockWidgetArea
+                       for dock in restored._docks.values())
+    finally:
+        restored.close()
+        app.processEvents()
 
 
 @pytest.mark.parametrize("channel, width", [(2, 2.5), (3, 0.125)])

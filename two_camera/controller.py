@@ -20,8 +20,10 @@ from .session import RecordingSession
 from .settings import RecorderSettings, PROGRAM_SOUND
 from .sound import SoundCard
 from .trials import TrialCoordinator
+from .behavior.runner import BehavioralRunner
 
 log = logging.getLogger(__name__)
+CAMERA_FRAME_TIMEOUT_S = 2.0
 
 
 class ControllerState(str, enum.Enum):
@@ -68,7 +70,7 @@ class RecordingController(QtCore.QObject):
         self._session_factory = session_factory
         self._sound_factory = sound_factory
         self._sound: SoundCard | None = None
-        self._trials: TrialCoordinator | None = None
+        self._trials: TrialCoordinator | BehavioralRunner | None = None
         self._commands: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._state_lock = threading.Lock()
         self._state = ControllerState.IDLE
@@ -81,6 +83,7 @@ class RecordingController(QtCore.QObject):
         self._automatic_stop_perf: float | None = None
         self._shutdown_complete = threading.Event()
         self._shutdown_requested = False
+        self._startup_stop = threading.Event()
         self._pulse_test_stop = threading.Event()
         self._pulse_test_return_state = ControllerState.IDLE
         self._worker = threading.Thread(
@@ -210,6 +213,7 @@ class RecordingController(QtCore.QObject):
             ):
                 return False
             self._state = ControllerState.STARTING_RECORDING
+            self._startup_stop.clear()
         self.state_changed.emit(ControllerState.STARTING_RECORDING.value)
         self.status_message.emit(
             "Preparing session: stopping preview before Harp-triggered capture..."
@@ -219,8 +223,10 @@ class RecordingController(QtCore.QObject):
 
     def stop_recording(self, *, automatic: bool = False) -> bool:
         with self._state_lock:
-            if self._state != ControllerState.RECORDING:
+            if self._state not in (ControllerState.STARTING_RECORDING, ControllerState.RECORDING):
                 return False
+            if self._state == ControllerState.STARTING_RECORDING:
+                self._startup_stop.set()
             self._state = ControllerState.STOPPING
         self._cancel_auto_stop()
         if self._trials is not None:
@@ -237,6 +243,33 @@ class RecordingController(QtCore.QObject):
 
     def test_do2_pulse(self, behavior_port: str, width_s: float) -> bool:
         return self.test_pulse(behavior_port, width_s, channel=2)
+
+    def finish_current_trial(self) -> bool:
+        runner = self._trials
+        if self.state != ControllerState.RECORDING or not isinstance(runner, BehavioralRunner):
+            return False
+        runner.request_finish_trial()
+        self.status_message.emit("Finishing the current trial, then recording its tail. Stop task remains available.")
+        return True
+
+    def manual_reward(self) -> bool:
+        runner = self._trials
+        return bool(self.state == ControllerState.RECORDING and isinstance(runner, BehavioralRunner) and runner.manual_reward())
+
+    def test_reward(self, settings: RecorderSettings) -> bool:
+        errors = settings.behavioral_settings.validate()
+        if errors or not settings.behavior_port.strip():
+            self.error_message.emit(" ".join(errors) or "Behavior port is required.")
+            return False
+        with self._state_lock:
+            if self._state not in (ControllerState.IDLE, ControllerState.PREVIEWING):
+                return False
+            self._pulse_test_return_state = self._state
+            self._state = ControllerState.TESTING_OUTPUT
+        self._pulse_test_stop.clear()
+        self.state_changed.emit(ControllerState.TESTING_OUTPUT.value)
+        self._commands.put(("test_reward", settings))
+        return True
 
     def test_do3_pulse(self, behavior_port: str, width_s: float) -> bool:
         return self.test_pulse(behavior_port, width_s, channel=3)
@@ -301,6 +334,7 @@ class RecordingController(QtCore.QObject):
         if self._shutdown_requested:
             return self._shutdown_complete.wait(timeout_s)
         self._shutdown_requested = True
+        self._startup_stop.set()
         if self._trials is not None:
             self._trials.request_stop()
         if self._harp is not None:
@@ -323,18 +357,20 @@ class RecordingController(QtCore.QObject):
                 elif command == "start_recording":
                     self._handle_start_recording(payload)
                 elif command == "stop_recording":
+                    had_session = self._session is not None
                     summary = self._stop_resources(
                         finalize=True, result="completed", automatic=payload == "timed"
                     )
                     self._set_state(ControllerState.IDLE)
-                    self.status_message.emit(
-                        "Recording finalized. Hardware released."
-                    )
-                    self.recording_stopped.emit(summary)
+                    if had_session:
+                        self.status_message.emit("Recording finalized. Hardware released.")
+                        self.recording_stopped.emit(summary)
                 elif command == "test_pulse":
                     self._handle_test_pulse(payload)
                 elif command == "test_sound":
                     self._handle_test_sound(payload)
+                elif command == "test_reward":
+                    self._handle_test_reward(payload)
                 elif command == "trial_tail":
                     session, deadline = payload
                     if self._session is session and self.state == ControllerState.RECORDING:
@@ -353,10 +389,12 @@ class RecordingController(QtCore.QObject):
                         if self._session is not None
                         else "stopped"
                     )
-                    self._stop_resources(
+                    summary = self._stop_resources(
                         finalize=self._session is not None,
                         result=result,
                     )
+                    if result == "application_closed":
+                        self.recording_stopped.emit(summary)
                     self._set_state(ControllerState.IDLE)
                     return
             except Exception as exc:
@@ -507,15 +545,45 @@ class RecordingController(QtCore.QObject):
             self._pulse_test_stop.clear()
             self._set_state(self._pulse_test_return_state)
 
+    def _handle_test_reward(self, settings):
+        tester = self._harp
+        owned = tester is None
+        profile = settings.behavioral_settings
+        try:
+            if self._pulse_test_stop.is_set():
+                return
+            if owned:
+                tester = self._harp_factory(settings.behavior_port, set(), None,
+                    camera_events=False, output_only=True, reward_test_sync=profile.reward_sync_pulse_enabled)
+                tester.open(t0=time.perf_counter())
+            elif tester.behavior_port.casefold() != settings.behavior_port.strip().casefold():
+                raise ValueError("Stop Preview before changing the Behavior port.")
+            result = tester.run_test_reward(width_s=profile.reward_pulse_period_ms / 1000,
+                sync=profile.reward_sync_pulse_enabled, stop_event=self._pulse_test_stop)
+            self.status_message.emit("P0 reward test completed." if result["completed"] else "P0 reward test cancelled.")
+        except Exception as exc:
+            self.error_message.emit(f"Reward test failed: {exc}")
+        finally:
+            if owned and tester is not None:
+                tester.close()
+            self._pulse_test_stop.clear()
+            self._set_state(self._pulse_test_return_state)
+
     def _handle_start_recording(self, settings: RecorderSettings) -> None:
         self._stop_resources(finalize=False, result="preview_to_record")
         session: RecordingSession | None = None
         harp: HarpCameraController | None = None
         capture: SpinnakerRecorder | None = None
         sound: SoundCard | None = None
-        trials: TrialCoordinator | None = None
+        trials: TrialCoordinator | BehavioralRunner | None = None
         channels: set[int] = set()
+        camera_status: dict[int, dict[str, Any]] = {}
+
+        def check_start():
+            if self._startup_stop.is_set() or self._shutdown_requested:
+                raise InterruptedError("Recording startup cancelled")
         try:
+            check_start()
             session = self._session_factory(settings)
             specs = tuple(
                 CameraSpec.from_settings(camera)
@@ -534,29 +602,60 @@ class RecordingController(QtCore.QObject):
                 capture = self._make_capture(settings, save_video=settings.save_video)
 
             # Validated, sequence-sensitive rig order.
+            check_start()
             harp.open(t0=t0)
-            if settings.program == PROGRAM_SOUND:
+            check_start()
+            if settings.program == PROGRAM_SOUND or settings.is_behavioral:
                 sound = self._sound_factory(settings.sound_port)
-                sound.open(t0=t0, path=session.sound_playback_path())
+                sound.open(t0=t0, path=None if settings.is_behavioral else session.sound_playback_path())
+                if settings.is_behavioral:
+                    profile = settings.behavioral_settings
+                    sound.configure_behavioral(attenuation_db=profile.sound_attenuation_db,
+                        idle_mute=profile.sound_idle_mute, idle_attenuation_db=profile.sound_idle_attenuation_db)
+            check_start()
             if settings.is_trial_program:
                 def tail_ready(deadline):
                     harp.set_recording_deadline(deadline)
                     self._commands.put(("trial_tail", (session, deadline)))
-                trials = TrialCoordinator(
-                    settings, harp, sound, on_tail=tail_ready,
-                    on_error=lambda message: self._commands.put(("trial_error", (session, message))),
-                )
-                trials.open_log(session.trials_path(), t0=t0)
+                on_error = lambda message: self._commands.put(("trial_error", (session, message)))
+                if settings.is_behavioral:
+                    trials = BehavioralRunner(settings, harp, sound, session, t0=t0,
+                                              on_tail=tail_ready, on_error=on_error)
+                else:
+                    trials = TrialCoordinator(settings, harp, sound, on_tail=tail_ready, on_error=on_error)
+                    trials.open_log(session.trials_path(), t0=t0)
                 with self._state_lock:
                     self._trials = trials
                     self._sound = sound
+            check_start()
             if channels:
                 harp.stop_all_outputs()
                 harp.set_frequencies(rates)
+                check_start()
                 if capture is None:
                     raise RuntimeError("Camera recorder was not created")
                 capture.start(session, t0=t0, triggered=True)
+                check_start()
                 harp.start_selected_outputs()
+                names = ", ".join(f"Camera {spec.channel}" for spec in specs)
+                self.status_message.emit(f"Waiting for triggered frames from {names}...")
+                deadline = time.perf_counter() + CAMERA_FRAME_TIMEOUT_S
+                while True:
+                    check_start()
+                    camera_status = capture.summary()
+                    missing = [spec for spec in specs
+                               if camera_status.get(spec.channel, {}).get("captured", 0) == 0]
+                    if not missing:
+                        break
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        missing_names = ", ".join(f"Camera {spec.channel} (serial {spec.serial})" for spec in missing)
+                        raise TimeoutError(
+                            f"No complete triggered frame from {missing_names} within "
+                            f"{CAMERA_FRAME_TIMEOUT_S:g} seconds. Check the Harp trigger cable and Line0 input."
+                        )
+                    self._startup_stop.wait(min(0.02, remaining))
+                log.info("Verified triggered camera frames from %s", names)
             recording_started_perf = time.perf_counter()
             automatic_stop_perf = (
                 recording_started_perf + settings.duration_s
@@ -565,16 +664,19 @@ class RecordingController(QtCore.QObject):
             )
             with self._state_lock:
                 self._harp = harp
-            if self._shutdown_requested:
-                raise RuntimeError("Recording startup cancelled while closing")
+            check_start()
             output_options = {}
             if trials is not None:
-                output_options["on_trials_armed"] = lambda: trials.start(origin=recording_started_perf)
+                def start_trials():
+                    check_start()
+                    trials.start(origin=recording_started_perf)
+                output_options["on_trials_armed"] = start_trials
             harp.start_recording_outputs(
                 recording_start_perf=recording_started_perf,
                 automatic_stop_perf=automatic_stop_perf,
                 **output_options,
             )
+            check_start()
 
             with self._state_lock:
                 self._session = session
@@ -598,6 +700,9 @@ class RecordingController(QtCore.QObject):
             if automatic_stop_perf is not None:
                 self._schedule_stop(automatic_stop_perf, settings)
         except Exception as exc:
+            cancelled = isinstance(exc, InterruptedError) and (
+                self._startup_stop.is_set() or self._shutdown_requested
+            )
             for resource in (trials, sound):
                 if resource is not None:
                     try:
@@ -630,14 +735,14 @@ class RecordingController(QtCore.QObject):
                 self._sound = None
             if session is not None:
                 try:
-                    session.finish(
-                        {
-                            "result": "startup_failed",
+                    summary = {
+                            "result": "startup_cancelled" if cancelled else "startup_failed",
                             "save_video": settings.save_video,
                             "ended_at": dt.datetime.now().isoformat(
                                 timespec="seconds"
                             ),
-                            "error": str(exc),
+                            "error": "" if cancelled else str(exc),
+                            "cameras": camera_status,
                             "do2": harp.diagnostics["do2"] if harp is not None else {},
                             "do3": harp.diagnostics["do3"] if harp is not None else {},
                             "p1": harp.diagnostics.get("p1", {}) if harp is not None else {},
@@ -645,9 +750,16 @@ class RecordingController(QtCore.QObject):
                             "sound": sound.diagnostics if sound is not None else {},
                             "trials": trials.diagnostics if trials is not None else {},
                         }
-                    )
+                    session.finish(summary)
+                    if cancelled:
+                        self.recording_stopped.emit(summary)
                 except Exception:
                     log.exception("Could not save startup-failure summary")
+            if cancelled:
+                # The already queued Stop command transitions to IDLE. Doing
+                # that here would admit a new Start before the old Stop runs.
+                self.status_message.emit("Task startup cancelled; hardware released.")
+                return
             raise
 
     def _schedule_stop(self, deadline: float, settings: RecorderSettings) -> None:
@@ -864,6 +976,10 @@ class RecordingController(QtCore.QObject):
         }
         if error:
             summary["error"] = error
+        if session is not None and session.settings.is_behavioral:
+            failures = [summary.get(key, {}).get("error", "") for key in ("piezo", "p0", "do3", "sound", "trials")]
+            if error or any(failures):
+                summary["result"] = "error"
         with self._state_lock:
             self._capture = None
             self._harp = None

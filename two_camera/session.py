@@ -21,10 +21,12 @@ class RecordingSession:
     ) -> None:
         moment = now or dt.datetime.now()
         self.timestamp = moment.strftime("%Y-%m-%dT%H-%M-%S")
-        subject = safe_component(settings.subject_id, "subject")
-        label = safe_component(settings.session_name, "session")
+        profile = settings.behavioral_settings if settings.is_behavioral else None
+        subject = safe_component(profile.subject_id if profile else settings.subject_id, "subject")
+        label = safe_component(profile.experiment_name if profile else settings.session_name, "session")
         requested_name = f"{subject}_{label}_{self.timestamp}"
-        subject_folder = pathlib.Path(settings.data_root) / subject
+        subject_folder = (pathlib.Path(profile.data_root) / safe_component(profile.experimenter)
+                          / label if profile else pathlib.Path(settings.data_root) / subject)
         folder = subject_folder / requested_name
         suffix = 1
         while folder.exists():
