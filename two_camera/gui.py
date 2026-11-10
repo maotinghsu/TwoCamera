@@ -18,6 +18,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .controller import ControllerState, RecordingController
 from .behavior_gui import BehavioralEditor, BehavioralDashboard
+from .optical_gui import OpticalChannelControls
 from .settings import (
     CameraSettings,
     RecorderSettings,
@@ -29,7 +30,12 @@ from .settings import (
     PROGRAM_RANDOM_REWARD,
     PROGRAM_GONOGO,
     PROGRAM_AUDITORY,
+    PROGRAM_OPTICAL, P2_DO, P2_DIO, OpticalSettings,
     PROGRAM_LABELS,
+    SOUND_DO3_MARKERS,
+    SOUND_DO3_SOUND,
+    SOUND_DO3_MODES,
+    SOUND_TRIAL_ORDERS,
     config_path,
     layout_path,
     load_settings,
@@ -249,7 +255,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._duration_widget = duration_widget
         self._program_profiles = {PROGRAM_P1: self._initial.p1_trials,
                                   PROGRAM_SOUND: self._initial.sound_trials,
-                                  PROGRAM_RANDOM_REWARD: self._initial.random_reward}
+                                  PROGRAM_RANDOM_REWARD: self._initial.random_reward,
+                                  PROGRAM_OPTICAL: self._initial.optical}
+        self._legacy_outputs = {name: getattr(self._initial, name) for name in
+                                ("do2_enabled", "do3_enabled", "do3_pulse_width_ms", "do3_interval_s")}
         self._alignment_width = self._initial.do2_single_width_s
         self._shown_program = PROGRAM_ALIGNMENT
         self._nonbehavior_piezo = self._initial.piezo.enabled
@@ -271,6 +280,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._do2_enabled.setChecked(self._initial.do2_enabled)
         self._do3_enabled = QtWidgets.QCheckBox("DO3 — Recording markers")
         self._do3_enabled.setChecked(self._initial.do3_enabled)
+        self._sound_do3_mode = QtWidgets.QComboBox()
+        for key, label in SOUND_DO3_MODES.items():
+            self._sound_do3_mode.addItem(label, key)
+        self._sound_do3_mode.setCurrentIndex(
+            max(0, self._sound_do3_mode.findData(self._initial.sound_do3_mode))
+        )
+        self._sound_do3_mode.setToolTip(
+            "Choose periodic alignment markers or a DO3 TTL pulse matching each sound playback."
+        )
 
         self._do3_width = QtWidgets.QSpinBox()
         self._do3_width.setRange(1, 60_000)
@@ -312,6 +330,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._do2_enabled.toggled.connect(self._update_output_controls)
         self._do3_enabled.toggled.connect(self._update_output_controls)
+        self._sound_do3_mode.currentIndexChanged.connect(self._update_output_controls)
 
         session_form.addRow("Data root", root_row)
         session_form.addRow("Subject ID", self._subject)
@@ -324,6 +343,7 @@ class MainWindow(QtWidgets.QMainWindow):
         session_form.addRow("Syringe delay", self._do2_single_delay)
         session_form.addRow("Syringe width", self._do2_single_width)
         session_form.addRow(self._do3_enabled)
+        session_form.addRow("DO3 mode", self._sound_do3_mode)
         session_form.addRow("Marker width", self._do3_width)
         session_form.addRow("Marker interval", self._do3_interval)
         self._trial_box = QtWidgets.QGroupBox("Paired trials")
@@ -372,18 +392,60 @@ class MainWindow(QtWidgets.QMainWindow):
         p1_form.addRow("Pulse width", self._p1_width)
         self._sound_box = QtWidgets.QGroupBox("Sound Card")
         sound_form = QtWidgets.QFormLayout(self._sound_box)
+        self._sound_form = sound_form
         self._sound_port = QtWidgets.QLineEdit(self._initial.sound_port)
         self._sound_id = QtWidgets.QSpinBox()
         self._sound_id.setRange(0, 31)
         self._sound_id.setValue(self._initial.sound_id)
         self._sound_duration = self._seconds_control(0.001, 86_400, self._initial.sound_duration_s)
+        self._control_sound_enabled = QtWidgets.QCheckBox("Control sound (no infusion)")
+        self._control_sound_enabled.setChecked(self._initial.control_sound_enabled)
+        self._control_sound_enabled.setToolTip(
+            "Add a second stored sound played on separate trials without triggering DO2."
+        )
+        self._control_sound_id = QtWidgets.QSpinBox()
+        self._control_sound_id.setRange(0, 31)
+        self._control_sound_id.setValue(self._initial.control_sound_id)
+        self._control_sound_duration = self._seconds_control(
+            0.001, 86_400, self._initial.control_sound_duration_s
+        )
+        self._control_sound_trials = QtWidgets.QSpinBox()
+        self._control_sound_trials.setRange(1, 1_000_000)
+        self._control_sound_trials.setValue(self._initial.control_sound_trials)
+        self._sound_trial_order = QtWidgets.QComboBox()
+        for key, label in SOUND_TRIAL_ORDERS.items():
+            self._sound_trial_order.addItem(label, key)
+        self._sound_trial_order.setCurrentIndex(
+            max(0, self._sound_trial_order.findData(self._initial.sound_trial_order))
+        )
+        self._control_sound_enabled.toggled.connect(self._update_sound_controls)
         sound_form.addRow("Port", self._sound_port)
         sound_form.addRow("Stored Sound ID", self._sound_id)
         sound_form.addRow("Playback duration", self._sound_duration)
+        sound_form.addRow(self._control_sound_enabled)
+        sound_form.addRow("Control Sound ID", self._control_sound_id)
+        sound_form.addRow("Control duration", self._control_sound_duration)
+        sound_form.addRow("Control trials", self._control_sound_trials)
+        sound_form.addRow("Trial order", self._sound_trial_order)
         session_form.addRow(self._reward_box)
         session_form.addRow(self._trial_box)
         session_form.addRow(self._p1_box)
         session_form.addRow(self._sound_box)
+        self._optical_box = QtWidgets.QGroupBox("P2 optical protocols — repeat each trial")
+        optical_layout = QtWidgets.QVBoxLayout(self._optical_box)
+        self._optical_controls = {}
+        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO")):
+            card = OpticalChannelControls(label, getattr(self._initial.optical, channel))
+            card.test_button.clicked.connect(lambda checked=False, c=channel: self._test_optical_pulse(c))
+            self._optical_controls[channel] = card
+            optical_layout.addWidget(card)
+        optical_note = QtWidgets.QLabel(
+            "P2 DIO requires Harp firmware with the DIO mimic fix. "
+            "Leave the P2 valve and supply-return connection unused when using DIO. "
+            "Connect the LED driver to DO or DIO and GND.")
+        optical_note.setWordWrap(True)
+        optical_layout.addWidget(optical_note)
+        session_form.addRow(self._optical_box)
         self._behavior_editors = {
             PROGRAM_GONOGO: BehavioralEditor(self._initial.gonogo),
             PROGRAM_AUDITORY: BehavioralEditor(self._initial.aud_response, self._initial.auditory_protocols),
@@ -521,6 +583,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_p1_button.clicked.connect(self._test_p1_pulse)
         self._test_sound_button = QtWidgets.QPushButton("Test Sound")
         self._test_sound_button.clicked.connect(self._test_sound)
+        self._test_control_sound_button = QtWidgets.QPushButton("Test Control Sound")
+        self._test_control_sound_button.clicked.connect(self._test_control_sound)
         self._test_delivery_button = QtWidgets.QPushButton("Test delivery + DO3")
         self._test_delivery_button.clicked.connect(self._test_delivery_pulse)
         for button in (
@@ -560,7 +624,7 @@ class MainWindow(QtWidgets.QMainWindow):
         outer.addWidget(self._behavior_controls)
         test_controls = QtWidgets.QHBoxLayout()
         for button in (self._test_do2_button, self._test_do3_button, self._test_p1_button,
-                       self._test_sound_button, self._test_delivery_button):
+                       self._test_sound_button, self._test_control_sound_button, self._test_delivery_button):
             button.setMinimumHeight(28)
             test_controls.addWidget(button)
         test_controls.addStretch(1)
@@ -616,6 +680,8 @@ class MainWindow(QtWidgets.QMainWindow):
         return widget
 
     def _remember_profile(self) -> None:
+        if self._shown_program != PROGRAM_OPTICAL:
+            self._legacy_outputs = self._output_control_values()
         if self._shown_program in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
             return
         if self._shown_program == PROGRAM_ALIGNMENT:
@@ -627,12 +693,23 @@ class MainWindow(QtWidgets.QMainWindow):
                 total_trials=self._trial_count.value(), iti_min_s=self._iti_min.value(),
                 iti_max_s=self._iti_max.value(), post_trial_s=self._post_trial.value(),
             )
+        elif self._shown_program == PROGRAM_OPTICAL:
+            self._program_profiles[PROGRAM_OPTICAL] = OpticalSettings(
+                initial_delay_s=self._trial_delay.value(), total_trials=self._trial_count.value(),
+                iti_min_s=self._iti_min.value(), iti_max_s=self._iti_max.value(),
+                post_trial_s=self._post_trial.value(), syringe_offset_s=self._syringe_offset.value(),
+                syringe_width_s=self._do2_single_width.value(), **self._output_control_values(),
+                **{c: card.value() for c, card in self._optical_controls.items()})
         else:
             self._program_profiles[self._shown_program] = TrialSettings(
                 initial_delay_s=self._trial_delay.value(), total_trials=self._trial_count.value(),
                 iti_min_s=self._iti_min.value(), iti_max_s=self._iti_max.value(),
                 syringe_offset_s=self._syringe_offset.value(), syringe_width_s=self._do2_single_width.value(),
                 post_trial_s=self._post_trial.value())
+
+    def _output_control_values(self):
+        return dict(do2_enabled=self._do2_enabled.isChecked(), do3_enabled=self._do3_enabled.isChecked(),
+                    do3_pulse_width_ms=self._do3_width.value(), do3_interval_s=self._do3_interval.value())
 
     def _change_program(self, *_args) -> None:
         self._remember_profile()
@@ -642,6 +719,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if behavioral and not was_behavioral:
             self._nonbehavior_piezo = self._piezo_box.isChecked()
         self._shown_program = program
+        values = (dataclasses.asdict(self._program_profiles[PROGRAM_OPTICAL])
+                  if program == PROGRAM_OPTICAL else self._legacy_outputs)
+        self._do2_enabled.setChecked(values["do2_enabled"])
+        self._do3_enabled.setChecked(values["do3_enabled"])
+        self._do3_width.setValue(values["do3_pulse_width_ms"])
+        self._do3_interval.setValue(values["do3_interval_s"])
+        self._optical_box.setVisible(program == PROGRAM_OPTICAL)
         is_trial = program != PROGRAM_ALIGNMENT and not behavioral
         is_reward = program == PROGRAM_RANDOM_REWARD
         if is_trial:
@@ -682,9 +766,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._do2_single_width.setToolTip("Syringe width for each trial." if is_trial else "Width of the single delayed syringe pulse.")
         self._test_p1_button.setVisible(program == PROGRAM_P1)
         self._test_sound_button.setVisible(program == PROGRAM_SOUND)
+        self._test_control_sound_button.setVisible(program == PROGRAM_SOUND)
         self._test_delivery_button.setVisible(is_reward)
         self._test_do2_button.setVisible(not is_reward)
         self._test_do3_button.setVisible(not is_reward)
+        self._update_sound_controls()
         self._update_output_controls()
         for key, editor in self._behavior_editors.items():
             editor.setVisible(key == program)
@@ -705,11 +791,21 @@ class MainWindow(QtWidgets.QMainWindow):
             if label:
                 label.setVisible(not behavioral)
         self._sound_box.setVisible(program == PROGRAM_SOUND or behavioral)
-        for widget in (self._sound_id, self._sound_duration):
+        for widget in (
+            self._sound_id,
+            self._sound_duration,
+            self._control_sound_enabled,
+            self._control_sound_id,
+            self._control_sound_duration,
+            self._control_sound_trials,
+            self._sound_trial_order,
+        ):
             widget.setVisible(not behavioral)
-            self._sound_box.layout().labelForField(widget).setVisible(not behavioral)
+            label = self._sound_box.layout().labelForField(widget)
+            if label is not None:
+                label.setVisible(not behavioral)
         if behavioral:
-            for widget in (self._do2_enabled, self._do3_enabled, self._do2_single_width,
+            for widget in (self._do2_enabled, self._do3_enabled, self._sound_do3_mode, self._do2_single_width,
                            self._do3_width, self._do3_interval, self._do2_single_delay, self._duration_widget):
                 widget.hide()
                 label = self._session_form.labelForField(widget)
@@ -828,16 +924,14 @@ class MainWindow(QtWidgets.QMainWindow):
             session_name=self._session_name.text().strip(),
             behavior_port=self._behavior_port.text().strip(),
             duration_s=duration,
-            do2_enabled=self._do2_enabled.isChecked(),
-            do3_enabled=self._do3_enabled.isChecked(),
-            do3_pulse_width_ms=self._do3_width.value(),
-            do3_interval_s=self._do3_interval.value(),
+            **self._legacy_outputs,
             do2_single_delay_s=self._do2_single_delay.value(),
             do2_single_width_s=self._alignment_width,
             program=self._program.currentData(),
             p1_trials=self._program_profiles[PROGRAM_P1],
             sound_trials=self._program_profiles[PROGRAM_SOUND],
             random_reward=self._program_profiles[PROGRAM_RANDOM_REWARD],
+            optical=self._program_profiles[PROGRAM_OPTICAL],
             gonogo=self._behavior_editors[PROGRAM_GONOGO].value(),
             aud_response=self._behavior_editors[PROGRAM_AUDITORY].value(),
             auditory_protocols=dict(self._behavior_editors[PROGRAM_AUDITORY].protocols),
@@ -845,6 +939,12 @@ class MainWindow(QtWidgets.QMainWindow):
             sound_port=self._sound_port.text().strip(),
             sound_id=self._sound_id.value(),
             sound_duration_s=self._sound_duration.value(),
+            sound_do3_mode=self._sound_do3_mode.currentData(),
+            control_sound_enabled=self._control_sound_enabled.isChecked(),
+            control_sound_id=self._control_sound_id.value(),
+            control_sound_duration_s=self._control_sound_duration.value(),
+            control_sound_trials=self._control_sound_trials.value(),
+            sound_trial_order=self._sound_trial_order.currentData(),
             save_video=bool(self._camera_mode.currentData()),
             camera_codec="FMP4",
             pixel_format="Mono8",
@@ -886,13 +986,79 @@ class MainWindow(QtWidgets.QMainWindow):
         self._camera_mode.setEnabled(any(card.isChecked() for card in self._camera_controls.values()))
 
     @QtCore.Slot()
-    def _update_output_controls(self) -> None:
-        self._do3_width.setEnabled(self._do3_enabled.isChecked())
-        self._do3_interval.setEnabled(self._do3_enabled.isChecked())
+    def _update_sound_controls(self, *_args) -> None:
+        program = self._program.currentData() if hasattr(self, "_program") else self._initial.program
+        is_sound = program == PROGRAM_SOUND
+        is_reward = program == PROGRAM_RANDOM_REWARD
+        control_active = is_sound and self._control_sound_enabled.isChecked()
+        for widget in (
+            self._control_sound_id,
+            self._control_sound_duration,
+            self._control_sound_trials,
+            self._sound_trial_order,
+        ):
+            widget.setEnabled(self._control_sound_enabled.isChecked())
+        if hasattr(self, "_trial_form"):
+            trial_count_label = self._trial_form.labelForField(self._trial_count)
+            if trial_count_label is not None:
+                trial_count_label.setText(
+                    "Infusion + sound trials" if control_active else "Total trials"
+                )
+            if program == PROGRAM_OPTICAL:
+                note = ("Optical zero is shared by P2 DO and DIO; infusion may start before or after it.\n"
+                        "ITI: infusion and both optical trains finish → next trial starts.")
+            elif is_reward:
+                note = "ITI: pulse ends → next pulse starts.\nEqual bounds give a fixed interval."
+            elif control_active:
+                note = (
+                    "Control sound trials never trigger DO2.\n"
+                    "ITI: trial ends → next trial starts. Equal bounds give a fixed interval."
+                )
+            else:
+                note = "ITI: both activities finish → next trial starts.\nEqual bounds give a fixed interval."
+            self._trial_note.setText(note)
+
+    @QtCore.Slot()
+    def _update_output_controls(self, *_args) -> None:
+        program = self._program.currentData() if hasattr(self, "_program") else self._initial.program
+        is_sound = program == PROGRAM_SOUND
+        is_reward = program == PROGRAM_RANDOM_REWARD
+        behavioral = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
+        sound_ttl = is_sound and self._sound_do3_mode.currentData() == SOUND_DO3_SOUND
+        self._do3_enabled.setText(
+            "DO3 — Sound TTL / markers" if is_sound else "DO3 — Recording markers"
+        )
+        if hasattr(self, "_session_form"):
+            self._sound_do3_mode.setVisible(is_sound)
+            mode_label = self._session_form.labelForField(self._sound_do3_mode)
+            if mode_label is not None:
+                mode_label.setVisible(is_sound)
+            show_markers = not is_reward and not behavioral and not sound_ttl
+            for widget in (self._do3_width, self._do3_interval):
+                widget.setVisible(show_markers)
+                label = self._session_form.labelForField(widget)
+                if label is not None:
+                    label.setVisible(show_markers)
+        self._sound_do3_mode.setEnabled(self._do3_enabled.isChecked())
+        self._do3_width.setEnabled(self._do3_enabled.isChecked() and not sound_ttl)
+        self._do3_interval.setEnabled(self._do3_enabled.isChecked() and not sound_ttl)
         self._do2_single_delay.setEnabled(self._do2_enabled.isChecked())
         self._do2_single_width.setEnabled(self._do2_enabled.isChecked())
         if hasattr(self, "_syringe_offset"):
             self._syringe_offset.setEnabled(self._do2_enabled.isChecked())
+        if hasattr(self, "_test_do3_button"):
+            self._test_do3_button.setVisible(not is_reward and not behavioral and not sound_ttl)
+        if hasattr(self, "_test_sound_button"):
+            suffix = " + DO3" if (sound_ttl and self._do3_enabled.isChecked()) else ""
+            self._test_sound_button.setText(f"Test Sound{suffix}")
+            self._test_control_sound_button.setText(f"Test Control Sound{suffix}")
+
+    def _test_optical_pulse(self, channel: str) -> None:
+        settings = self._collect_settings()
+        self._error.clear()
+        if self._controller.test_pulse(settings.behavior_port,
+                getattr(settings.optical, channel).width_ms / 1000, channel=channel):
+            save_settings(settings, self._settings_path)
 
     def _start_preview(self) -> None:
         settings = self._collect_settings()
@@ -931,7 +1097,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings = self._collect_settings()
         self._error.clear()
         if self._controller.test_do3_pulse(
-            settings.behavior_port, settings.do3_pulse_width_ms / 1000.0
+            settings.behavior_port, settings.task_do3_width_ms / 1000.0
         ):
             save_settings(settings, self._settings_path)
 
@@ -953,8 +1119,25 @@ class MainWindow(QtWidgets.QMainWindow):
     def _test_sound(self) -> None:
         settings = self._collect_settings()
         self._error.clear()
-        if self._controller.test_sound(settings.sound_port, settings.sound_id, settings.sound_duration_s,
-                                       behavior_port=settings.behavior_port):
+        if self._controller.test_sound(
+            settings.sound_port,
+            settings.sound_id,
+            settings.sound_duration_s,
+            behavior_port=settings.behavior_port,
+            mirror_do3=settings.sound_do3_ttl,
+        ):
+            save_settings(settings, self._settings_path)
+
+    def _test_control_sound(self) -> None:
+        settings = self._collect_settings()
+        self._error.clear()
+        if self._controller.test_sound(
+            settings.sound_port,
+            settings.control_sound_id,
+            settings.control_sound_duration_s,
+            behavior_port=settings.behavior_port,
+            mirror_do3=settings.sound_do3_ttl,
+        ):
             save_settings(settings, self._settings_path)
 
     @QtCore.Slot(str)
@@ -988,6 +1171,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_do3_button.setEnabled(editable)
         self._test_p1_button.setEnabled(editable)
         self._test_sound_button.setEnabled(editable)
+        self._test_control_sound_button.setEnabled(editable)
         self._test_delivery_button.setEnabled(editable)
         self._test_reward_button.setEnabled(editable)
         self._finish_trial_button.setEnabled(recording)
@@ -1108,12 +1292,18 @@ class MainWindow(QtWidgets.QMainWindow):
         output_parts = []
         trials = summary.get("trials", {})
         if trials:
+            extra = ""
+            if trials.get("program") == PROGRAM_SOUND:
+                extra = (
+                    f" (infusion: {trials.get('completed_infusion_trials', 0)}, "
+                    f"no infusion: {trials.get('completed_control_trials', 0)})"
+                )
             self._program_status.setText(f"{PROGRAM_LABELS.get(trials.get('program'), '')}: "
-                f"{trials.get('completed_trials', 0)}/{trials.get('total_trials', 0)} trials completed; "
+                f"{trials.get('completed_trials', 0)}/{trials.get('total_trials', 0)} trials completed{extra}; "
                 f"{trials.get('aborted_trials', 0)} aborted. {trials.get('state', '')}")
         else:
             self._program_status.clear()
-        for key in ("p0", "p1", "sound", "trials"):
+        for key in ("p0", "p1", "sound", "trials", P2_DO, P2_DIO):
             if summary.get(key, {}).get("error"):
                 warnings.append(f"{key}: {summary[key]['error']}")
         if summary.get("error"):
@@ -1129,12 +1319,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 state = str(output.get("single_status", "not_reached")).replace("_", " ")
                 output_parts.append(f"DO2 syringe: {state}")
             else:
-                output_parts.append(f"DO3 markers: {output.get('pulse_total', 0)}")
+                do3_kind = "markers" if output.get("marker_mode", True) else "sound TTL"
+                output_parts.append(f"DO3 {do3_kind}: {output.get('pulse_total', 0)}")
                 counts = output.get("pulse_counts", {})
                 if output.get("marker_mode", True) and (counts.get("start", 0) < 1 or counts.get("stop", 0) < 1):
                     warnings.append("DO3 alignment is incomplete: missing start or stop marker.")
             if output.get("error"):
                 warnings.append(f"{key.upper()} output error: {output['error']}")
+        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO")):
+            output = summary.get(channel, {})
+            if output.get("enabled"):
+                output_parts.append(f"{label}: {output.get('pulse_total', 0)} pulses")
         self._status.setText(
             f"Task finalized ({duration:.1f} s). "
             + "; ".join(filter(None, [detail, *output_parts]))
@@ -1173,10 +1368,29 @@ class MainWindow(QtWidgets.QMainWindow):
                         activity += f" | Hit target: {trials['requested']['number_of_hit_trials']}"
                     if trials.get("finish_requested"):
                         activity += " | Finishing current trial"
+                elif trials.get("program") == PROGRAM_OPTICAL:
+                    activity = " | ".join(
+                        f"{label}: {harp.get(c, {}).get('state', 'idle')} "
+                        f"{harp.get(c, {}).get('pulse_index', 0)}/{harp.get(c, {}).get('pulses_per_trial', 0)}"
+                        for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO")) if harp.get(c, {}).get("enabled"))
                 elif trials.get("program") == PROGRAM_RANDOM_REWARD:
                     selected_output = trials.get("requested", {}).get("output", "p0")
                     activity = (f"{selected_output.upper()}: {harp.get(selected_output, {}).get('pulse_total', 0)} pulses | "
                                 f"DO3 alignment: {harp.get('do3', {}).get('pulse_total', 0)} pulses")
+                elif trials.get("program") == PROGRAM_SOUND:
+                    sound_state = harp.get("sound", {}).get("state", "off")
+                    current_id = trials.get("current_sound_id")
+                    sync_label = (
+                        "with infusion"
+                        if trials.get("current_trial_infusion")
+                        else "no infusion"
+                    )
+                    id_text = f" (ID {current_id}, {sync_label})" if current_id is not None else ""
+                    activity = (
+                        f"Sound: {sound_state}{id_text} | "
+                        f"Infusion: {trials.get('completed_infusion_trials', 0)} | "
+                        f"No infusion: {trials.get('completed_control_trials', 0)}"
+                    )
                 else:
                     activity = (f"P1: {harp.get('p1', {}).get('pulse_total', 0)} pulses | "
                                 f"Sound: {harp.get('sound', {}).get('state', 'off')}")
@@ -1204,7 +1418,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     part for part in (count_text, piezo_text) if part
                 )
                 piezo_error = str(piezo_diag.get("error", "")).strip()
-            output_errors = []
+            output_errors = [f"{c.upper()}: {harp[c]['error']}" for c in (P2_DO, P2_DIO)
+                             if harp.get(c, {}).get("error")]
             for channel in (0, 2, 3):
                 key = "p0" if channel == 0 else f"do{channel}"
                 output = harp.get(key, {})
@@ -1216,7 +1431,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     state = str(output.get("single_status", "waiting")).replace("_", " ").upper()
                     label = f"DO2 syringe: {state}"
                 else:
-                    label = f"DO3 markers: {output.get('pulse_total', 0)}"
+                    do3_kind = "markers" if output.get("marker_mode", True) else "sound TTL"
+                    label = f"DO3 {do3_kind}: {output.get('pulse_total', 0)}"
                 count_text = " | ".join(filter(None, (count_text, label)))
                 if output.get("error"):
                     output_errors.append(f"{key.upper()}: {output['error']}")

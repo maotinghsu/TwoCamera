@@ -14,7 +14,8 @@ from two_camera.controller import ControllerState, RecordingController
 from two_camera.gui import MainWindow
 from two_camera.settings import RecorderSettings, load_settings
 from two_camera.settings import (PROGRAM_ALIGNMENT, PROGRAM_P1, PROGRAM_SOUND,
-                                 PROGRAM_RANDOM_REWARD, TrialSettings)
+                                 PROGRAM_RANDOM_REWARD, SOUND_DO3_MARKERS, SOUND_DO3_SOUND,
+                                 SOUND_ORDER_ALTERNATING, TrialSettings)
 
 from .test_controller import FakeCapture, FakeHarp, wait_state
 
@@ -32,7 +33,7 @@ def test_program_dropdown_profiles_visibility_persistence_and_resizing(tmp_path)
     try:
         window.show()
         app.processEvents()
-        assert window._program.count() == 6
+        assert window._program.count() == 7
         assert window._trial_box.isHidden()
         window._program.setCurrentIndex(window._program.findData(PROGRAM_P1))
         app.processEvents()
@@ -113,8 +114,8 @@ def test_program_test_buttons_use_displayed_values_only(tmp_path):
         def test_p1_pulse(self, port, width):
             self.calls.append(("p1", port, width))
             return True
-        def test_sound(self, port, sound_id, duration_s, *, behavior_port):
-            self.calls.append(("sound", port, sound_id, duration_s, behavior_port))
+        def test_sound(self, port, sound_id, duration_s, *, behavior_port, mirror_do3=False):
+            self.calls.append(("sound", port, sound_id, duration_s, behavior_port, mirror_do3))
             return True
     controller = TestController()
     window = MainWindow(controller=controller, initial_settings=RecorderSettings(),
@@ -127,11 +128,104 @@ def test_program_test_buttons_use_displayed_values_only(tmp_path):
         window._sound_id.setValue(12)
         window._sound_duration.setValue(0.3)
         window._test_sound_button.click()
-        assert controller.calls == [("p1", "COM5", 0.05), ("sound", "COM3", 12, 0.3, "COM5")]
+        window._control_sound_id.setValue(14)
+        window._control_sound_duration.setValue(0.5)
+        window._test_control_sound_button.click()
+        window._sound_do3_mode.setCurrentIndex(window._sound_do3_mode.findData(SOUND_DO3_SOUND))
+        window._test_sound_button.click()
+        window._test_control_sound_button.click()
+        assert controller.calls == [
+            ("p1", "COM5", 0.05),
+            ("sound", "COM3", 12, 0.3, "COM5", False),
+            ("sound", "COM3", 14, 0.5, "COM5", False),
+            ("sound", "COM3", 12, 0.3, "COM5", True),
+            ("sound", "COM3", 14, 0.5, "COM5", True),
+        ]
         assert not window._do2_enabled.isChecked()
     finally:
         window.close()
         app.processEvents()
+
+
+def test_sound_control_and_do3_mode_gui_visibility_persistence_and_status(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    controller = RecordingController(camera_factory=FakeCapture, harp_factory=FakeHarp)
+    window = MainWindow(controller=controller, initial_settings=RecorderSettings(),
+                        settings_path=tmp_path / "settings.json", layout_path_override=tmp_path / "layout.json")
+    try:
+        window.show()
+        app.processEvents()
+        # In alignment program, _sound_do3_mode is hidden.
+        assert window._sound_do3_mode.isHidden()
+        assert window._do3_enabled.text() == "DO3 — Recording markers"
+        window._program.setCurrentIndex(window._program.findData(PROGRAM_SOUND))
+        app.processEvents()
+        assert not window._sound_do3_mode.isHidden()
+        assert window._sound_do3_mode.currentData() == SOUND_DO3_MARKERS
+        assert not window._do3_width.isHidden() and not window._do3_interval.isHidden()
+        assert not window._test_sound_button.isHidden()
+        assert not window._test_control_sound_button.isHidden()
+        assert window._test_sound_button.text() == "Test Sound"
+        assert window._test_control_sound_button.text() == "Test Control Sound"
+        assert not window._control_sound_id.isEnabled()
+        assert not window._control_sound_duration.isEnabled()
+        assert not window._control_sound_trials.isEnabled()
+        assert not window._sound_trial_order.isEnabled()
+        # Enable control sound and switch DO3 to Sound playback TTL.
+        window._control_sound_enabled.setChecked(True)
+        assert window._control_sound_id.isEnabled()
+        assert window._control_sound_duration.isEnabled()
+        assert window._control_sound_trials.isEnabled()
+        assert window._sound_trial_order.isEnabled()
+        window._control_sound_id.setValue(31)
+        window._control_sound_duration.setValue(1.25)
+        window._control_sound_trials.setValue(4)
+        window._sound_trial_order.setCurrentIndex(window._sound_trial_order.findData(SOUND_ORDER_ALTERNATING))
+        window._sound_do3_mode.setCurrentIndex(window._sound_do3_mode.findData(SOUND_DO3_SOUND))
+        app.processEvents()
+        assert window._do3_enabled.text() == "DO3 — Sound TTL / markers"
+        assert window._do3_width.isHidden() and window._do3_interval.isHidden()
+        assert window._test_sound_button.text() == "Test Sound + DO3"
+        assert window._test_control_sound_button.text() == "Test Control Sound + DO3"
+        # Switching to Go/NoGo hides all sound trial controls while keeping sound port visible.
+        window._program.setCurrentIndex(window._program.findData("gonogo"))
+        app.processEvents()
+        assert not window._sound_box.isHidden()
+        assert not window._sound_port.isHidden()
+        assert window._sound_id.isHidden()
+        assert window._control_sound_enabled.isHidden()
+        assert window._control_sound_id.isHidden()
+        assert window._sound_trial_order.isHidden()
+        assert window._test_sound_button.isHidden()
+        assert window._test_control_sound_button.isHidden()
+        # Switch back to Acute infusion + Sound and verify status summary formatting.
+        window._program.setCurrentIndex(window._program.findData(PROGRAM_SOUND))
+        app.processEvents()
+        window._on_recording_stopped({
+            "duration_s": 2.0, "program": PROGRAM_SOUND,
+            "trials": {
+                "program": PROGRAM_SOUND, "completed_trials": 5, "total_trials": 5,
+                "completed_infusion_trials": 1, "completed_control_trials": 4,
+                "state": "completed",
+            },
+            "do3": {"enabled": True, "marker_mode": False,
+                    "pulse_counts": {"single": 5}, "pulse_total": 5},
+        })
+        assert "missing start or stop" not in window._error.text()
+        assert "DO3 sound TTL: 5" in window._status.text()
+        assert "(infusion: 1, no infusion: 4)" in window._program_status.text()
+        collected = window._collect_settings()
+        assert collected.control_sound_enabled is True
+        assert collected.control_sound_id == 31
+        assert collected.control_sound_duration_s == 1.25
+        assert collected.control_sound_trials == 4
+        assert collected.sound_trial_order == SOUND_ORDER_ALTERNATING
+        assert collected.sound_do3_mode == SOUND_DO3_SOUND
+    finally:
+        window.close()
+        app.processEvents()
+    restored = load_settings(tmp_path / "settings.json")
+    assert restored == collected
 
 
 @pytest.mark.parametrize("floating", [False, True])

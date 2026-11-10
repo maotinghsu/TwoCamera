@@ -10,6 +10,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from .settings import P2_DO, P2_DIO, PulseTrainSettings
+
 log = logging.getLogger(__name__)
 PULSE_COLUMNS = [
     "pulse_type", "rising_host_elapsed_s",
@@ -26,7 +28,7 @@ class PulseOutput:
         interval_s: float = 10.0, marker_mode: bool | None = None,
     ) -> None:
         self.channel = channel
-        self.label = f"P{channel}" if channel in (0, 1) else f"DO{channel}"
+        self.label = {P2_DO: "P2 DO", P2_DIO: "P2 DIO"}.get(channel, f"P{channel}" if channel in (0, 1) else f"DO{channel}")
         self.marker_mode = channel == 3 if marker_mode is None else marker_mode
         self.enabled = enabled
         self.width_s = width_s
@@ -323,6 +325,95 @@ class PulseOutput:
                     self._record_error(exc)
                 self._file = None
                 self._writer = None
+
+
+OPTICAL_PULSE_COLUMNS = [
+    "trial_index", "pulse_index", "scheduled_host_elapsed_s",
+    "requested_width_ms", "requested_interval_s", "rising_host_elapsed_s",
+    "falling_host_elapsed_s", "host_width_ms", "status", "error",
+]
+
+
+class PulseTrainOutput(PulseOutput):
+    """Cancellable finite train; a late edge extends, never compresses, the train."""
+
+    def __init__(self, channel: str, write_level, profile: PulseTrainSettings):
+        super().__init__(channel, write_level, enabled=profile.enabled,
+                         width_s=profile.width_ms / 1000, marker_mode=False)
+        self.profile = profile
+        self._trial_index = self._pulse_index = 0
+
+    @property
+    def diagnostics(self):
+        return {**super().diagnostics, "trial_index": self._trial_index,
+                "pulse_index": self._pulse_index, "pulses_per_trial": self.profile.pulse_count}
+
+    def open_log(self, path: pathlib.Path, *, t0: float) -> None:
+        self._t0 = t0
+        if self.enabled:
+            self._file = path.open("w", newline="", encoding="utf-8")
+            self._writer = csv.writer(self._file)
+            self._writer.writerow(OPTICAL_PULSE_COLUMNS)
+            self._file.flush()
+
+    def _log_pulse(self, pulse_type, rising, falling):
+        # The train writes the row after _emit returns its completion status.
+        self._last_edges = (rising, falling)
+        width = (falling - rising) * 1000
+        with self._lock:
+            self._counts["single"] += 1
+            self._width_count += 1
+            self._width_total += width
+            self._width_min = width if self._width_min is None else min(width, self._width_min)
+            self._width_max = width if self._width_max is None else max(width, self._width_max)
+
+    def trial_train(self, *, trial_index: int, scheduled_start: float) -> dict[str, Any]:
+        self._trial_index = trial_index
+        first = last = None
+        due = scheduled_start
+        completed = False
+        self._state = "running"
+        for index in range(1, self.profile.pulse_count + 1):
+            self._pulse_index = index
+            if not self.wait_until(due, self._stop):
+                break
+            self._last_edges = None
+            failure = None
+            try:
+                completed = self._emit("single", interruptible=True)
+            except Exception as exc:
+                failure = exc
+                completed = False
+            rising, falling = self._last_edges or (None, None)
+            status = "error" if failure else "completed" if completed else "cancelled"
+            try:
+                if self._writer is None:
+                    raise RuntimeError(f"{self.label} pulse log is not open")
+                self._writer.writerow([
+                    trial_index, index, f"{due - self._t0:.6f}", self.profile.width_ms,
+                    self.profile.interval_s,
+                    f"{rising - self._t0:.6f}" if rising is not None else "",
+                    f"{falling - self._t0:.6f}" if falling is not None else "",
+                    f"{(falling - rising) * 1000:.3f}" if rising is not None else "",
+                    status, str(failure or ""),
+                ])
+                self._file.flush()
+            except Exception as exc:
+                self._record_error(exc)
+                raise
+            if rising is not None:
+                first = rising if first is None else first
+                last = falling
+            if failure:
+                raise failure
+            if not completed:
+                break
+            # Always preserve the requested LOW duration after an acknowledged
+            # falling edge, even if a slow reply made this pulse too long.
+            due = falling + max(0.002, self.profile.interval_s - self.width_s)
+        completed = completed and not self._stop.is_set() and self._pulse_index == self.profile.pulse_count
+        self._state = "completed" if completed else "cancelled"
+        return {"completed": completed, "edges": (first, last) if first is not None else None}
 
 
 class MirroredPulseOutput(PulseOutput):

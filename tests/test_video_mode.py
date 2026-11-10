@@ -10,9 +10,11 @@ from two_camera.controller import ControllerState, RecordingController
 from two_camera.harp import HarpCameraController, Reg
 from two_camera.settings import (
     PROGRAM_ALIGNMENT, PROGRAM_P1, PROGRAM_SOUND, PROGRAM_RANDOM_REWARD,
+    SOUND_DO3_SOUND, SOUND_ORDER_ALTERNATING,
     RecorderSettings, TrialSettings, RandomRewardSettings,
 )
 from two_camera.sound import SoundCard
+from two_camera.trials import SOUND_TRIAL_COLUMNS, TRIAL_COLUMNS
 from .test_cameras import FakeCamera, FakeImage, FakePySpin, FakeCv2
 from .test_controller import wait_state
 from .test_harp import wait_until, timestamped_camera_event, timestamped_analog_event
@@ -103,8 +105,51 @@ def test_all_programs_keep_acquisition_and_output_logs_in_both_modes(tmp_path, s
             assert len(rows(folder / "DO2Pulses.csv")) == (1 if program == PROGRAM_ALIGNMENT else 2)
         if program != PROGRAM_ALIGNMENT:
             assert summary["trials"]["completed_trials"] == 2
-            assert len(rows(folder / "Trials.csv")) == 2
+            expected_cols = SOUND_TRIAL_COLUMNS if program == PROGRAM_SOUND else TRIAL_COLUMNS
+            assert len(rows(folder / "Trials.csv", expected_cols)) == 2
+        assert not (folder / "SoundPlayback.csv").exists()
         assert len(cards) == (1 if program == PROGRAM_SOUND else 0)
+        assert wire.closed and not any(wire.levels.values())
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("save_video", [False, True])
+def test_sound_program_with_control_sound_and_do3_sound_ttl_in_both_video_modes(tmp_path, save_video):
+    controller, captures, wires, cards = make_controller()
+    base = task_settings(tmp_path, save_video=save_video, program=PROGRAM_SOUND)
+    profile = dataclasses.replace(base.sound_trials, total_trials=1, post_trial_s=0.04)
+    settings = dataclasses.replace(
+        base, sound_trials=profile,
+        control_sound_enabled=True, control_sound_id=30,
+        control_sound_duration_s=0.03, control_sound_trials=1,
+        sound_trial_order=SOUND_ORDER_ALTERNATING,
+        sound_do3_mode=SOUND_DO3_SOUND,
+    )
+    try:
+        assert controller.start_recording(settings)
+        wait_state(controller, ControllerState.RECORDING, timeout=4)
+        folder = controller._session.folder
+        wire = wires[-1]
+        wire.push(timestamped_camera_event(0, 100) + timestamped_camera_event(1, 100)
+                  + timestamped_analog_event(100, 0, (80, 0, 0)))
+        wait_until(lambda: controller.harp_snapshot().get("piezo", {}).get("sample_count") == 1)
+        wait_state(controller, ControllerState.IDLE, timeout=5)
+        summary = json.loads((folder / "recording_summary.json").read_text())
+        assert summary["result"] == "completed"
+        assert summary["save_video"] is save_video
+        assert summary["trials"]["completed_trials"] == 2
+        assert summary["trials"]["completed_infusion_trials"] == 1
+        assert summary["trials"]["completed_control_trials"] == 1
+        assert summary["do3"]["marker_mode"] is False
+        assert summary["do3"]["pulse_counts"] == {"single": 2}
+        assert not (folder / "SoundPlayback.csv").exists()
+        assert len(rows(folder / "DO2Pulses.csv")) == 1
+        assert len(rows(folder / "DO3Pulses.csv")) == 2
+        trial_rows = rows(folder / "Trials.csv", SOUND_TRIAL_COLUMNS)
+        assert [r["sound_id"] for r in trial_rows] == ["29", "30"]
+        assert [r["status"] for r in trial_rows] == ["completed_with_infusion", "completed_no_infusion"]
+        assert wire.pulse_mask == 0x3018
         assert wire.closed and not any(wire.levels.values())
     finally:
         controller.shutdown()

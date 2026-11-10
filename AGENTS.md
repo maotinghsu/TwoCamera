@@ -1,5 +1,51 @@
 # TwoCamera project guidance
 
+## Current progress
+
+- TwoCamera has seven programs. Acute infusion, Acute infusion + Whisker
+  Stimulus, Acute infusion + Sound, Random reward/infusion, Go/NoGo, Auditory
+  Response, and Infusion + Optical Pulse share camera modes and the task lifecycle.
+- Acute infusion + Sound supports control trials without infusion and a choice
+  of DO3 recording markers or sound playback TTL. `Trials.csv` records the sound
+  ID, playback command times, and infusion status.
+- Infusion + Optical Pulse saves independent P2 DO and DIO protocols with DO2
+  infusion and DO3 alignment markers. Each enabled optical channel records its
+  own pulse CSV. See [optical timing and wiring](README.md#infusion--optical-pulse).
+- The behavioral programs have independent profiles, live trial rasters, and
+  manual P0 reward. Go/NoGo scores responses from debounced Piezo licks and
+  exports rolling performance. Auditory Response plays shuffled sound protocols
+  and counts presentations. TwoCamera imports available settings and protocols
+  on first use, then uses its own saved copies.
+- Software verification on 2026-11-10 passed all 374 simulated-device tests in
+  `rig` using the workspace-local pytest temp directory below.
+- Before experimental use, verify camera rates, continuous Piezo recording
+  during rewards, P0/DO3 edge alignment, and Sound Card slots and levels.
+  See the [rig checklist](README.md#required-on-rig-checks) and
+  [behavioral checks](README.md#mandatory-piezo-recording-and-behavioral-files).
+  For silent Chords in the card's own utility, start with the
+  [stored-slot troubleshooting](README.md#silent-chords-in-the-sound-card-utility).
+
+## Rig firmware and open issues
+
+- The Behavior board reported firmware 2.5. P2 DO pulsed on the rig. Keep using
+  P2 DO for the current workflow. The P2 DIO pin stayed near 5 V despite command
+  acknowledgements. Harp fixed DIO mimic pin direction in the
+  [3.4 preview source](https://github.com/harp-tech/device.behavior/pull/52).
+  TwoCamera requires firmware 3.4 or newer for P2 DIO and checks GPIO LOW before
+  pulsing and during cleanup. DIO uses the P2 valve mimic route. Leave the P2
+  valve and supply-return connection unused. Verify actual voltages and pulse
+  timing on the rig before using DIO.
+- The Sound Card reported FW 2.000 and Harp core 1.004. The offered update is
+  the [published 2.2 / core 1.13 release](https://github.com/harp-tech/device.soundcard/releases/tag/fw2.2-harp1.13).
+  Match both the SoundCard and PIC32 images to the card's hardware revision.
+  Retain the original WAV files and slot assignments and verify playback and
+  levels after any upgrade.
+- Sound Card Stop remains an open issue. TwoCamera writes zero to register 33.
+  The [2.0](https://github.com/harp-tech/device.soundcard/blob/fw2.0-harp1.4/Firmware.ATXMEGA/SoundCard/app_funcs.c)
+  and [2.2](https://github.com/harp-tech/device.soundcard/blob/fw2.2-harp1.13/Firmware/Firmware.ATXMEGA/SoundCard/app_funcs.c)
+  handlers acknowledge zero and only forward a nonzero Stop to the audio
+  processor. Verify actual audio cessation separately from acknowledgement.
+
 ## Environment and commands
 
 - This is a Windows/Python 3.10 desktop application using PySide6, pyqtgraph,
@@ -14,11 +60,22 @@
   & 'C:\Users\sippylab\anaconda3\envs\rig\python.exe' -m pytest
   ```
 
+- If sandboxed pytest cannot access the default Windows temp directory, run
+  from the repository root with a fresh path under the ignored `.pytest_tmp/`:
+
+  ```powershell
+  $testPath = Join-Path '.pytest_tmp' ('run-' + [guid]::NewGuid().ToString('N'))
+  & 'C:\Users\sippylab\anaconda3\envs\rig\python.exe' -m pytest --basetemp $testPath
+  ```
+
 ## Code organization
 
-- `two_camera/gui.py`: controls, live camera/Piezo displays, status, and layout.
+- `two_camera/gui.py` owns the main window, live camera/Piezo displays, status,
+  and dock layout. `behavior_gui.py` owns the behavioral editor and dashboard.
+  `optical_gui.py` owns the P2 pulse controls.
 - `settings.py` and `session.py`: validated persisted settings, session paths,
-  metadata, and summary JSON.
+  metadata, and summary JSON. `behavior_settings.py` defines the behavioral
+  profiles and sound protocol validation.
 - `controller.py`: serialized lifecycle worker, preview/task transitions,
   output tests, stopping, and resource cleanup. Its recording lifecycle also
   runs tasks whose cameras are preview-only.
@@ -26,22 +83,42 @@
   writers, and video frame timestamps.
 - `harp.py` and `outputs.py`: board protocol, streaming, acknowledged output
   commands, pulse timing, cancellation, and pulse logs.
-- `trials.py` and `sound.py`: trial scheduling and stored Sound Card playback.
+- `trials.py` schedules infusion, optical, and random delivery trials. `sound.py` handles
+  acknowledged Sound Card commands. `behavior/runner.py` connects the Go/NoGo
+  and Auditory Response engines to Harp, sound, rewards, and session logs. The
+  `behavior` package also contains raster geometry and rolling performance logic.
 - `tests/`: simulated serial, camera, writer, GUI, and program tests. Follow
   these dependency-injection patterns rather than opening real devices in tests.
+  `test_video_mode.py` covers the camera startup gate and both save modes.
+  `test_behavioral*.py` covers behavior, settings import, logs, and results UI.
+  `test_optical.py` covers P2 scheduling, firmware checks, and cleanup.
 
 ## Behavior to preserve
 
 - Camera channels are logical hardware identities: Camera 1 remains channel 1
   and uses `_cam1` paths when it is the only selected camera.
 - Retain the Harp startup order: stop camera outputs, configure frequencies,
-  arm selected cameras, start their triggers, then start the task program.
+  arm selected cameras, start their triggers, verify a complete frame from each
+  selected camera within a shared two-second deadline, then start task outputs
+  and trials. Stop cancels startup, and a failed frame check rolls back hardware
+  and reports the missing channels and serial numbers. Piezo-only tasks skip the
+  frame check.
 - Camera mode is independent of triggering. During a task, both video-saving
   and preview-only cameras use Harp triggers. Standalone preview free-runs.
   Preview-only tasks retain camera-trigger/Piezo/output/trial logs but create
   no AVI files or video frame-timestamp files.
 - Preserve backward-compatible defaults when adding settings. Keep each
   program's parameters independent, and lock task settings while running.
+- Go/NoGo and Auditory Response require Piezo even without cameras. Wait for a
+  valid sample within two seconds after camera startup and fail on a one-second
+  stream stall. Preserve full-rate `PiezoTrace.csv` and the legacy binary stream
+  on the same session clock. The raster's per-trial ITI zero is only a display
+  coordinate.
+- Behavioral **Stop task** cancels the active trial and pending rewards without
+  a tail. **Finish current trial** lets the trial finish and records its tail.
+  Serialize manual and automatic P0 rewards, and keep optional reward sync on
+  the same P0/DO3 Set and Clear commands. Behavioral sound Play commands require
+  acknowledgement and are sent once.
 - P0/P1 are supply outputs (`0x0008`/`0x0010`), not Port0/Port1 digital pins.
   DO2 and DO3 are `0x1000` and `0x2000`. Random reward/infusion sends combined
   Set/Clear masks so delivery and DO3 share each edge command.

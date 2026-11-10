@@ -22,6 +22,9 @@ PROGRAM_SOUND = "sound"
 PROGRAM_RANDOM_REWARD = "random_reward"
 PROGRAM_GONOGO = "gonogo"
 PROGRAM_AUDITORY = "aud_response"
+PROGRAM_OPTICAL = "optical"
+P2_DO = "p2_do"
+P2_DIO = "p2_dio"
 PROGRAM_LABELS = {
     PROGRAM_ALIGNMENT: "Acute infusion",
     PROGRAM_P1: "Acute infusion + Whisker Stimulus",
@@ -29,6 +32,23 @@ PROGRAM_LABELS = {
     PROGRAM_RANDOM_REWARD: "Random reward/infusion",
     PROGRAM_GONOGO: "Go/NoGo",
     PROGRAM_AUDITORY: "Auditory Response",
+    PROGRAM_OPTICAL: "Infusion + Optical Pulse",
+}
+SOUND_ORDER_SHUFFLED = "shuffled"
+SOUND_ORDER_ALTERNATING = "alternating"
+SOUND_ORDER_CONTROL_FIRST = "control_first"
+SOUND_ORDER_INFUSION_FIRST = "infusion_first"
+SOUND_TRIAL_ORDERS = {
+    SOUND_ORDER_SHUFFLED: "Randomly shuffled",
+    SOUND_ORDER_ALTERNATING: "Alternating",
+    SOUND_ORDER_CONTROL_FIRST: "Control first",
+    SOUND_ORDER_INFUSION_FIRST: "Infusion first",
+}
+SOUND_DO3_MARKERS = "markers"
+SOUND_DO3_SOUND = "sound"
+SOUND_DO3_MODES = {
+    SOUND_DO3_MARKERS: "Recording markers (alignment)",
+    SOUND_DO3_SOUND: "Sound playback TTL",
 }
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -223,6 +243,67 @@ class RandomRewardSettings:
 
 
 @dataclasses.dataclass(frozen=True)
+class PulseTrainSettings:
+    enabled: bool = True
+    delay_s: float = 0.0
+    width_ms: float = 100.0
+    interval_s: float = 1.0
+    pulse_count: int = 1
+
+    @classmethod
+    def from_dict(cls, value: Any, *, enabled: bool = True) -> "PulseTrainSettings":
+        base = cls(enabled=enabled)
+        raw = value if isinstance(value, dict) else {}
+        return cls(**{f.name: raw.get(f.name, getattr(base, f.name))
+                      for f in dataclasses.fields(cls)})
+
+    def validate(self, label: str) -> list[str]:
+        if not self.enabled:
+            return []
+        errors = []
+        for name, low, high in (("delay_s", 0, 86_400), ("width_ms", 2, 60_000),
+                                ("interval_s", 0.004, 86_400)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+                errors.append(f"{label}: {name} must be between {low:g} and {high:g}.")
+        if isinstance(self.pulse_count, bool) or not isinstance(self.pulse_count, int) or not 1 <= self.pulse_count <= 1_000_000:
+            errors.append(f"{label}: pulse count must be an integer from 1 to 1,000,000.")
+        if not errors and self.pulse_count > 1 and self.interval_s - self.width_ms / 1000 < 0.002 - 1e-12:
+            errors.append(f"{label}: interval must leave at least 2 ms LOW between pulses.")
+        return errors
+
+
+@dataclasses.dataclass(frozen=True)
+class OpticalSettings(TrialSettings):
+    """The optical program owns all its output settings, including alignment."""
+
+    do2_enabled: bool = True
+    do3_enabled: bool = True
+    do3_pulse_width_ms: int = 100
+    do3_interval_s: float = 10.0
+    p2_do: PulseTrainSettings = dataclasses.field(default_factory=PulseTrainSettings)
+    p2_dio: PulseTrainSettings = dataclasses.field(default_factory=lambda: PulseTrainSettings(enabled=False))
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "OpticalSettings":
+        base = cls()
+        raw = value if isinstance(value, dict) else {}
+        values = {f.name: raw.get(f.name, getattr(base, f.name)) for f in dataclasses.fields(cls)}
+        for channel in (P2_DO, P2_DIO):
+            values[channel] = PulseTrainSettings.from_dict(raw.get(channel), enabled=channel == P2_DO)
+        return cls(**values)
+
+    def validate(self, **_kwargs) -> list[str]:
+        errors = super().validate(syringe=self.do2_enabled,
+                                 marker_width_s=self.do3_pulse_width_ms / 1000 if self.do3_enabled else 0)
+        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO")):
+            errors.extend(getattr(self, channel).validate(label))
+        if not self.p2_do.enabled and not self.p2_dio.enabled:
+            errors.append("Enable P2 DO or P2 DIO for the optical program.")
+        return errors
+
+
+@dataclasses.dataclass(frozen=True)
 class RecorderSettings:
     """Complete settings snapshot used for a preview or recording."""
 
@@ -241,6 +322,7 @@ class RecorderSettings:
     p1_trials: TrialSettings = dataclasses.field(default_factory=TrialSettings)
     sound_trials: TrialSettings = dataclasses.field(default_factory=TrialSettings)
     random_reward: RandomRewardSettings = dataclasses.field(default_factory=RandomRewardSettings)
+    optical: OpticalSettings = dataclasses.field(default_factory=OpticalSettings)
     gonogo: GoNoGoSettings = dataclasses.field(default_factory=GoNoGoSettings)
     aud_response: AuditoryResponseSettings = dataclasses.field(default_factory=AuditoryResponseSettings)
     auditory_protocols: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -248,6 +330,12 @@ class RecorderSettings:
     sound_port: str = "COM3"
     sound_id: int = 29
     sound_duration_s: float = 1.0
+    sound_do3_mode: str = SOUND_DO3_MARKERS
+    control_sound_enabled: bool = False
+    control_sound_id: int = 30
+    control_sound_duration_s: float = 1.0
+    control_sound_trials: int = 1
+    sound_trial_order: str = SOUND_ORDER_SHUFFLED
     save_video: bool = True
     camera_codec: str = "FMP4"
     pixel_format: str = "Mono8"
@@ -260,7 +348,23 @@ class RecorderSettings:
 
     @property
     def is_trial_program(self) -> bool:
-        return self.program in (PROGRAM_P1, PROGRAM_SOUND, PROGRAM_RANDOM_REWARD, PROGRAM_GONOGO, PROGRAM_AUDITORY)
+        return self.program in (PROGRAM_P1, PROGRAM_SOUND, PROGRAM_RANDOM_REWARD, PROGRAM_GONOGO, PROGRAM_AUDITORY, PROGRAM_OPTICAL)
+
+    @property
+    def task_do2_enabled(self) -> bool:
+        return self.optical.do2_enabled if self.program == PROGRAM_OPTICAL else self.do2_enabled
+
+    @property
+    def task_do3_enabled(self) -> bool:
+        return self.optical.do3_enabled if self.program == PROGRAM_OPTICAL else self.do3_enabled
+
+    @property
+    def task_do3_width_ms(self) -> int:
+        return self.optical.do3_pulse_width_ms if self.program == PROGRAM_OPTICAL else self.do3_pulse_width_ms
+
+    @property
+    def task_do3_interval_s(self) -> float:
+        return self.optical.do3_interval_s if self.program == PROGRAM_OPTICAL else self.do3_interval_s
 
     @property
     def is_behavioral(self) -> bool:
@@ -271,8 +375,21 @@ class RecorderSettings:
         return self.gonogo if self.program == PROGRAM_GONOGO else self.aud_response
 
     @property
+    def sound_do3_ttl(self) -> bool:
+        return (
+            self.program == PROGRAM_SOUND
+            and self.do3_enabled
+            and self.sound_do3_mode == SOUND_DO3_SOUND
+        )
+
+    @property
     def independent_do3_markers(self) -> bool:
-        return self.do3_enabled and self.program != PROGRAM_RANDOM_REWARD and not self.is_behavioral
+        return (
+            self.task_do3_enabled
+            and self.program != PROGRAM_RANDOM_REWARD
+            and not self.is_behavioral
+            and not self.sound_do3_ttl
+        )
 
     @property
     def trial_settings(self) -> TrialSettings | RandomRewardSettings | GoNoGoSettings | AuditoryResponseSettings:
@@ -280,6 +397,8 @@ class RecorderSettings:
             return self.behavioral_settings
         if self.program == PROGRAM_RANDOM_REWARD:
             return self.random_reward
+        if self.program == PROGRAM_OPTICAL:
+            return self.optical
         return self.p1_trials if self.program == PROGRAM_P1 else self.sound_trials
 
     @property
@@ -306,8 +425,8 @@ class RecorderSettings:
         if not self.is_trial_program and self.duration_s < 0:
             errors.append("Automatic recording duration cannot be negative.")
         if self.independent_do3_markers:
-            width_ms = self.do3_pulse_width_ms
-            interval_s = self.do3_interval_s
+            width_ms = self.task_do3_width_ms
+            interval_s = self.task_do3_interval_s
             if not math.isfinite(width_ms) or not 1 <= width_ms <= 60_000:
                 errors.append("DO3 marker width must be between 1 and 60,000 ms.")
             if not math.isfinite(interval_s) or not 0.1 <= interval_s <= 86_400:
@@ -338,8 +457,8 @@ class RecorderSettings:
                 errors.extend(self.random_reward.validate())
             elif self.is_trial_program:
                 errors.extend(self.trial_settings.validate(
-                    syringe=self.do2_enabled,
-                    marker_width_s=self.do3_pulse_width_ms / 1000 if self.do3_enabled else 0,
+                    syringe=self.task_do2_enabled,
+                    marker_width_s=self.task_do3_width_ms / 1000 if self.independent_do3_markers else 0,
                 ))
             if self.program == PROGRAM_P1 and (
                 not math.isfinite(self.p1_pulse_width_ms) or not 1 <= self.p1_pulse_width_ms <= 60_000
@@ -348,10 +467,50 @@ class RecorderSettings:
             if self.program == PROGRAM_SOUND or self.is_behavioral:
                 if not self.sound_port.strip() or self.sound_port.strip().casefold() == self.behavior_port.strip().casefold():
                     errors.append("Sound Card requires a separate COM port from Harp Behavior.")
-                if not self.is_behavioral and (not isinstance(self.sound_id, int) or not 0 <= self.sound_id <= 31):
+                if not self.is_behavioral and (
+                    isinstance(self.sound_id, bool)
+                    or not isinstance(self.sound_id, int)
+                    or not 0 <= self.sound_id <= 31
+                ):
                     errors.append("Stored Sound ID must be between 0 and 31.")
-                if not self.is_behavioral and (not math.isfinite(self.sound_duration_s) or not 0.001 <= self.sound_duration_s <= 86_400):
+                if not self.is_behavioral and (
+                    isinstance(self.sound_duration_s, bool)
+                    or not math.isfinite(self.sound_duration_s)
+                    or not 0.001 <= self.sound_duration_s <= 86_400
+                ):
                     errors.append("Sound duration must be between 0.001 and 86,400 seconds.")
+            if self.program == PROGRAM_SOUND:
+                if self.do3_enabled and self.sound_do3_mode not in SOUND_DO3_MODES:
+                    errors.append("Select a supported DO3 mode for Acute infusion + Sound.")
+                if self.control_sound_enabled:
+                    if (
+                        isinstance(self.control_sound_id, bool)
+                        or not isinstance(self.control_sound_id, int)
+                        or not 0 <= self.control_sound_id <= 31
+                    ):
+                        errors.append("Control Sound ID must be between 0 and 31.")
+                    elif self.control_sound_id == self.sound_id:
+                        errors.append("Control Sound ID must differ from the paired Stored Sound ID.")
+                    if (
+                        isinstance(self.control_sound_duration_s, bool)
+                        or not math.isfinite(self.control_sound_duration_s)
+                        or not 0.001 <= self.control_sound_duration_s <= 86_400
+                    ):
+                        errors.append("Control sound duration must be between 0.001 and 86,400 seconds.")
+                    if (
+                        isinstance(self.control_sound_trials, bool)
+                        or not isinstance(self.control_sound_trials, int)
+                        or not 1 <= self.control_sound_trials <= 1_000_000
+                    ):
+                        errors.append("Control sound trials must be an integer from 1 to 1,000,000.")
+                    elif (
+                        not isinstance(self.sound_trials.total_trials, bool)
+                        and isinstance(self.sound_trials.total_trials, int)
+                        and self.sound_trials.total_trials + self.control_sound_trials > 1_000_000
+                    ):
+                        errors.append("Combined infusion and control sound trials must not exceed 1,000,000.")
+                    if self.sound_trial_order not in SOUND_TRIAL_ORDERS:
+                        errors.append("Select a supported sound trial order.")
             if not self.is_behavioral and not self.data_root.strip():
                 errors.append("Data root is required.")
             if not self.is_behavioral and not self.subject_id.strip():
@@ -461,6 +620,7 @@ class RecorderSettings:
             p1_trials=TrialSettings.from_dict(value.get("p1_trials"), syringe_width_s=float(value.get("do2_single_width_s", 15))),
             sound_trials=TrialSettings.from_dict(value.get("sound_trials"), syringe_width_s=float(value.get("do2_single_width_s", 15))),
             random_reward=RandomRewardSettings.from_dict(value.get("random_reward")),
+            optical=OpticalSettings.from_dict(value.get("optical")),
             gonogo=GoNoGoSettings.from_dict(value.get("gonogo")),
             aud_response=AuditoryResponseSettings.from_dict(value.get("aud_response")),
             auditory_protocols=value.get("auditory_protocols", {}) if isinstance(value.get("auditory_protocols", {}), dict) else {},
@@ -468,6 +628,24 @@ class RecorderSettings:
             sound_port=str(value.get("sound_port", "COM3")),
             sound_id=int(value.get("sound_id", 29)),
             sound_duration_s=float(value.get("sound_duration_s", 1)),
+            sound_do3_mode=str(value.get("sound_do3_mode", base.sound_do3_mode)),
+            control_sound_enabled=bool(
+                value.get("control_sound_enabled", base.control_sound_enabled)
+            ),
+            control_sound_id=int(
+                value.get("control_sound_id", base.control_sound_id)
+            ),
+            control_sound_duration_s=float(
+                value.get(
+                    "control_sound_duration_s", base.control_sound_duration_s
+                )
+            ),
+            control_sound_trials=int(
+                value.get("control_sound_trials", base.control_sound_trials)
+            ),
+            sound_trial_order=str(
+                value.get("sound_trial_order", base.sound_trial_order)
+            ),
             do2_enabled=bool(value.get(
                 "do2_enabled", value.get("do2_mode") == DO2_MODE_SINGLE
             )),

@@ -162,11 +162,19 @@ class SoundCard:
                 failure = exc
         raise IOError(f"Sound Stop failed: {failure}")
 
-    def play(self, sound_id: int, duration_s: float, cancel: threading.Event) -> dict[str, Any]:
-        if not isinstance(sound_id, int) or not 0 <= sound_id <= 31 or not 0.001 <= duration_s <= 86_400:
+    def play(
+        self,
+        sound_id: int,
+        duration_s: float,
+        cancel: threading.Event,
+        *,
+        on_started=None,
+        on_stopped=None,
+    ) -> dict[str, Any]:
+        if isinstance(sound_id, bool) or not isinstance(sound_id, int) or not 0 <= sound_id <= 31 or not 0.001 <= duration_s <= 86_400:
             raise ValueError("Sound ID must be 0–31 and duration 0.001–86,400 seconds")
         if cancel.is_set():
-            return {"completed": False, "edges": None}
+            return {"completed": False, "edges": None, "sound_edges": (None, None)}
         self._stats.update(requested_sound_id=sound_id, requested_duration_s=duration_s)
         rising = falling = None
         completed = False
@@ -174,6 +182,8 @@ class SoundCard:
         try:
             rising = self._exchange(32, PayloadType.U16, sound_id, cancel=cancel)
             self._stats["state"] = "playing"
+            if on_started is not None:
+                on_started()
             completed = PulseOutput.wait_until(rising + duration_s, cancel)
         except InterruptedError:
             pass
@@ -185,6 +195,12 @@ class SoundCard:
                 falling = self.stop()
             except Exception as exc:
                 failure = failure or exc
+            if on_stopped is not None:
+                try:
+                    on_stopped(completed and failure is None)
+                except Exception as exc:
+                    failure = failure or exc
+                    cancel.set()
             status = "error" if failure else ("completed" if completed else "truncated")
             if self._writer is not None and (rising is not None or failure):
                 try:
@@ -200,8 +216,13 @@ class SoundCard:
             elif rising is not None:
                 self._stats[status] += 1
         if failure:
+            failure.sound_edges = (rising, falling)
             raise failure
-        return {"completed": completed, "edges": (rising, falling) if rising is not None else None}
+        return {
+            "completed": completed,
+            "edges": (rising, falling) if rising is not None else None,
+            "sound_edges": (rising, falling),
+        }
 
     def close(self) -> None:
         if self._serial is not None:

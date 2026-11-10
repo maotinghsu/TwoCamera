@@ -66,6 +66,10 @@ class RecordingSession:
     def p0_pulses_path(self) -> pathlib.Path:
         return self.folder / "P0Pulses.csv"
 
+    def optical_pulses_path(self, channel: str) -> pathlib.Path:
+        names = {"p2_do": "P2DOPulses.csv", "p2_dio": "P2DIOPulses.csv"}
+        return self.folder / names[channel]
+
     def trials_path(self) -> pathlib.Path:
         return self.folder / "Trials.csv"
 

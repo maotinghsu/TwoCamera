@@ -99,7 +99,7 @@ It defaults to **Record videos**, including when loading older settings.
 | Preview only | Yes | Not created | Saved |
 
 Both modes keep the configured Harp camera trigger rates, exposure and ROI,
-all six programs' pulse/trial timing, and their normal stopping behavior.
+all seven programs' pulse/trial timing, and their normal stopping behavior.
 Preview-only tasks still create a session folder with `CameraPulses_cam*.csv`,
 selected Piezo data, output/trial logs, settings, and the final summary.
 They do not open AVI writers or create `VideoTimestamps_cam*.csv` files.
@@ -257,19 +257,20 @@ loading. TwoCamera triggers stored sounds; it does not upload or replace them.
 
 Choose a program in the Recording Session dropdown. Changing the dropdown
 never triggers hardware. Settings are retained independently for P1, sound,
-random reward/infusion, Go/NoGo, and Auditory Response trials, including their pulse widths. Existing installations default
+random reward/infusion, Go/NoGo, Auditory Response, and optical trials, including their pulse widths. Existing installations default
 to the original alignment program without changing saved output selections.
 
 | Program | Activity | Automatic end |
 |---|---|---|
 | Acute infusion | One delayed syringe pulse, optional independent DO3 markers | Existing duration control, or manual Stop |
 | Acute infusion + Whisker Stimulus | One P1 supply pulse and optional syringe pulse per trial | Trial count, then post-trial recording |
-| Acute infusion + Sound | One stored sound and optional syringe pulse per trial | Trial count, then post-trial recording |
+| Acute infusion + Sound | Paired sound + optional syringe pulse per trial, plus optional control-only sound trials; DO3 sends recording markers or sound playback TTLs | Trial count (paired + control), then post-trial recording |
 | Random reward/infusion | One P0 reward or DO2 infusion pulse per trial, mirrored on DO3 | Trial count, then post-trial recording |
 | Go/NoGo | Go/NoGo/catch trials, lick scoring, P0 rewards | Total trials or rewarded Hits, then recording tail |
 | Auditory Response | Shuffled sound repetitions with Piezo recording | Sound pool exhausted, then recording tail |
+| Infusion + Optical Pulse | Independent P2 DO/DIO pulse trains and optional DO2 infusion, with DO3 alignment markers | Trial count, then post-trial recording |
 
-DO3 is selectable in the first three programs and always mirrors delivery in
+DO3 is selectable in the first three programs and the optical program, and always mirrors delivery in
 Random reward/infusion. P1 and sound cannot be active together.
 Unchecking DO2 permits stimulus-only trials. Trial modes disable, but preserve,
 the old recording-duration setting. The P1/sound defaults are:
@@ -278,7 +279,9 @@ the old recording-duration setting. The P1/sound defaults are:
 - Syringe offset: 0 s; syringe width: the saved width (15 s for fresh settings).
 - P1 width: 100 ms (range 1–60,000 ms).
 - Sound Card: COM3; stored Sound ID 29 (range 0–31); playback duration: 1 s.
-- Post-trial recording: 5 s. With DO3 selected, this must be at least two marker widths.
+- Optional **Control sound (no infusion)**: unchecked by default; stored Control Sound ID 30 (range 0–31, must differ from Sound ID); control duration: 1 s; control trials: 1; trial order: Randomly shuffled (or Alternating, Control first, Infusion first).
+- **DO3 mode** in Acute infusion + Sound: **Recording markers** (default) or **Sound playback TTL**.
+- Post-trial recording: 5 s. With DO3 recording markers selected, this must be at least two marker widths.
 
 The **initial delay** runs from camera-triggered recording start to the first
 activity. A positive syringe offset starts the syringe after P1/sound; a
@@ -302,8 +305,20 @@ sends Stop at the selected duration; a shorter clip can finish earlier and is
 not looped. Sound IDs 32 and above are rejected because the card interprets
 them as frequencies. Play is not retried automatically (which could replay the
 clip); failed acknowledgements abort the trial program and trigger safe cleanup.
+When **Control sound (no infusion)** is checked, the session schedules both the
+paired sound trials (`Total trials` in Trial Timing) and the control sound trials
+(`Control trials`) using the selected **Trial order** (`Randomly shuffled`,
+`Alternating`, `Control first`, or `Infusion first`) and the shared ITI range.
+Control sound trials never trigger a DO2 syringe pulse and ignore syringe offset.
+When **DO3 mode** is set to **Sound playback TTL** (with DO3 enabled), DO3
+sends a `single` TTL pulse matching each paired and control sound playback
+instead of start, periodic, and stop alignment markers. The app clears DO3's
+autonomous pulse bit in register 45 for the session and restores it on cleanup.
 
-**Test P1 Pulse** and **Test Sound** appear in their corresponding programs.
+**Test P1 Pulse**, **Test Sound**, and **Test Control Sound** appear in their
+corresponding programs. In Acute infusion + Sound with **DO3 mode** set to
+**Sound playback TTL**, the sound test buttons become **Test Sound + DO3** and
+**Test Control Sound + DO3** and also pulse DO3 on the Harp Behavior board.
 They send one immediate stimulus using the displayed settings, without a syringe
 pulse. All tests are mutually exclusive, work only while idle/previewing, and
 never create a recording. Manual Stop, closure, or a trial error cancels pending
@@ -360,6 +375,91 @@ host command times, not measurements of the output voltages. The summary stores
 the `random_reward` settings, selected output, completed/aborted trial counts,
 and `p0`/`do2`/`do3` acknowledgement, width, and error diagnostics. Trial rows
 record the actual sampled ITI; the first row has preceding ITI zero.
+
+### Infusion + Optical Pulse
+
+This program uses the breakout connected to **P2** for optical triggering,
+**DO2** for the syringe pump, and **DO3** for recording alignment. It never opens
+the Sound Card. Its trial, pump, alignment, and optical settings are saved in an
+independent `optical` profile; switching programs does not change another
+program's pump or marker settings. Existing saved program selections are retained.
+
+Each of **P2 DO** and **P2 DIO** has an independent enable selection, delay from
+optical zero, pulse width, onset-to-onset interval, and pulses per trial. At least
+one optical channel must be selected. A count of one gives a single pulse and
+ignores the interval. Both enabled protocols repeat on every trial.
+
+The channels share a scheduled **optical zero**, not an observed electrical edge.
+Their nonnegative delays are measured from this reference. The syringe offset
+can be negative or positive. As in the other paired programs, a negative syringe
+offset shifts optical zero later so the syringe cannot start before the initial
+delay or preceding ITI. For example, an offset of -0.5 s starts infusion first;
+optical zero is 0.5 s later, and a P2 channel with a 0.2 s delay starts 0.7 s after
+infusion. Each trial finishes only when the pump and both optical trains finish.
+The random ITI starts then; the recording tail starts after the final trial.
+
+Defaults are one trial after 30 s, ITI 5–7 s, a 5 s recording tail, and a
+15 s infusion at zero offset. DO2, DO3, and P2 DO are selected initially; P2 DIO is
+not. Each optical protocol defaults to one 100 ms pulse at zero delay, with a
+1 s interval stored for repeated pulses. DO3 defaults to 100 ms markers every
+10 s, plus start and final markers. Uncheck DO2 for optical-only trials.
+
+Optical HIGH and LOW durations must each be at least 2 ms, matching the minimum
+serial-command spacing. These are software-timed pulses: Windows scheduling,
+serial traffic, and acknowledgements can extend them. Late commands stretch the
+train while retaining its LOW gap; missed timing is never caught up with a burst
+of compressed pulses. Sub-millisecond precision and simultaneous physical edges
+are not guaranteed. **Test P2 DO pulse** and **Test P2 DIO pulse** each emit one
+immediate pulse at the displayed width while idle or previewing, without resetting
+Piezo recording. Tests ignore delay and count. Task settings and tests are locked
+while running. **Stop task** cancels future pulses and clears active optical and
+pump outputs, without a recording tail; the normal final DO3 marker is retained.
+
+**P2 breakout wiring and firmware:** connect the LED driver's compatible TTL
+input to the breakout's DO or DIO, and share GND. P2 DO uses `DOPort2` (`0x0004`),
+which is distinct from the pump's main-board DO2 (`0x1000`). Current Harp firmware
+does not implement direct DIO output commands. The DIO protocol therefore uses
+`MimicPort2Valve = DIO2` (register 119, value 3), driven by `SupplyPort2` (`0x0020`),
+as described in the [Harp mirroring documentation](https://github.com/harp-tech/device.behavior/blob/main/docs/articles/mimic-poke-signals.md).
+This also switches the P2 valve/supply-return output: **leave P2's valve/load and
+supply-return connection unused, and do not connect the TTL input to +12V**.
+P0/P1 supply outputs are not used by this program.
+
+Released Harp Behavior firmware through 3.3 can acknowledge mirroring commands
+while leaving DIO as a pulled-up input. The [upstream DIO mimic fix](https://github.com/harp-tech/device.behavior/pull/52)
+is in the 3.4 source. TwoCamera checks the reported firmware version before
+writing the mimic register, then reads the board's DIO GPIO state after clearing
+the source. If it still reads HIGH, the test or task stops with an error. Use
+P2 DO until the board has firmware containing the fix. Harp provides
+[3.4 preview binaries](https://github.com/harp-tech/device.behavior/actions/runs/42282438566)
+for hardware revisions 1.1, 1.2, 2.0, and 2.1. Match the firmware to the Behavior
+board revision. GPIO readback checks the board's logic state. Measure the
+breakout voltage at DIO and GND separately.
+
+Conflicting P2 encoder, serial timestamp, or mimic configurations block DIO
+startup with a specific error. Only selected P2 outputs have their autonomous
+pulse function disabled. Cleanup checks DIO LOW and restores saved pulse/mimic
+settings; if LOW cannot be confirmed, it reports an error and retains the mimic
+route so further clearing remains possible. The firmware cannot directly restore
+DIO input direction: after use it remains driven LOW until another board
+configuration or reset changes it. Check startup, shutdown, reset, and power-on
+levels on the rig before using an LED driver; software cleanup is not an
+electrical interlock. No firmware flashing is performed by TwoCamera.
+
+Enabled channels create `P2DOPulses.csv` and/or `P2DIOPulses.csv`:
+
+```text
+trial_index,pulse_index,scheduled_host_elapsed_s,requested_width_ms,requested_interval_s,rising_host_elapsed_s,falling_host_elapsed_s,host_width_ms,status,error
+```
+
+Indices are one-based within the session/trial. `scheduled_host_elapsed_s` is
+the scheduled first onset or the next onset adjusted to retain the LOW gap after
+an extended pulse. Times use the existing shared session clock and describe
+acknowledged host commands, not measured electrical edges. Unconfirmed times are
+blank. Attempted pulses are flushed with `completed`, `cancelled`, or `error`
+status; pulses cancelled before their scheduled start are not emitted or counted.
+`Trials.csv` retains the four-column paired-trial schema. Summary sections
+`p2_do` and `p2_dio` report counts, progress, widths, acknowledgements, and errors.
 
 ## Validated rig defaults
 
@@ -447,9 +547,10 @@ C:\Users\sippylab\Desktop\Data\Videos\
         ├── DO2Pulses.csv
         ├── DO3Pulses.csv
         ├── P1Pulses.csv          (P1 program only)
-        ├── SoundPlayback.csv     (sound program only)
         ├── P0Pulses.csv          (random reward, P0 selected)
-        ├── Trials.csv            (all trial programs)
+        ├── P2DOPulses.csv        (optical program, P2 DO selected)
+        ├── P2DIOPulses.csv       (optical program, P2 DIO selected)
+        ├── Trials.csv            (all trial programs; includes sound columns in sound program)
         ├── recording_settings.json
         └── recording_summary.json
 ```
@@ -494,25 +595,30 @@ Selected-output logs, `DO2Pulses.csv` and `DO3Pulses.csv`, use the same columns:
 pulse_type,rising_host_elapsed_s,falling_host_elapsed_s,actual_width_ms
 ```
 
-Frame and pulse indices are not saved in new CSV files. Counts remain available
-in the live status and recording summary; existing recordings are unchanged.
+These legacy frame and pulse schemas omit indices. Optical pulse logs add trial
+and pulse indices as described above. Counts remain available in the live status
+and recording summary; existing recordings are unchanged.
 
 `P1Pulses.csv` uses the same four pulse columns and `pulse_type=single` for
 each trial pulse. Trial programs likewise add one `single` row per delivered
-syringe pulse to `DO2Pulses.csv`. Additional index-free columns are:
+syringe pulse to `DO2Pulses.csv`. Trial CSV columns are:
 
 ```text
-SoundPlayback.csv: sound_id,start_host_elapsed_s,stop_host_elapsed_s,status
-Trials.csv: start_host_elapsed_s,end_host_elapsed_s,preceding_iti_s,status
+Trials.csv (P1 / random reward / optical): start_host_elapsed_s,end_host_elapsed_s,preceding_iti_s,status
+Trials.csv (Acute infusion + Sound): sound_id,start_host_elapsed_s,end_host_elapsed_s,sound_start_host_elapsed_s,sound_stop_host_elapsed_s,preceding_iti_s,status
 ```
 
-Trial status is `completed`, `aborted`, or `error`; sound status is `completed`,
-`truncated`, or `error`. The first trial has preceding ITI zero (the initial
-delay is a separate setting). Unknown command times are blank on error.
-Each completed event/trial is flushed. The summary includes program, trial
-counts/state/timing diagnostics, P1 acknowledgement/width statistics, and sound
-status/errors. Sound command times do not measure acoustic onset or natural
-clip completion.
+In P1, Random reward/infusion, and Infusion + Optical Pulse, trial status is `completed`, `aborted`, or
+`error`. In Acute infusion + Sound, `SoundPlayback.csv` is merged into
+`Trials.csv` and `status` encodes both trial completion and whether the trial
+was paired with a DO2 syringe infusion (`completed_with_infusion`,
+`completed_no_infusion`, `aborted_with_infusion`, `aborted_no_infusion`,
+`error_with_infusion`, `error_no_infusion`). The first trial has preceding ITI
+zero (the initial delay is a separate setting). Unknown command times are blank
+on error. Each completed event/trial is flushed. The summary includes program,
+trial counts/state/timing diagnostics, P1 acknowledgement/width statistics, and
+sound status/errors. Sound command times do not measure acoustic onset or
+natural clip completion.
 
 Only selected outputs create pulse CSVs. In the original alignment program, DO2 contains at most one
 `pulse_type=single` row; DO3 uses `start`, `periodic`, and `stop`. Both edges
@@ -586,7 +692,7 @@ C:\Users\sippylab\anaconda3\envs\rig\python.exe -m pytest
 
 The automated suite uses fake serial, PySpin, and OpenCV devices; it does not
 send triggers or open real cameras.
-Tests cover both camera modes across all six programs, source selections,
+Tests cover both camera modes across all seven programs, source selections,
 startup failure, Stop/restart, and settings/UI persistence. Generated test data
 under `.pytest_tmp/` is ignored by Git. See [AGENTS.md](AGENTS.md) for repository
 guidance for coding agents and contributors.
@@ -615,8 +721,11 @@ Before relying on a new installation for experiments:
 - Test each output button and confirm only its named line goes high.
 - Verify P1's supply voltage/width with 12 V-rated equipment; check repeated
   P1/syringe trials with positive, zero and negative offsets.
-- Verify sound IDs on COM3, requested playback stopping, pairing to DO2, and
-  continuous camera/Piezo acquisition with independent DO3 markers.
+- Verify sound IDs on COM3 (both paired and control sounds), requested playback
+  stopping, pairing to DO2 on infusion trials only, and continuous camera/Piezo
+  acquisition with either independent DO3 markers or **Sound playback TTL** mode
+  on DO3. Confirm `DO3Pulses.csv` and electrical DO3 edges match each sound
+  presentation when **Sound playback TTL** is selected.
 - Verify the configured post-trial recording period and that manual Stop lowers
   active P1/DO2 outputs, stops sound, and releases both ports. Confirm COM3 is
   never opened in the alignment/P1 programs or ordinary Preview.
@@ -630,5 +739,12 @@ Before relying on a new installation for experiments:
   trial completion while cameras/Piezo continue recording.
 - Test manual Stop, automatic Stop, closing during a recording, and repeated
   sessions.
+- For Infusion + Optical Pulse, measure P2 DO and DIO separately and together:
+  confirm voltage/polarity and LED-driver response, pulse counts/widths/LOW gaps,
+  independent delays, and positive/negative pump offsets. Leave the P2 valve
+  connection unused when testing DIO mirroring. Check startup/Stop/reset/power-on
+  transients, DIO remaining LOW after cleanup, DO3 alignment, real camera rates,
+  and uninterrupted full-rate Piezo recording. Compare measurements with the
+  host-command logs without treating those logs as physical edge measurements.
 - Confirm no process other than this application or SpinView holds the cameras,
   and close SpinView before recording.
