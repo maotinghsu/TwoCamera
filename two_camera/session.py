@@ -67,11 +67,22 @@ class RecordingSession:
         return self.folder / "P0Pulses.csv"
 
     def optical_pulses_path(self, channel: str) -> pathlib.Path:
-        names = {"p2_do": "P2DOPulses.csv", "p2_dio": "P2DIOPulses.csv"}
+        names = {
+            "p2_do": "P2DOPulses.csv",
+            "p2_dio": "P2DIOPulses.csv",
+            "led0": "LED0Pulses.csv",
+            "led1": "LED1Pulses.csv",
+        }
         return self.folder / names[channel]
 
     def trials_path(self) -> pathlib.Path:
         return self.folder / "Trials.csv"
+
+    def task_events_path(self) -> pathlib.Path:
+        return self.folder / "TaskEvents.csv"
+
+    def custom_task_path(self) -> pathlib.Path:
+        return self.folder / "custom_task.json"
 
     def sound_playback_path(self) -> pathlib.Path:
         return self.folder / "SoundPlayback.csv"

@@ -1,0 +1,2244 @@
+"""PySide6 Taskdesigner startup prompt, visual flow timeline, and task editor."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import html
+import pathlib
+import uuid
+from typing import Any
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from .settings import (
+    LED_MAX_VOLTAGE_V,
+    LED_MIN_VOLTAGE_V,
+    PROGRAM_LABELS,
+    RecorderSettings,
+    led_voltage_to_current_ma,
+)
+from .taskdesigner import (
+    ALL_REGISTERABLE_PORTS,
+    CUSTOM_PROGRAM_PREFIX,
+    DO3_MODE_MARKERS,
+    DO3_TASK_MODES,
+    HARP_PORT_SPECIFICATIONS,
+    LED_OUTPUT_CHANNELS,
+    OPTICAL_OUTPUT_CHANNELS,
+    OVERRIDE_PARAMETERS,
+    PORT_SECTION_GROUPS,
+    REWARD_OUTPUT_CHANNELS,
+    STEP_KINDS,
+    TASK_OUTPUT_CHANNELS,
+    TRIAL_ORDERS,
+    TRIAL_ROLE_LABELS,
+    TRIAL_ROLES,
+    CustomTaskDefinition,
+    TaskStep,
+    TaskTrialType,
+    _slugify_id,
+    allowed_channels_for_kind,
+    allowed_step_kinds_for_ports,
+    describe_task_port_mapping,
+    load_task_file,
+    save_task_file,
+    scaffold_task_from_registered_ports,
+    scan_connected_harp_boards,
+    template_from_program,
+)
+
+STEP_COLORS = {
+    "Wait": "#4f6d7a",
+    "Play sound": "#2a9d8f",
+    "Await response": "#d97706",
+    "Branch": "#7c3aed",
+    "Reward": "#16a34a",
+    "TTL pulse": "#2563eb",
+    "Optical train": "#0891b2",
+    "Marker": "#64748b",
+    "Repeat": "#dc2626",
+}
+
+
+class StartupPromptDialog(QtWidgets.QDialog):
+    """Startup chooser asking whether to launch Taskdesigner before recording."""
+
+    def __init__(self, *, task_count: int = 0, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.choice = "cancel"
+        self.setWindowTitle("TwoCamera Startup")
+        self.setModal(True)
+        self.resize(470, 210)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.setContentsMargins(18, 18, 18, 16)
+
+        title = QtWidgets.QLabel("Start with Taskdesigner?")
+        font = title.font()
+        font.setPointSize(font.pointSize() + 3)
+        font.setBold(True)
+        title.setFont(font)
+        layout.addWidget(title)
+
+        count_note = (
+            f" ({task_count} custom task{'s' if task_count != 1 else ''} saved)"
+            if task_count > 0
+            else ""
+        )
+        body = QtWidgets.QLabel(
+            "Would you like to open Taskdesigner to build, load, or edit a task "
+            f"before entering the main recording window?{count_note}"
+        )
+        body.setWordWrap(True)
+        layout.addWidget(body)
+        layout.addStretch(1)
+
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.setSpacing(8)
+        self.open_taskdesigner_button = QtWidgets.QPushButton("Open Taskdesigner…")
+        self.open_taskdesigner_button.setDefault(True)
+        self.open_recorder_button = QtWidgets.QPushButton("Go to Recording Window")
+        self.cancel_button = QtWidgets.QPushButton("Cancel")
+
+        self.open_taskdesigner_button.clicked.connect(lambda: self._choose("taskdesigner"))
+        self.open_recorder_button.clicked.connect(lambda: self._choose("recorder"))
+        self.cancel_button.clicked.connect(self.reject)
+
+        buttons.addStretch(1)
+        buttons.addWidget(self.cancel_button)
+        buttons.addWidget(self.open_recorder_button)
+        buttons.addWidget(self.open_taskdesigner_button)
+        layout.addLayout(buttons)
+
+    def _choose(self, choice: str) -> None:
+        self.choice = choice
+        self.accept()
+
+
+def prompt_taskdesigner_on_startup(
+    parent: QtWidgets.QWidget | None = None,
+    *,
+    task_count: int = 0,
+) -> str:
+    """Prompt the user on startup; return 'taskdesigner', 'recorder', or 'cancel'."""
+    dialog = StartupPromptDialog(task_count=task_count, parent=parent)
+    if dialog.exec() == QtWidgets.QDialog.Accepted:
+        return dialog.choice
+    return "cancel"
+
+
+class TimelineWidget(QtWidgets.QWidget):
+    """Visual horizontal block diagram of TaskStep blocks and branch/repeat arcs."""
+
+    step_selected = QtCore.Signal(int)
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._steps: tuple[TaskStep, ...] = ()
+        self._selected = -1
+        self._rects: list[QtCore.QRectF] = []
+        self.setMinimumHeight(136)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+
+    def set_steps(self, steps: tuple[TaskStep, ...] | list[TaskStep], selected: int = -1) -> None:
+        self._steps = tuple(steps)
+        self._selected = selected
+        width = max(560, 28 + len(self._steps) * 172)
+        self.setMinimumWidth(width)
+        self.updateGeometry()
+        self.update()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
+        pos = event.position()
+        for idx, rect in enumerate(self._rects):
+            if rect.contains(pos):
+                self._selected = idx
+                self.step_selected.emit(idx)
+                self.update()
+                return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, _event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QtGui.QColor("#0f172a"))
+        self._rects = []
+
+        if not self._steps:
+            painter.setPen(QtGui.QColor("#94a3b8"))
+            painter.drawText(self.rect(), QtCore.Qt.AlignCenter, "No steps yet — add steps below")
+            return
+
+        positions = {step.id: idx for idx, step in enumerate(self._steps)}
+        x = 16.0
+        y = 22.0
+        w = 152.0
+        h = 54.0
+        gap = 18.0
+
+        for idx, step in enumerate(self._steps):
+            rect = QtCore.QRectF(x, y, w, h)
+            self._rects.append(rect)
+            color = QtGui.QColor(STEP_COLORS.get(step.kind, "#475569"))
+            painter.setBrush(color)
+            pen_color = QtGui.QColor("#fbbf24") if idx == self._selected else QtGui.QColor("#e2e8f0")
+            pen_width = 2.5 if idx == self._selected else 1.0
+            painter.setPen(QtGui.QPen(pen_color, pen_width))
+            painter.drawRoundedRect(rect, 8, 8)
+
+            painter.setPen(QtGui.QColor("#ffffff"))
+            font = painter.font()
+            font.setBold(True)
+            font.setPointSize(max(8, font.pointSize()))
+            painter.setFont(font)
+            title = step.name or step.kind
+            painter.drawText(
+                rect.adjusted(6, 5, -6, -24),
+                QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter | QtCore.Qt.TextSingleLine,
+                f"{idx + 1}. {title}",
+            )
+
+            font.setBold(False)
+            font.setPointSize(max(7, font.pointSize() - 1))
+            painter.setFont(font)
+            painter.setPen(QtGui.QColor("#e2e8f0"))
+            painter.drawText(
+                rect.adjusted(6, 26, -6, -4),
+                QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter | QtCore.Qt.TextSingleLine,
+                self._step_subtitle(step),
+            )
+
+            if idx < len(self._steps) - 1:
+                painter.setPen(QtGui.QPen(QtGui.QColor("#64748b"), 1.6))
+                y_mid = y + h / 2
+                painter.drawLine(QtCore.QPointF(x + w, y_mid), QtCore.QPointF(x + w + gap, y_mid))
+            x += w + gap
+
+        self._draw_jumps(painter, positions, y + h)
+
+    def _step_subtitle(self, step: TaskStep) -> str:
+        if step.kind == "Wait":
+            base = (
+                f"Wait {step.duration_ms:g}..{step.maximum_ms:g} ms"
+                if step.randomize
+                else f"Wait {step.duration_ms:g} ms"
+            )
+            return f"{base} +ext" if step.prolong_on_lick else base
+        if step.kind == "Play sound":
+            return f"Sound slot {step.sound_slot}"
+        if step.kind == "Await response":
+            return f"Piezo {step.duration_ms:g} ms"
+        if step.kind == "Reward":
+            return f"{step.output} {step.duration_ms:g} ms"
+        if step.kind == "TTL pulse":
+            v_note = f" @ {step.voltage_v:g}V" if step.output in LED_OUTPUT_CHANNELS else ""
+            d_note = f" +{step.delay_ms:g}ms" if step.delay_ms > 0 else ""
+            return f"{step.output} x{step.pulse_count}{v_note}{d_note}"
+        if step.kind == "Optical train":
+            v_note = f" @ {step.voltage_v:g}V" if step.output in LED_OUTPUT_CHANNELS else ""
+            d_note = f" +{step.delay_ms:g}ms" if step.delay_ms > 0 else ""
+            return f"{step.output} {step.frequency_hz:g}Hz {step.duty_cycle_pct:g}% x{step.pulse_count}{v_note}{d_note}"
+        if step.kind == "Repeat":
+            return f"Loop x{step.repeat_count}"
+        return step.kind
+
+    def _draw_jumps(
+        self,
+        painter: QtGui.QPainter,
+        positions: dict[str, int],
+        bottom_y: float,
+    ) -> None:
+        arcs: list[tuple[int, int, QtGui.QColor, str]] = []
+        for idx, step in enumerate(self._steps):
+            if step.kind == "Branch":
+                if step.true_target in positions:
+                    arcs.append((idx, positions[step.true_target], QtGui.QColor("#22c55e"), "hit"))
+                if step.false_target in positions:
+                    arcs.append((idx, positions[step.false_target], QtGui.QColor("#f59e0b"), "miss"))
+            elif step.kind == "Repeat" and step.repeat_target in positions:
+                arcs.append((idx, positions[step.repeat_target], QtGui.QColor("#f87171"), f"x{step.repeat_count}"))
+
+        for row, (src_idx, dst_idx, color, label) in enumerate(arcs):
+            if src_idx >= len(self._rects) or dst_idx >= len(self._rects):
+                continue
+            sx = self._rects[src_idx].center().x()
+            dx = self._rects[dst_idx].center().x()
+            arc_y = bottom_y + 14 + (row % 3) * 14
+            painter.setPen(QtGui.QPen(color, 1.5))
+            path = QtGui.QPainterPath()
+            path.moveTo(sx, bottom_y)
+            path.lineTo(sx, arc_y)
+            path.lineTo(dx, arc_y)
+            path.lineTo(dx, bottom_y + 3)
+            painter.drawPath(path)
+            painter.drawText(
+                QtCore.QPointF((sx + dx) / 2 - 10, arc_y - 2),
+                label,
+            )
+
+
+class _PortCardButton(QtWidgets.QPushButton):
+    """Checkable port card with word-wrapped label so grids stay compact."""
+
+    def __init__(self, text: str = "", parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__("", parent)
+        self._plain_text = text
+        self._label = QtWidgets.QLabel(self)
+        self._label.setWordWrap(True)
+        self._label.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        self._label.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self._label.setTextInteractionFlags(QtCore.Qt.NoTextInteraction)
+        self._label.setStyleSheet("background: transparent; border: none;")
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.addWidget(self._label)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding,
+            QtWidgets.QSizePolicy.MinimumExpanding,
+        )
+        self.setMinimumWidth(130)
+        self.setMinimumHeight(94)
+        self.setText(text)
+
+    def text(self) -> str:
+        return self._plain_text
+
+    def setText(self, text: str) -> None:
+        self._plain_text = text
+        lines = text.split("\n")
+        if lines and lines[0]:
+            first = html.escape(lines[0])
+            rest = "<br/>".join(html.escape(line) for line in lines[1:])
+            formatted = f"<b>{first}</b>" + (f"<br/>{rest}" if rest else "")
+        else:
+            formatted = html.escape(text)
+        self._label.setText(formatted)
+
+    def sizeHint(self) -> QtCore.QSize:
+        return QtCore.QSize(200, 96)
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        return QtCore.QSize(130, 88)
+
+
+class TaskdesignerDialog(QtWidgets.QDialog):
+    """Taskdesigner dialog embedded inside TwoCamera for custom task authoring."""
+
+    def __init__(
+        self,
+        settings: RecorderSettings,
+        *,
+        initial_program: str | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("TwoCamera Taskdesigner")
+        self.resize(1160, 820)
+        self.setMinimumSize(780, 520)
+
+        self._base_settings = settings
+        self._tasks: dict[str, CustomTaskDefinition] = dict(settings.custom_tasks)
+        self._selected_task_id: str = ""
+        self._selected_step_idx: int = 0
+        self._selected_type_idx: int = 0
+        self._editing_scope: str = "__default__"
+        self._discovered_boards: list[dict[str, Any]] = []
+        self._camera_ports_touched = False
+        self._port_cards: dict[str, QtWidgets.QPushButton] = {}
+        self._undo_stack: list[CustomTaskDefinition] = []
+        self._redo_stack: list[CustomTaskDefinition] = []
+        self._syncing = False
+        self.selected_program_key: str | None = None
+        self._saved_requested = False
+
+        if initial_program and initial_program.startswith(CUSTOM_PROGRAM_PREFIX):
+            cid = initial_program[len(CUSTOM_PROGRAM_PREFIX) :]
+            if cid in self._tasks:
+                self._selected_task_id = cid
+        if not self._selected_task_id and settings.is_custom_task and settings.active_custom_task is not None:
+            self._selected_task_id = settings.active_custom_task.id
+        if not self._selected_task_id and self._tasks:
+            self._selected_task_id = next(iter(self._tasks))
+        if not self._selected_task_id:
+            if initial_program and not initial_program.startswith(CUSTOM_PROGRAM_PREFIX):
+                starter = template_from_program(initial_program, settings)
+            else:
+                starter = CustomTaskDefinition.starter()
+            self._tasks[starter.id] = starter
+            self._selected_task_id = starter.id
+
+        active = self._tasks[self._selected_task_id]
+        if active.trial_types and active.trial_types[0].steps:
+            self._editing_scope = "cond:0"
+
+        self._build_ui()
+        self._load_active_into_ui()
+
+    def _unique_id(self, preferred: str) -> str:
+        base = _slugify_id(preferred)
+        candidate = base
+        suffix = 2
+        while candidate in self._tasks:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        return candidate
+
+    def current_task(self) -> CustomTaskDefinition:
+        return self._tasks[self._selected_task_id]
+
+    def updated_settings(self, *, select_current: bool = True) -> RecorderSettings:
+        """Return RecorderSettings updated with edited custom tasks, cameras, and COM ports."""
+        program = self.current_task().program_key if select_current else self._base_settings.program
+        if not select_current and self._base_settings.is_custom_task:
+            if self._base_settings.program[len(CUSTOM_PROGRAM_PREFIX) :] not in self._tasks:
+                program = next(iter(PROGRAM_LABELS))
+        behavior_port = self._behavior_port_edit.text().strip() or self._base_settings.behavior_port
+        sound_port = self._sound_port_edit.text().strip() or self._base_settings.sound_port
+        cameras = self._base_settings.cameras
+        if self._camera_ports_touched:
+            registered = set(self.current_task().registered_ports or ())
+            cameras = tuple(
+                dataclasses.replace(
+                    cam,
+                    enabled=(
+                        ("DO0" if idx == 0 else "DO1") in registered
+                        if idx in (0, 1)
+                        else cam.enabled
+                    ),
+                )
+                for idx, cam in enumerate(cameras)
+            )
+        return dataclasses.replace(
+            self._base_settings,
+            program=program,
+            behavior_port=behavior_port,
+            sound_port=sound_port,
+            cameras=cameras,
+            custom_tasks=dict(self._tasks),
+        )
+
+    def _build_ui(self) -> None:
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
+
+        # Toolbar row
+        toolbar = QtWidgets.QHBoxLayout()
+        toolbar.setSpacing(4)
+        toolbar.addWidget(QtWidgets.QLabel("Task:"))
+        self._task_combo = QtWidgets.QComboBox()
+        self._task_combo.setMinimumWidth(100)
+        self._task_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self._task_combo.setMinimumContentsLength(10)
+        self._task_combo.currentIndexChanged.connect(self._on_task_selected)
+        toolbar.addWidget(self._task_combo, 1)
+
+        self._new_btn = QtWidgets.QPushButton("New")
+        self._new_btn.clicked.connect(self._new_task)
+        toolbar.addWidget(self._new_btn)
+
+        self._dup_btn = QtWidgets.QPushButton("Duplicate")
+        self._dup_btn.clicked.connect(self._duplicate_task)
+        toolbar.addWidget(self._dup_btn)
+
+        self._del_btn = QtWidgets.QPushButton("Delete")
+        self._del_btn.clicked.connect(self._delete_task)
+        toolbar.addWidget(self._del_btn)
+
+        toolbar.addSpacing(4)
+        self._template_btn = QtWidgets.QToolButton()
+        self._template_btn.setText("Templates…")
+        self._template_btn.setToolTip("Load Starter or TwoCamera Program Template")
+        self._template_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        template_menu = QtWidgets.QMenu(self._template_btn)
+        starter_action = template_menu.addAction("Starter (Sound -> Response -> Reward)")
+        starter_action.triggered.connect(lambda: self.load_template("starter"))
+        template_menu.addSeparator()
+        for key, label in PROGRAM_LABELS.items():
+            act = template_menu.addAction(label)
+            act.triggered.connect(lambda _checked=False, k=key: self.load_template(k))
+        self._template_btn.setMenu(template_menu)
+        toolbar.addWidget(self._template_btn)
+
+        self._import_btn = QtWidgets.QPushButton("Import JSON…")
+        self._import_btn.clicked.connect(self._prompt_import)
+        toolbar.addWidget(self._import_btn)
+
+        self._export_btn = QtWidgets.QPushButton("Export JSON…")
+        self._export_btn.clicked.connect(self._prompt_export)
+        toolbar.addWidget(self._export_btn)
+
+        self._port_map_btn = QtWidgets.QPushButton("Harp Ports…")
+        self._port_map_btn.setToolTip("Jump to Step 1: Register Harp Ports & Board Map")
+        self._port_map_btn.clicked.connect(lambda: self._main_tabs.setCurrentIndex(0))
+        toolbar.addWidget(self._port_map_btn)
+
+        toolbar.addStretch(1)
+        self._undo_btn = QtWidgets.QPushButton("Undo")
+        self._undo_btn.clicked.connect(self.undo)
+        self._redo_btn = QtWidgets.QPushButton("Redo")
+        self._redo_btn.clicked.connect(self.redo)
+        toolbar.addWidget(self._undo_btn)
+        toolbar.addWidget(self._redo_btn)
+        outer.addLayout(toolbar)
+
+        self._main_tabs = QtWidgets.QTabWidget()
+        outer.addWidget(self._main_tabs, 1)
+
+        # Tab 1 widget: Scrollable main task workspace ("2. Design Experiment Protocol")
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        workspace = QtWidgets.QWidget()
+        ws_layout = QtWidgets.QVBoxLayout(workspace)
+        ws_layout.setContentsMargins(4, 4, 4, 4)
+        ws_layout.setSpacing(8)
+        scroll.setWidget(workspace)
+
+        reg_bar = QtWidgets.QFrame()
+        reg_bar.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        reg_bar.setStyleSheet(
+            "QFrame { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; }"
+        )
+        reg_bar_layout = QtWidgets.QHBoxLayout(reg_bar)
+        reg_bar_layout.setContentsMargins(10, 6, 10, 6)
+        reg_bar_layout.setSpacing(8)
+        self._back_to_ports_btn = QtWidgets.QPushButton("← Step 1: Register Ports")
+        self._back_to_ports_btn.clicked.connect(lambda: self._main_tabs.setCurrentIndex(0))
+        self._step2_ports_label = QtWidgets.QLabel("Step 2 — Enabled Ports:")
+        self._step2_ports_label.setWordWrap(True)
+        self._step2_ports_label.setStyleSheet("border: none; font-weight: 600; color: #0f172a;")
+        self._scaffold_from_ports_btn = QtWidgets.QPushButton(
+            "Build Starter Flow from Registered Ports"
+        )
+        self._scaffold_from_ports_btn.clicked.connect(self._scaffold_from_registered_ports)
+        reg_bar_layout.addWidget(self._back_to_ports_btn)
+        reg_bar_layout.addWidget(self._step2_ports_label, 1)
+        reg_bar_layout.addWidget(self._scaffold_from_ports_btn)
+        ws_layout.addWidget(reg_bar)
+
+        # Top split: Task settings + Step flow / editor
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        ws_layout.addWidget(splitter, 1)
+
+        # Left column: Task & hardware defaults
+        left_panel = QtWidgets.QWidget()
+        left_layout = QtWidgets.QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 4, 0)
+        task_box = QtWidgets.QGroupBox("Task && Hardware Settings")
+        task_form = QtWidgets.QFormLayout(task_box)
+        task_form.setFieldGrowthPolicy(QtWidgets.QFormLayout.ExpandingFieldsGrow)
+
+        self._name_edit = QtWidgets.QLineEdit()
+        self._id_label = QtWidgets.QLabel()
+        self._trials_spin = QtWidgets.QSpinBox()
+        self._trials_spin.setRange(1, 10000)
+        self._seed_spin = QtWidgets.QSpinBox()
+        self._seed_spin.setRange(0, 2147483647)
+        self._random_seed_check = QtWidgets.QCheckBox("New random seed each session")
+        self._initial_delay_spin = QtWidgets.QDoubleSpinBox()
+        self._initial_delay_spin.setRange(0.0, 3600.0)
+        self._initial_delay_spin.setDecimals(2)
+        self._initial_delay_spin.setSuffix(" s")
+        self._post_trial_spin = QtWidgets.QDoubleSpinBox()
+        self._post_trial_spin.setRange(0.0, 3600.0)
+        self._post_trial_spin.setDecimals(2)
+        self._post_trial_spin.setSuffix(" s")
+        self._trial_order_combo = QtWidgets.QComboBox()
+        for order in TRIAL_ORDERS:
+            self._trial_order_combo.addItem(order)
+
+        self._do3_enabled_check = QtWidgets.QCheckBox("Enable DO3 recording sync/markers")
+        self._do3_mode_combo = QtWidgets.QComboBox()
+        for mode_key, mode_label in DO3_TASK_MODES.items():
+            self._do3_mode_combo.addItem(mode_label, mode_key)
+        self._do3_width_spin = QtWidgets.QSpinBox()
+        self._do3_width_spin.setRange(1, 5000)
+        self._do3_width_spin.setSuffix(" ms")
+        self._do3_interval_spin = QtWidgets.QDoubleSpinBox()
+        self._do3_interval_spin.setRange(0.05, 3600.0)
+        self._do3_interval_spin.setDecimals(2)
+        self._do3_interval_spin.setSuffix(" s")
+
+        self._lick_thresh_spin = QtWidgets.QDoubleSpinBox()
+        self._lick_thresh_spin.setRange(0.001, 5.0)
+        self._lick_thresh_spin.setDecimals(3)
+        self._lick_thresh_spin.setSingleStep(0.01)
+        self._lick_thresh_spin.setSuffix(" V")
+        self._lick_debounce_spin = QtWidgets.QDoubleSpinBox()
+        self._lick_debounce_spin.setRange(0.0, 5000.0)
+        self._lick_debounce_spin.setDecimals(1)
+        self._lick_debounce_spin.setSuffix(" ms")
+        self._sound_atten_spin = QtWidgets.QDoubleSpinBox()
+        self._sound_atten_spin.setRange(0.0, 100.0)
+        self._sound_atten_spin.setDecimals(1)
+        self._sound_atten_spin.setSuffix(" dB")
+        self._one_reward_check = QtWidgets.QCheckBox("Max 1 automatic reward per trial")
+        self._notes_edit = QtWidgets.QLineEdit()
+
+        task_form.addRow("Task name", self._name_edit)
+        task_form.addRow("Program ID", self._id_label)
+        task_form.addRow("Trials", self._trials_spin)
+        task_form.addRow("Random seed", self._seed_spin)
+        task_form.addRow(self._random_seed_check)
+        task_form.addRow("Initial delay", self._initial_delay_spin)
+        task_form.addRow("Post-trial tail", self._post_trial_spin)
+        task_form.addRow("Trial order", self._trial_order_combo)
+        task_form.addRow(self._do3_enabled_check)
+        task_form.addRow("DO3 mode", self._do3_mode_combo)
+        task_form.addRow("DO3 pulse width", self._do3_width_spin)
+        task_form.addRow("DO3 marker interval", self._do3_interval_spin)
+        task_form.addRow("Piezo threshold", self._lick_thresh_spin)
+        task_form.addRow("Piezo debounce", self._lick_debounce_spin)
+        task_form.addRow("Sound attenuation", self._sound_atten_spin)
+        task_form.addRow(self._one_reward_check)
+        task_form.addRow("Notes", self._notes_edit)
+        left_layout.addWidget(task_box)
+        left_layout.addStretch(1)
+        splitter.addWidget(left_panel)
+
+        for widget in (
+            self._name_edit,
+            self._notes_edit,
+        ):
+            widget.editingFinished.connect(self._commit_task_fields)
+        for widget in (
+            self._trials_spin,
+            self._seed_spin,
+            self._initial_delay_spin,
+            self._post_trial_spin,
+            self._do3_width_spin,
+            self._do3_interval_spin,
+            self._lick_thresh_spin,
+            self._lick_debounce_spin,
+            self._sound_atten_spin,
+        ):
+            widget.valueChanged.connect(self._commit_task_fields)
+        self._trial_order_combo.currentIndexChanged.connect(self._commit_task_fields)
+        self._do3_mode_combo.currentIndexChanged.connect(self._commit_task_fields)
+        self._do3_enabled_check.toggled.connect(self._commit_task_fields)
+        self._one_reward_check.toggled.connect(self._commit_task_fields)
+        self._random_seed_check.toggled.connect(self._commit_task_fields)
+
+        # Right column: Flow-scope selector, Timeline, step list, step editor, and trial types
+        right_panel = QtWidgets.QWidget()
+        right_layout = QtWidgets.QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(4, 0, 0, 0)
+        right_layout.setSpacing(8)
+
+        scope_row = QtWidgets.QHBoxLayout()
+        scope_row.setSpacing(6)
+        scope_row.addWidget(QtWidgets.QLabel("Editing step flow for:"))
+        self._flow_scope_combo = QtWidgets.QComboBox()
+        self._flow_scope_combo.currentIndexChanged.connect(self._on_flow_scope_changed)
+        scope_row.addWidget(self._flow_scope_combo, 1)
+        self._copy_steps_btn = QtWidgets.QPushButton("Copy Steps From…")
+        self._copy_steps_btn.clicked.connect(self._copy_steps_from_source)
+        scope_row.addWidget(self._copy_steps_btn)
+        self._reset_cond_steps_btn = QtWidgets.QPushButton("Use Shared Default Steps")
+        self._reset_cond_steps_btn.clicked.connect(self._reset_condition_steps)
+        scope_row.addWidget(self._reset_cond_steps_btn)
+        right_layout.addLayout(scope_row)
+
+        timeline_scroll = QtWidgets.QScrollArea()
+        timeline_scroll.setWidgetResizable(True)
+        timeline_scroll.setFixedHeight(156)
+        self._timeline = TimelineWidget()
+        self._timeline.step_selected.connect(self._select_step_index)
+        timeline_scroll.setWidget(self._timeline)
+        right_layout.addWidget(timeline_scroll)
+
+        # Steps + step editor split
+        step_row = QtWidgets.QHBoxLayout()
+        step_row.setSpacing(8)
+
+        step_list_box = QtWidgets.QGroupBox("Trial Steps")
+        sl_layout = QtWidgets.QVBoxLayout(step_list_box)
+        self._step_list = QtWidgets.QListWidget()
+        self._step_list.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
+        self._step_list.currentRowChanged.connect(self._on_step_row_changed)
+        self._step_list.model().rowsMoved.connect(self._on_steps_reordered)
+        sl_layout.addWidget(self._step_list, 1)
+
+        add_row = QtWidgets.QHBoxLayout()
+        self._add_kind_combo = QtWidgets.QComboBox()
+        for kind in STEP_KINDS:
+            self._add_kind_combo.addItem(kind)
+        self._add_step_btn = QtWidgets.QPushButton("Add Step")
+        self._add_step_btn.clicked.connect(self._add_step)
+        add_row.addWidget(self._add_kind_combo, 1)
+        add_row.addWidget(self._add_step_btn)
+        sl_layout.addLayout(add_row)
+
+        move_row = QtWidgets.QHBoxLayout()
+        self._dup_step_btn = QtWidgets.QPushButton("Duplicate")
+        self._up_step_btn = QtWidgets.QPushButton("Up")
+        self._down_step_btn = QtWidgets.QPushButton("Down")
+        self._rm_step_btn = QtWidgets.QPushButton("Remove")
+        self._dup_step_btn.clicked.connect(self._duplicate_step)
+        self._up_step_btn.clicked.connect(lambda: self._move_step(-1))
+        self._down_step_btn.clicked.connect(lambda: self._move_step(1))
+        self._rm_step_btn.clicked.connect(self._remove_step)
+        for btn in (self._dup_step_btn, self._up_step_btn, self._down_step_btn, self._rm_step_btn):
+            move_row.addWidget(btn)
+        sl_layout.addLayout(move_row)
+        step_row.addWidget(step_list_box, 1)
+
+        # Step property editor
+        self._step_box = QtWidgets.QGroupBox("Selected Step")
+        self._step_form = QtWidgets.QFormLayout(self._step_box)
+        self._step_form.setFieldGrowthPolicy(QtWidgets.QFormLayout.ExpandingFieldsGrow)
+
+        self._step_name_edit = QtWidgets.QLineEdit()
+        self._step_kind_combo = QtWidgets.QComboBox()
+        for kind in STEP_KINDS:
+            self._step_kind_combo.addItem(kind)
+        self._step_output_combo = QtWidgets.QComboBox()
+        for ch in TASK_OUTPUT_CHANNELS:
+            self._step_output_combo.addItem(ch)
+        self._step_voltage_spin = QtWidgets.QDoubleSpinBox()
+        self._step_voltage_spin.setRange(LED_MIN_VOLTAGE_V, LED_MAX_VOLTAGE_V)
+        self._step_voltage_spin.setSingleStep(0.05)
+        self._step_voltage_spin.setDecimals(2)
+        self._step_voltage_spin.setValue(5.0)
+        self._step_voltage_spin.setSuffix(f" V ({led_voltage_to_current_ma(5.0)} mA @ 50 Ω)")
+        self._step_voltage_spin.setToolTip(
+            "Target laser/LED modulation voltage across a 50 Ω shunt resistor between A (+) and K (-): "
+            "0.10–5.00 V (2–100 mA DAC current)."
+        )
+        self._step_delay_spin = QtWidgets.QDoubleSpinBox()
+        self._step_delay_spin.setRange(0.0, 3_600_000.0)
+        self._step_delay_spin.setDecimals(1)
+        self._step_delay_spin.setSuffix(" ms")
+        self._step_delay_spin.setToolTip("Delay before starting the pulse or train.")
+        self._step_freq_spin = QtWidgets.QDoubleSpinBox()
+        self._step_freq_spin.setRange(0.01, 250.0)
+        self._step_freq_spin.setDecimals(2)
+        self._step_freq_spin.setSingleStep(1.0)
+        self._step_freq_spin.setSuffix(" Hz")
+        self._step_freq_spin.setToolTip("Pulse repetition frequency (updates Pulse period).")
+        self._step_duty_spin = QtWidgets.QDoubleSpinBox()
+        self._step_duty_spin.setRange(0.1, 99.9)
+        self._step_duty_spin.setDecimals(1)
+        self._step_duty_spin.setSingleStep(5.0)
+        self._step_duty_spin.setSuffix(" %")
+        self._step_duty_spin.setToolTip("Pulse HIGH percentage per period (updates Duration / width).")
+        self._step_duration_spin = QtWidgets.QDoubleSpinBox()
+        self._step_duration_spin.setRange(0.0, 3_600_000.0)
+        self._step_duration_spin.setDecimals(1)
+        self._step_duration_spin.setSuffix(" ms")
+        self._step_random_check = QtWidgets.QCheckBox("Randomize uniform range")
+        self._step_max_spin = QtWidgets.QDoubleSpinBox()
+        self._step_max_spin.setRange(0.0, 3_600_000.0)
+        self._step_max_spin.setDecimals(1)
+        self._step_max_spin.setSuffix(" ms")
+        self._step_prolong_check = QtWidgets.QCheckBox("Extend wait if mouse licks (ITI / early-lick penalty)")
+        self._step_prolong_min_spin = QtWidgets.QDoubleSpinBox()
+        self._step_prolong_min_spin.setRange(0.0, 3_600_000.0)
+        self._step_prolong_min_spin.setDecimals(1)
+        self._step_prolong_min_spin.setSuffix(" ms")
+        self._step_prolong_max_spin = QtWidgets.QDoubleSpinBox()
+        self._step_prolong_max_spin.setRange(0.0, 3_600_000.0)
+        self._step_prolong_max_spin.setDecimals(1)
+        self._step_prolong_max_spin.setSuffix(" ms")
+        self._step_prolong_win_spin = QtWidgets.QDoubleSpinBox()
+        self._step_prolong_win_spin.setRange(0.0, 3_600_000.0)
+        self._step_prolong_win_spin.setDecimals(1)
+        self._step_prolong_win_spin.setSuffix(" ms")
+        self._step_sound_slot_spin = QtWidgets.QSpinBox()
+        self._step_sound_slot_spin.setRange(0, 31)
+        self._step_sound_id_edit = QtWidgets.QLineEdit()
+        self._step_pulse_count_spin = QtWidgets.QSpinBox()
+        self._step_pulse_count_spin.setRange(1, 100000)
+        self._step_interval_spin = QtWidgets.QDoubleSpinBox()
+        self._step_interval_spin.setRange(1.0, 3_600_000.0)
+        self._step_interval_spin.setDecimals(1)
+        self._step_interval_spin.setSuffix(" ms")
+        self._step_true_combo = QtWidgets.QComboBox()
+        self._step_false_combo = QtWidgets.QComboBox()
+        self._step_repeat_target_combo = QtWidgets.QComboBox()
+        self._step_repeat_count_spin = QtWidgets.QSpinBox()
+        self._step_repeat_count_spin.setRange(2, 10000)
+
+        self._step_form.addRow("Step name", self._step_name_edit)
+        self._step_form.addRow("Kind", self._step_kind_combo)
+        self._step_form.addRow("Channel", self._step_output_combo)
+        self._step_form.addRow("Laser voltage (50 Ω)", self._step_voltage_spin)
+        self._step_form.addRow("Onset delay", self._step_delay_spin)
+        self._step_form.addRow("Frequency", self._step_freq_spin)
+        self._step_form.addRow("Duty cycle", self._step_duty_spin)
+        self._step_form.addRow("Duration / width", self._step_duration_spin)
+        self._step_form.addRow(self._step_random_check)
+        self._step_form.addRow("Maximum duration", self._step_max_spin)
+        self._step_form.addRow(self._step_prolong_check)
+        self._step_form.addRow("Extension min", self._step_prolong_min_spin)
+        self._step_form.addRow("Extension max", self._step_prolong_max_spin)
+        self._step_form.addRow("Cutoff window (0 = all)", self._step_prolong_win_spin)
+        self._step_form.addRow("Sound slot (0-31)", self._step_sound_slot_spin)
+        self._step_form.addRow("Sound label", self._step_sound_id_edit)
+        self._step_form.addRow("Pulse count", self._step_pulse_count_spin)
+        self._step_form.addRow("Pulse period", self._step_interval_spin)
+        self._step_form.addRow("Hit target step", self._step_true_combo)
+        self._step_form.addRow("Miss target step", self._step_false_combo)
+        self._step_form.addRow("Repeat start step", self._step_repeat_target_combo)
+        self._step_form.addRow("Repeat count", self._step_repeat_count_spin)
+        step_row.addWidget(self._step_box, 1)
+        right_layout.addLayout(step_row, 1)
+
+        self._step_name_edit.editingFinished.connect(self._commit_step_fields)
+        self._step_sound_id_edit.editingFinished.connect(self._commit_step_fields)
+        for combo in (
+            self._step_kind_combo,
+            self._step_output_combo,
+            self._step_true_combo,
+            self._step_false_combo,
+            self._step_repeat_target_combo,
+        ):
+            combo.currentIndexChanged.connect(self._commit_step_fields)
+        for spin in (
+            self._step_voltage_spin,
+            self._step_delay_spin,
+            self._step_duration_spin,
+            self._step_max_spin,
+            self._step_prolong_min_spin,
+            self._step_prolong_max_spin,
+            self._step_prolong_win_spin,
+            self._step_sound_slot_spin,
+            self._step_pulse_count_spin,
+            self._step_interval_spin,
+            self._step_repeat_count_spin,
+        ):
+            spin.valueChanged.connect(self._commit_step_fields)
+        self._step_freq_spin.valueChanged.connect(self._on_step_freq_or_duty_changed)
+        self._step_duty_spin.valueChanged.connect(self._on_step_freq_or_duty_changed)
+        self._step_voltage_spin.valueChanged.connect(self._update_step_voltage_suffix)
+        self._step_random_check.toggled.connect(self._commit_step_fields)
+        self._step_prolong_check.toggled.connect(self._commit_step_fields)
+
+        # Trial types / conditions box
+        types_box = QtWidgets.QGroupBox("Trial Types && Parameter Overrides")
+        types_layout = QtWidgets.QHBoxLayout(types_box)
+
+        tt_left = QtWidgets.QVBoxLayout()
+        self._type_list = QtWidgets.QListWidget()
+        self._type_list.setMaximumHeight(110)
+        self._type_list.currentRowChanged.connect(self._on_type_selected)
+        tt_left.addWidget(self._type_list)
+        tt_btns = QtWidgets.QHBoxLayout()
+        self._add_type_btn = QtWidgets.QPushButton("Add Condition")
+        self._rm_type_btn = QtWidgets.QPushButton("Remove")
+        self._edit_cond_steps_btn = QtWidgets.QPushButton("Edit Steps…")
+        self._add_type_btn.clicked.connect(self._add_trial_type)
+        self._rm_type_btn.clicked.connect(self._remove_trial_type)
+        self._edit_cond_steps_btn.clicked.connect(self._edit_selected_condition_steps)
+        tt_btns.addWidget(self._add_type_btn)
+        tt_btns.addWidget(self._rm_type_btn)
+        tt_btns.addWidget(self._edit_cond_steps_btn)
+        tt_left.addLayout(tt_btns)
+        types_layout.addLayout(tt_left, 1)
+
+        tt_right = QtWidgets.QVBoxLayout()
+        tt_meta = QtWidgets.QHBoxLayout()
+        self._type_name_edit = QtWidgets.QLineEdit()
+        self._type_name_edit.setPlaceholderText("Condition name")
+        self._type_weight_spin = QtWidgets.QDoubleSpinBox()
+        self._type_weight_spin.setRange(0.01, 1000.0)
+        self._type_weight_spin.setDecimals(2)
+        self._type_weight_spin.setValue(1.0)
+        self._type_role_combo = QtWidgets.QComboBox()
+        for role_key in TRIAL_ROLES:
+            self._type_role_combo.addItem(TRIAL_ROLE_LABELS[role_key], role_key)
+        tt_meta.addWidget(QtWidgets.QLabel("Name:"))
+        tt_meta.addWidget(self._type_name_edit, 1)
+        tt_meta.addWidget(QtWidgets.QLabel("Weight:"))
+        tt_meta.addWidget(self._type_weight_spin)
+        tt_meta.addWidget(QtWidgets.QLabel("Role:"))
+        tt_meta.addWidget(self._type_role_combo)
+        tt_right.addLayout(tt_meta)
+
+        self._type_name_edit.editingFinished.connect(self._commit_trial_type_fields)
+        self._type_weight_spin.valueChanged.connect(self._commit_trial_type_fields)
+        self._type_role_combo.currentIndexChanged.connect(self._commit_trial_type_fields)
+
+        self._overrides_table = QtWidgets.QTableWidget(0, 3)
+        self._overrides_table.setHorizontalHeaderLabels(["Step", "Parameter", "Value"])
+        self._overrides_table.horizontalHeader().setStretchLastSection(True)
+        self._overrides_table.setMaximumHeight(90)
+        self._overrides_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        tt_right.addWidget(self._overrides_table)
+
+        ov_add_row = QtWidgets.QHBoxLayout()
+        self._ov_step_combo = QtWidgets.QComboBox()
+        self._ov_param_combo = QtWidgets.QComboBox()
+        for param in OVERRIDE_PARAMETERS:
+            self._ov_param_combo.addItem(param)
+        self._ov_value_edit = QtWidgets.QLineEdit()
+        self._ov_value_edit.setPlaceholderText("Override value")
+        self._ov_set_btn = QtWidgets.QPushButton("Set Override")
+        self._ov_clear_btn = QtWidgets.QPushButton("Remove Selected")
+        self._ov_set_btn.clicked.connect(self._set_override)
+        self._ov_clear_btn.clicked.connect(self._remove_selected_override)
+        ov_add_row.addWidget(self._ov_step_combo, 1)
+        ov_add_row.addWidget(self._ov_param_combo)
+        ov_add_row.addWidget(self._ov_value_edit, 1)
+        ov_add_row.addWidget(self._ov_set_btn)
+        ov_add_row.addWidget(self._ov_clear_btn)
+        tt_right.addLayout(ov_add_row)
+        types_layout.addLayout(tt_right, 2)
+        right_layout.addWidget(types_box)
+
+        splitter.addWidget(right_panel)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+
+        # Tab 0: Harp Board & Port Registration Map ("1. Register Harp Ports (Board Map)")
+        map_scroll = QtWidgets.QScrollArea()
+        map_scroll.setWidgetResizable(True)
+        map_page = QtWidgets.QWidget()
+        map_layout = QtWidgets.QVBoxLayout(map_page)
+        map_layout.setContentsMargins(8, 8, 8, 8)
+        map_layout.setSpacing(10)
+
+        assign_box = QtWidgets.QGroupBox("Assigned Harp COM Ports (This Experiment)")
+        assign_row = QtWidgets.QHBoxLayout(assign_box)
+        self._behavior_port_edit = QtWidgets.QLineEdit(self._base_settings.behavior_port)
+        self._behavior_port_edit.setMaximumWidth(120)
+        self._sound_port_edit = QtWidgets.QLineEdit(self._base_settings.sound_port)
+        self._sound_port_edit.setMaximumWidth(120)
+        self._secondary_port_edit = QtWidgets.QLineEdit()
+        self._secondary_port_edit.setMaximumWidth(120)
+        self._secondary_port_edit.setPlaceholderText("(optional)")
+        self._scan_boards_btn = QtWidgets.QPushButton("Scan Connected Harp Boards")
+        self._scan_boards_btn.clicked.connect(lambda: self.scan_harp_boards())
+
+        assign_row.addWidget(QtWidgets.QLabel("Primary Behavior:"))
+        assign_row.addWidget(self._behavior_port_edit)
+        assign_row.addSpacing(8)
+        assign_row.addWidget(QtWidgets.QLabel("Sound Card:"))
+        assign_row.addWidget(self._sound_port_edit)
+        assign_row.addSpacing(8)
+        assign_row.addWidget(QtWidgets.QLabel("Secondary Behavior:"))
+        assign_row.addWidget(self._secondary_port_edit)
+        assign_row.addStretch(1)
+        assign_row.addWidget(self._scan_boards_btn)
+        map_layout.addWidget(assign_box)
+
+        self._behavior_port_edit.editingFinished.connect(self._refresh_port_map_table)
+        self._sound_port_edit.editingFinished.connect(self._refresh_port_map_table)
+        self._secondary_port_edit.editingFinished.connect(self._commit_task_fields)
+
+        visual_box = QtWidgets.QGroupBox(
+            "Step 1: Visual Harp Behavior Board && Sound Card Map (Click Port Cards to Register)"
+        )
+        visual_layout = QtWidgets.QVBoxLayout(visual_box)
+        visual_layout.setSpacing(8)
+
+        self._reg_summary_label = QtWidgets.QLabel("")
+        self._reg_summary_label.setWordWrap(True)
+        self._reg_summary_label.setStyleSheet("font-weight: 600; color: #0f172a;")
+        visual_layout.addWidget(self._reg_summary_label)
+
+        reg_hdr = QtWidgets.QHBoxLayout()
+        reg_hdr.setSpacing(6)
+        self._reg_all_btn = QtWidgets.QPushButton("Register All Ports")
+        self._reg_all_btn.clicked.connect(self._register_all_ports)
+        self._reg_used_btn = QtWidgets.QPushButton("Register Only Used by Task")
+        self._reg_used_btn.clicked.connect(self._register_only_used_ports)
+        self._go_step2_btn = QtWidgets.QPushButton("Next: Design Experiment Protocol →")
+        self._go_step2_btn.setStyleSheet(
+            "QPushButton { background: #0284c7; color: white; font-weight: bold; "
+            "padding: 6px 14px; border-radius: 4px; }"
+            "QPushButton:hover { background: #0369a1; }"
+        )
+        self._go_step2_btn.clicked.connect(lambda: self._main_tabs.setCurrentIndex(1))
+        reg_hdr.addWidget(self._reg_all_btn)
+        reg_hdr.addWidget(self._reg_used_btn)
+        reg_hdr.addStretch(1)
+        reg_hdr.addWidget(self._go_step2_btn)
+        visual_layout.addLayout(reg_hdr)
+
+        board_grid = QtWidgets.QGridLayout()
+        board_grid.setSpacing(8)
+        board_grid.setColumnStretch(0, 1)
+        board_grid.setColumnStretch(1, 1)
+        spec_by_port = {entry["port"]: entry for entry in HARP_PORT_SPECIFICATIONS}
+        self._port_cards.clear()
+        for idx, (section_title, port_keys) in enumerate(PORT_SECTION_GROUPS):
+            sec_box = QtWidgets.QGroupBox(section_title.replace("&", "&&"))
+            sec_layout = QtWidgets.QHBoxLayout(sec_box)
+            sec_layout.setContentsMargins(8, 8, 8, 8)
+            sec_layout.setSpacing(8)
+            for port_key in port_keys:
+                spec = spec_by_port.get(port_key, {})
+                btn = _PortCardButton(port_key)
+                btn.setCheckable(True)
+                btn.setCursor(QtCore.Qt.PointingHandCursor)
+                btn.setProperty("port_key", port_key)
+                btn.setToolTip(
+                    f"{spec.get('hardware_signal', '')} ({spec.get('register_or_mask', '')})\n"
+                    f"{spec.get('notes', '')}"
+                )
+                btn.clicked.connect(
+                    lambda checked=False, pk=port_key: self._toggle_port_registered(pk, checked)
+                )
+                self._port_cards[port_key] = btn
+                sec_layout.addWidget(btn, 1)
+            row = idx // 2
+            col = idx % 2
+            board_grid.addWidget(sec_box, row, col)
+        visual_layout.addLayout(board_grid)
+        map_layout.addWidget(visual_box)
+
+        boards_box = QtWidgets.QGroupBox("Connected COM && Harp Boards (Read-Only Probe)")
+        boards_layout = QtWidgets.QVBoxLayout(boards_box)
+        self._scan_status_label = QtWidgets.QLabel(
+            "Click 'Scan Connected Harp Boards' to probe COM ports (WHO_AM_I, firmware, serial)."
+        )
+        self._scan_status_label.setWordWrap(True)
+        boards_layout.addWidget(self._scan_status_label)
+
+        self._boards_table = QtWidgets.QTableWidget(0, 7)
+        self._boards_table.setHorizontalHeaderLabels(
+            ["COM Port", "Status", "WHO_AM_I", "Board Type", "Firmware", "Serial / USB", "Notes"]
+        )
+        self._boards_table.horizontalHeader().setStretchLastSection(True)
+        self._boards_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self._boards_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self._boards_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self._boards_table.verticalHeader().setVisible(False)
+        self._boards_table.setMinimumHeight(130)
+        self._boards_table.setMaximumHeight(165)
+        boards_layout.addWidget(self._boards_table)
+
+        assign_btns = QtWidgets.QHBoxLayout()
+        self._assign_primary_btn = QtWidgets.QPushButton("Use Selected as Primary Behavior")
+        self._assign_sound_btn = QtWidgets.QPushButton("Use Selected as Sound Card")
+        self._assign_secondary_btn = QtWidgets.QPushButton("Use Selected as Secondary Behavior")
+        self._assign_primary_btn.clicked.connect(lambda: self._assign_selected_board_port("primary"))
+        self._assign_sound_btn.clicked.connect(lambda: self._assign_selected_board_port("sound"))
+        self._assign_secondary_btn.clicked.connect(lambda: self._assign_selected_board_port("secondary"))
+        assign_btns.addWidget(self._assign_primary_btn)
+        assign_btns.addWidget(self._assign_sound_btn)
+        assign_btns.addWidget(self._assign_secondary_btn)
+        assign_btns.addStretch(1)
+        boards_layout.addLayout(assign_btns)
+        map_layout.addWidget(boards_box)
+
+        port_box = QtWidgets.QGroupBox("Harp Behavior Board Port && Pin Function Map (Detailed Reference)")
+        port_layout = QtWidgets.QVBoxLayout(port_box)
+        self._port_map_table = QtWidgets.QTableWidget(0, 7)
+        self._port_map_table.setHorizontalHeaderLabels(
+            [
+                "Port / Pin",
+                "Dir",
+                "Hardware Signal",
+                "Harp Register / Mask",
+                "Standard Experiment Function",
+                "Assigned Board",
+                "Current Task Usage & Status",
+            ]
+        )
+        self._port_map_table.horizontalHeader().setStretchLastSection(True)
+        self._port_map_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self._port_map_table.verticalHeader().setVisible(False)
+        self._port_map_table.setWordWrap(True)
+        self._port_map_table.setMinimumHeight(340)
+        for col, width in ((0, 82), (1, 46), (2, 175), (3, 165), (4, 220), (5, 155)):
+            self._port_map_table.setColumnWidth(col, width)
+        port_layout.addWidget(self._port_map_table, 1)
+        map_layout.addWidget(port_box, 1)
+
+        map_scroll.setWidget(map_page)
+        self._main_tabs.addTab(map_scroll, "1. Register Harp Ports (Board Map)")
+        self._main_tabs.addTab(scroll, "2. Design Experiment Protocol")
+
+        # Validation + bottom actions
+        self._validation_label = QtWidgets.QLabel("")
+        self._validation_label.setWordWrap(True)
+        outer.addWidget(self._validation_label)
+
+        footer = QtWidgets.QHBoxLayout()
+        self._validate_btn = QtWidgets.QPushButton("Validate Task")
+        self._validate_btn.clicked.connect(self._show_validation_summary)
+        self._save_only_btn = QtWidgets.QPushButton("Save to TwoCamera Programs")
+        self._save_only_btn.clicked.connect(self._save_to_programs)
+        self._save_use_btn = QtWidgets.QPushButton("Save && Use in Recorder →")
+        self._save_use_btn.setDefault(True)
+        self._save_use_btn.clicked.connect(self._save_and_use)
+        self._close_btn = QtWidgets.QPushButton("Close")
+        self._close_btn.clicked.connect(self._close_dialog)
+
+        footer.addWidget(self._validate_btn)
+        footer.addStretch(1)
+        footer.addWidget(self._close_btn)
+        footer.addWidget(self._save_only_btn)
+        footer.addWidget(self._save_use_btn)
+        outer.addLayout(footer)
+
+    def _push_undo(self) -> None:
+        self._undo_stack.append(self.current_task())
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._update_undo_redo_buttons()
+
+    def _update_undo_redo_buttons(self) -> None:
+        self._undo_btn.setEnabled(bool(self._undo_stack))
+        self._redo_btn.setEnabled(bool(self._redo_stack))
+
+    def undo(self) -> None:
+        if not self._undo_stack:
+            return
+        self._redo_stack.append(self.current_task())
+        restored = self._undo_stack.pop()
+        self._tasks[self._selected_task_id] = restored
+        self._load_active_into_ui()
+
+    def redo(self) -> None:
+        if not self._redo_stack:
+            return
+        self._undo_stack.append(self.current_task())
+        restored = self._redo_stack.pop()
+        self._tasks[self._selected_task_id] = restored
+        self._load_active_into_ui()
+
+    def _apply_task(self, updated: CustomTaskDefinition, *, record_undo: bool = True) -> None:
+        if record_undo and updated != self.current_task():
+            self._push_undo()
+        self._tasks[updated.id] = updated
+        if updated.id != self._selected_task_id:
+            self._tasks.pop(self._selected_task_id, None)
+            self._selected_task_id = updated.id
+        self._load_active_into_ui()
+
+    def _refresh_task_combo(self) -> None:
+        self._task_combo.blockSignals(True)
+        self._task_combo.clear()
+        for tid, task in self._tasks.items():
+            self._task_combo.addItem(f"{task.name} ({tid})", tid)
+        idx = self._task_combo.findData(self._selected_task_id)
+        if idx >= 0:
+            self._task_combo.setCurrentIndex(idx)
+        self._task_combo.blockSignals(False)
+        self._del_btn.setEnabled(len(self._tasks) > 0)
+
+    def _active_condition_index(self, task: CustomTaskDefinition | None = None) -> int | None:
+        task = task or self.current_task()
+        if self._editing_scope.startswith("cond:"):
+            try:
+                idx = int(self._editing_scope.split(":", 1)[1])
+            except ValueError:
+                return None
+            if 0 <= idx < len(task.trial_types):
+                return idx
+        return None
+
+    def _active_steps(self, task: CustomTaskDefinition | None = None) -> tuple[TaskStep, ...]:
+        task = task or self.current_task()
+        cond_idx = self._active_condition_index(task)
+        if cond_idx is not None:
+            tt = task.trial_types[cond_idx]
+            if tt.steps:
+                return tt.steps
+        return task.steps
+
+    def _replace_active_steps(
+        self,
+        steps: tuple[TaskStep, ...],
+        *,
+        extra_types: tuple[TaskTrialType, ...] | None = None,
+    ) -> CustomTaskDefinition:
+        task = self.current_task()
+        cond_idx = self._active_condition_index(task)
+        if cond_idx is not None:
+            items = list(task.trial_types)
+            items[cond_idx] = dataclasses.replace(items[cond_idx], steps=steps)
+            return dataclasses.replace(task, trial_types=tuple(items))
+        return dataclasses.replace(
+            task,
+            steps=steps,
+            trial_types=extra_types if extra_types is not None else task.trial_types,
+        )
+
+    @staticmethod
+    def _clone_steps_with_new_ids(steps: tuple[TaskStep, ...]) -> tuple[TaskStep, ...]:
+        id_map = {step.id: f"step_{uuid.uuid4().hex[:8]}" for step in steps}
+        cloned = []
+        for step in steps:
+            cloned.append(
+                dataclasses.replace(
+                    step,
+                    id=id_map[step.id],
+                    true_target=id_map.get(step.true_target, step.true_target),
+                    false_target=id_map.get(step.false_target, step.false_target),
+                    repeat_target=id_map.get(step.repeat_target, step.repeat_target),
+                )
+            )
+        return tuple(cloned)
+
+    def _load_active_into_ui(self) -> None:
+        self._syncing = True
+        try:
+            self._refresh_task_combo()
+            task = self.current_task()
+            self._name_edit.setText(task.name)
+            self._id_label.setText(task.program_key)
+            self._trials_spin.setValue(task.trials)
+            self._seed_spin.setValue(task.seed)
+            self._random_seed_check.setChecked(task.randomize_seed)
+            self._seed_spin.setEnabled(not task.randomize_seed)
+            self._initial_delay_spin.setValue(task.initial_delay_s)
+            self._post_trial_spin.setValue(task.post_trial_s)
+            order_idx = self._trial_order_combo.findText(task.trial_order)
+            if order_idx >= 0:
+                self._trial_order_combo.setCurrentIndex(order_idx)
+
+            registered = set(task.registered_ports or ())
+            has_do3 = "DO3" in registered
+            has_adc0 = "ADC0" in registered
+            has_sound = "Sound Card" in registered
+
+            self._do3_enabled_check.setChecked(task.do3_enabled)
+            self._do3_enabled_check.setEnabled(has_do3)
+            mode_idx = self._do3_mode_combo.findData(task.do3_mode)
+            if mode_idx >= 0:
+                self._do3_mode_combo.setCurrentIndex(mode_idx)
+            self._do3_width_spin.setValue(task.do3_pulse_width_ms)
+            self._do3_interval_spin.setValue(task.do3_interval_s)
+            self._do3_mode_combo.setEnabled(has_do3 and task.do3_enabled)
+            self._do3_width_spin.setEnabled(has_do3 and task.do3_enabled)
+            self._do3_interval_spin.setEnabled(
+                has_do3 and task.do3_enabled and task.do3_mode == DO3_MODE_MARKERS
+            )
+
+            self._lick_thresh_spin.setValue(task.lick_threshold_v)
+            self._lick_debounce_spin.setValue(task.lick_debounce_ms)
+            self._lick_thresh_spin.setEnabled(has_adc0)
+            self._lick_debounce_spin.setEnabled(has_adc0)
+            self._sound_atten_spin.setValue(task.sound_attenuation_db)
+            self._sound_atten_spin.setEnabled(has_sound)
+            self._one_reward_check.setChecked(task.one_reward_per_trial)
+            self._notes_edit.setText(task.notes)
+            self._secondary_port_edit.setText(task.secondary_behavior_port)
+
+            allowed_kinds = allowed_step_kinds_for_ports(task.registered_ports)
+            prev_add_kind = self._add_kind_combo.currentText()
+            self._add_kind_combo.clear()
+            for kind in allowed_kinds:
+                self._add_kind_combo.addItem(kind)
+            if prev_add_kind in allowed_kinds:
+                self._add_kind_combo.setCurrentText(prev_add_kind)
+            self._add_step_btn.setEnabled(bool(allowed_kinds))
+
+            self._flow_scope_combo.clear()
+            self._flow_scope_combo.addItem("Shared Default Steps", "__default__")
+            for idx, tt in enumerate(task.trial_types):
+                flow_note = "own flow" if tt.steps else "inherits default"
+                self._flow_scope_combo.addItem(
+                    f"Condition {idx + 1}: {tt.name} ({tt.role}, {flow_note})",
+                    f"cond:{idx}",
+                )
+            scope_idx = self._flow_scope_combo.findData(self._editing_scope)
+            if scope_idx < 0:
+                if task.trial_types and task.trial_types[0].steps:
+                    self._editing_scope = "cond:0"
+                else:
+                    self._editing_scope = "__default__"
+                scope_idx = max(0, self._flow_scope_combo.findData(self._editing_scope))
+            self._flow_scope_combo.setCurrentIndex(scope_idx)
+
+            cond_idx = self._active_condition_index(task)
+            self._reset_cond_steps_btn.setEnabled(
+                cond_idx is not None and bool(task.trial_types[cond_idx].steps)
+            )
+            self._copy_steps_btn.setEnabled(bool(task.trial_types))
+
+            steps = self._active_steps(task)
+            self._step_list.clear()
+            for idx, step in enumerate(steps):
+                self._step_list.addItem(f"{idx + 1}. {step.name} [{step.kind}]")
+            if steps:
+                self._selected_step_idx = max(0, min(self._selected_step_idx, len(steps) - 1))
+                self._step_list.setCurrentRow(self._selected_step_idx)
+            else:
+                self._selected_step_idx = -1
+            self._timeline.set_steps(steps, self._selected_step_idx)
+
+            self._load_selected_step_fields(task)
+            self._load_trial_types(task)
+            self._update_validation_banner(task)
+            self._refresh_port_map_table()
+            self._update_undo_redo_buttons()
+        finally:
+            self._syncing = False
+
+    def _populate_step_target_combos(self, task: CustomTaskDefinition) -> None:
+        steps = self._active_steps(task)
+        for combo in (
+            self._step_true_combo,
+            self._step_false_combo,
+            self._step_repeat_target_combo,
+        ):
+            combo.clear()
+            combo.addItem("(none)", "")
+        for idx, step in enumerate(steps):
+            label = f"{idx + 1}. {step.name} ({step.id})"
+            for combo in (
+                self._step_true_combo,
+                self._step_false_combo,
+                self._step_repeat_target_combo,
+            ):
+                combo.addItem(label, step.id)
+
+    def _load_selected_step_fields(self, task: CustomTaskDefinition) -> None:
+        self._populate_step_target_combos(task)
+        steps = self._active_steps(task)
+        valid = 0 <= self._selected_step_idx < len(steps)
+        self._step_box.setEnabled(valid)
+        self._dup_step_btn.setEnabled(valid)
+        self._rm_step_btn.setEnabled(valid and len(steps) > 1)
+        self._up_step_btn.setEnabled(valid and self._selected_step_idx > 0)
+        self._down_step_btn.setEnabled(valid and self._selected_step_idx < len(steps) - 1)
+        if not valid:
+            return
+
+        step = steps[self._selected_step_idx]
+        self._step_name_edit.setText(step.name)
+        allowed_kinds = list(allowed_step_kinds_for_ports(task.registered_ports))
+        self._step_kind_combo.clear()
+        for kind in allowed_kinds:
+            self._step_kind_combo.addItem(kind)
+        if step.kind not in allowed_kinds:
+            self._step_kind_combo.addItem(step.kind)
+        kind_idx = self._step_kind_combo.findText(step.kind)
+        if kind_idx >= 0:
+            self._step_kind_combo.setCurrentIndex(kind_idx)
+
+        # Populate allowed output channels filtered by step kind and registered ports
+        channels = list(allowed_channels_for_kind(step.kind, task.registered_ports))
+        self._step_output_combo.clear()
+        for ch in channels:
+            self._step_output_combo.addItem(ch)
+        if step.output and step.output not in channels and step.kind in ("Reward", "TTL pulse", "Optical train"):
+            self._step_output_combo.addItem(step.output)
+        out_idx = self._step_output_combo.findText(step.output)
+        self._step_output_combo.setCurrentIndex(out_idx if out_idx >= 0 else 0)
+
+        self._step_voltage_spin.setValue(float(step.voltage_v))
+        self._update_step_voltage_suffix(self._step_voltage_spin.value())
+        b_del = QtCore.QSignalBlocker(self._step_delay_spin)
+        b_freq = QtCore.QSignalBlocker(self._step_freq_spin)
+        b_duty = QtCore.QSignalBlocker(self._step_duty_spin)
+        self._step_delay_spin.setValue(float(step.delay_ms))
+        self._step_freq_spin.setValue(step.frequency_hz)
+        self._step_duty_spin.setValue(step.duty_cycle_pct)
+        del b_del, b_freq, b_duty
+        self._step_duration_spin.setValue(step.duration_ms)
+        self._step_random_check.setChecked(step.randomize)
+        self._step_max_spin.setValue(step.maximum_ms)
+        self._step_prolong_check.setChecked(step.prolong_on_lick)
+        self._step_prolong_min_spin.setValue(step.prolong_min_ms)
+        self._step_prolong_max_spin.setValue(step.prolong_max_ms)
+        self._step_prolong_win_spin.setValue(step.prolong_window_ms)
+        self._step_sound_slot_spin.setValue(max(0, min(31, step.sound_slot)))
+        self._step_sound_id_edit.setText(step.sound_id)
+        self._step_pulse_count_spin.setValue(max(1, step.pulse_count))
+        self._step_interval_spin.setValue(max(1.0, step.interval_ms))
+
+        for combo, val in (
+            (self._step_true_combo, step.true_target),
+            (self._step_false_combo, step.false_target),
+            (self._step_repeat_target_combo, step.repeat_target),
+        ):
+            idx = combo.findData(val)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._step_repeat_count_spin.setValue(max(2, step.repeat_count))
+
+        self._set_step_field_visibility(
+            step.kind,
+            step.randomize,
+            step.prolong_on_lick,
+            output=self._step_output_combo.currentText(),
+        )
+        has_adc0 = "ADC0" in set(task.registered_ports or ())
+        self._step_prolong_check.setEnabled(has_adc0)
+        self._step_prolong_min_spin.setEnabled(has_adc0)
+        self._step_prolong_max_spin.setEnabled(has_adc0)
+        self._step_prolong_win_spin.setEnabled(has_adc0)
+
+    def _update_step_voltage_suffix(self, val: float) -> None:
+        self._step_voltage_spin.setSuffix(f" V ({led_voltage_to_current_ma(val)} mA @ 50 Ω)")
+
+    def _on_step_freq_or_duty_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        freq = max(0.01, float(self._step_freq_spin.value()))
+        duty = min(99.9, max(0.1, float(self._step_duty_spin.value())))
+        interval_ms = max(4.0, round(1000.0 / freq, 1))
+        width_ms = min(max(2.0, interval_ms - 2.0), max(2.0, round(interval_ms * (duty / 100.0), 1)))
+        b1 = QtCore.QSignalBlocker(self._step_interval_spin)
+        b2 = QtCore.QSignalBlocker(self._step_duration_spin)
+        self._step_interval_spin.setValue(interval_ms)
+        self._step_duration_spin.setValue(width_ms)
+        del b1, b2
+        self._commit_step_fields()
+
+    def _set_step_field_visibility(
+        self,
+        kind: str,
+        randomize: bool,
+        prolong: bool = False,
+        *,
+        output: str = "",
+    ) -> None:
+        show_map = {
+            self._step_output_combo: kind in ("Reward", "TTL pulse", "Optical train"),
+            self._step_voltage_spin: (
+                kind in ("TTL pulse", "Optical train") and output in LED_OUTPUT_CHANNELS
+            ),
+            self._step_delay_spin: kind in ("Reward", "TTL pulse", "Optical train"),
+            self._step_freq_spin: kind in ("TTL pulse", "Optical train"),
+            self._step_duty_spin: kind in ("TTL pulse", "Optical train"),
+            self._step_duration_spin: kind in ("Wait", "Play sound", "Await response", "Reward", "TTL pulse", "Optical train"),
+            self._step_random_check: kind == "Wait",
+            self._step_max_spin: kind == "Wait" and randomize,
+            self._step_prolong_check: kind == "Wait",
+            self._step_prolong_min_spin: kind == "Wait" and prolong,
+            self._step_prolong_max_spin: kind == "Wait" and prolong,
+            self._step_prolong_win_spin: kind == "Wait" and prolong,
+            self._step_sound_slot_spin: kind == "Play sound",
+            self._step_sound_id_edit: kind == "Play sound",
+            self._step_pulse_count_spin: kind in ("TTL pulse", "Optical train"),
+            self._step_interval_spin: kind in ("TTL pulse", "Optical train"),
+            self._step_true_combo: kind == "Branch",
+            self._step_false_combo: kind == "Branch",
+            self._step_repeat_target_combo: kind == "Repeat",
+            self._step_repeat_count_spin: kind == "Repeat",
+        }
+        for widget, visible in show_map.items():
+            widget.setVisible(visible)
+            label = self._step_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(visible)
+
+    def _load_trial_types(self, task: CustomTaskDefinition) -> None:
+        self._type_list.clear()
+        for tt in task.trial_types:
+            tag = " · own flow" if tt.steps else ""
+            self._type_list.addItem(f"{tt.name} [{tt.role}] (w={tt.weight:g}{tag})")
+        if task.trial_types:
+            self._selected_type_idx = max(0, min(self._selected_type_idx, len(task.trial_types) - 1))
+            self._type_list.setCurrentRow(self._selected_type_idx)
+        else:
+            self._selected_type_idx = -1
+        self._load_selected_trial_type_fields(task)
+
+    def _load_selected_trial_type_fields(self, task: CustomTaskDefinition) -> None:
+        valid = 0 <= self._selected_type_idx < len(task.trial_types)
+        self._rm_type_btn.setEnabled(valid)
+        self._edit_cond_steps_btn.setEnabled(valid)
+        self._type_name_edit.setEnabled(valid)
+        self._type_weight_spin.setEnabled(valid)
+        self._type_role_combo.setEnabled(valid)
+        self._overrides_table.setEnabled(valid)
+        self._overrides_table.setRowCount(0)
+        self._ov_step_combo.clear()
+        if not valid:
+            self._ov_set_btn.setEnabled(False)
+            self._ov_clear_btn.setEnabled(False)
+            self._type_name_edit.setText("")
+            return
+        tt = task.trial_types[self._selected_type_idx]
+        cond_steps = tt.steps if tt.steps else task.steps
+        for idx, step in enumerate(cond_steps):
+            self._ov_step_combo.addItem(f"{idx + 1}. {step.name} ({step.id})", step.id)
+        self._ov_set_btn.setEnabled(bool(cond_steps))
+        self._ov_clear_btn.setEnabled(True)
+
+        self._type_name_edit.setText(tt.name)
+        self._type_weight_spin.setValue(tt.weight)
+        role_idx = self._type_role_combo.findData(tt.role)
+        self._type_role_combo.setCurrentIndex(role_idx if role_idx >= 0 else 0)
+        step_names = {step.id: step.name for step in cond_steps}
+        for step_id, changes in tt.overrides.items():
+            for param, val in changes.items():
+                row = self._overrides_table.rowCount()
+                self._overrides_table.insertRow(row)
+                step_item = QtWidgets.QTableWidgetItem(step_names.get(step_id, step_id))
+                step_item.setData(QtCore.Qt.UserRole, step_id)
+                param_item = QtWidgets.QTableWidgetItem(param)
+                val_item = QtWidgets.QTableWidgetItem(str(val))
+                self._overrides_table.setItem(row, 0, step_item)
+                self._overrides_table.setItem(row, 1, param_item)
+                self._overrides_table.setItem(row, 2, val_item)
+
+    def _update_validation_banner(self, task: CustomTaskDefinition) -> list[str]:
+        errors = task.validate()
+        if errors:
+            self._validation_label.setText("Validation issues: " + " | ".join(errors))
+            self._validation_label.setStyleSheet("color: #b91c1c; font-weight: bold;")
+        else:
+            active_steps = self._active_steps(task)
+            cond_summary = (
+                f", {len(task.trial_types)} condition(s)" if task.trial_types else ""
+            )
+            self._validation_label.setText(
+                f"Valid task — {len(active_steps)} step(s) shown{cond_summary}, {task.trials} trial(s), "
+                f"channels: {', '.join(str(c) for c in sorted(task.used_channels, key=str)) or 'none'}"
+            )
+            self._validation_label.setStyleSheet("color: #15803d;")
+        return errors
+
+    def _on_task_selected(self) -> None:
+        if self._syncing:
+            return
+        tid = self._task_combo.currentData()
+        if isinstance(tid, str) and tid in self._tasks:
+            self._selected_task_id = tid
+            self._selected_step_idx = 0
+            self._selected_type_idx = 0
+            target_task = self.current_task()
+            self._editing_scope = (
+                "cond:0"
+                if target_task.trial_types and target_task.trial_types[0].steps
+                else "__default__"
+            )
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+            self._load_active_into_ui()
+
+    def _on_flow_scope_changed(self) -> None:
+        if self._syncing:
+            return
+        self._editing_scope = str(self._flow_scope_combo.currentData() or "__default__")
+        self._selected_step_idx = 0
+        self._load_active_into_ui()
+
+    def copy_steps_from(self, source_key: str) -> None:
+        """Clone steps from default or another condition into the currently edited flow."""
+        task = self.current_task()
+        if source_key == "__default__":
+            src_steps = task.steps
+        elif source_key.startswith("cond:"):
+            idx = int(source_key.split(":", 1)[1])
+            src_tt = task.trial_types[idx]
+            src_steps = src_tt.steps if src_tt.steps else task.steps
+        else:
+            return
+        cloned = self._clone_steps_with_new_ids(src_steps)
+        cond_idx = self._active_condition_index(task)
+        if cond_idx is not None:
+            items = list(task.trial_types)
+            items[cond_idx] = dataclasses.replace(items[cond_idx], steps=cloned, overrides={})
+            self._selected_step_idx = 0
+            self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+        else:
+            self._selected_step_idx = 0
+            self._apply_task(dataclasses.replace(task, steps=cloned))
+
+    def _copy_steps_from_source(self) -> None:
+        task = self.current_task()
+        menu = QtWidgets.QMenu(self)
+        if self._active_condition_index(task) is not None:
+            act = menu.addAction("Shared Default Steps")
+            act.triggered.connect(lambda: self.copy_steps_from("__default__"))
+        for idx, tt in enumerate(task.trial_types):
+            if f"cond:{idx}" == self._editing_scope:
+                continue
+            act = menu.addAction(f"Condition {idx + 1}: {tt.name}")
+            act.triggered.connect(lambda _c=False, k=f"cond:{idx}": self.copy_steps_from(k))
+        if menu.isEmpty():
+            return
+        menu.exec(self._copy_steps_btn.mapToGlobal(QtCore.QPoint(0, self._copy_steps_btn.height())))
+
+    def _reset_condition_steps(self) -> None:
+        task = self.current_task()
+        cond_idx = self._active_condition_index(task)
+        if cond_idx is None:
+            return
+        items = list(task.trial_types)
+        items[cond_idx] = dataclasses.replace(items[cond_idx], steps=())
+        self._editing_scope = "__default__"
+        self._selected_step_idx = 0
+        self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+
+    def _edit_selected_condition_steps(self) -> None:
+        task = self.current_task()
+        if not (0 <= self._selected_type_idx < len(task.trial_types)):
+            return
+        idx = self._selected_type_idx
+        tt = task.trial_types[idx]
+        self._editing_scope = f"cond:{idx}"
+        self._selected_step_idx = 0
+        if not tt.steps:
+            items = list(task.trial_types)
+            items[idx] = dataclasses.replace(
+                tt,
+                steps=self._clone_steps_with_new_ids(task.steps),
+            )
+            self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+        else:
+            self._load_active_into_ui()
+
+    def _select_step_index(self, index: int) -> None:
+        steps = self._active_steps()
+        if 0 <= index < len(steps):
+            self._selected_step_idx = index
+            self._syncing = True
+            try:
+                self._step_list.setCurrentRow(index)
+                self._load_selected_step_fields(self.current_task())
+            finally:
+                self._syncing = False
+
+    def _on_step_row_changed(self, row: int) -> None:
+        if self._syncing or row < 0:
+            return
+        self._selected_step_idx = row
+        self._syncing = True
+        try:
+            steps = self._active_steps()
+            self._timeline.set_steps(steps, row)
+            self._load_selected_step_fields(self.current_task())
+        finally:
+            self._syncing = False
+
+    def _on_steps_reordered(self, *_args) -> None:
+        if self._syncing:
+            return
+        steps = self._active_steps()
+        by_label = {f"{idx + 1}. {step.name} [{step.kind}]": step for idx, step in enumerate(steps)}
+        reordered = []
+        for i in range(self._step_list.count()):
+            text = self._step_list.item(i).text()
+            if text in by_label:
+                reordered.append(by_label[text])
+        if len(reordered) == len(steps):
+            self._selected_step_idx = max(0, self._step_list.currentRow())
+            self._apply_task(self._replace_active_steps(tuple(reordered)))
+
+    def _commit_task_fields(self, *_args) -> None:
+        if self._syncing:
+            return
+        task = self.current_task()
+        name = self._name_edit.text().strip() or task.name
+        updated = dataclasses.replace(
+            task,
+            name=name,
+            trials=int(self._trials_spin.value()),
+            seed=int(self._seed_spin.value()),
+            randomize_seed=self._random_seed_check.isChecked(),
+            initial_delay_s=float(self._initial_delay_spin.value()),
+            post_trial_s=float(self._post_trial_spin.value()),
+            trial_order=self._trial_order_combo.currentText(),
+            do3_enabled=self._do3_enabled_check.isChecked(),
+            do3_mode=str(self._do3_mode_combo.currentData() or DO3_MODE_MARKERS),
+            do3_pulse_width_ms=int(self._do3_width_spin.value()),
+            do3_interval_s=float(self._do3_interval_spin.value()),
+            lick_threshold_v=float(self._lick_thresh_spin.value()),
+            lick_debounce_ms=float(self._lick_debounce_spin.value()),
+            sound_attenuation_db=float(self._sound_atten_spin.value()),
+            one_reward_per_trial=self._one_reward_check.isChecked(),
+            secondary_behavior_port=self._secondary_port_edit.text().strip(),
+            notes=self._notes_edit.text(),
+        )
+        self._apply_task(updated)
+
+    def _commit_step_fields(self, *_args) -> None:
+        if self._syncing:
+            return
+        task = self.current_task()
+        active_steps = self._active_steps(task)
+        if not (0 <= self._selected_step_idx < len(active_steps)):
+            return
+        cond_idx = self._active_condition_index(task)
+        # Materialize shared default into condition-owned steps on edit if not yet split
+        working_steps = list(active_steps)
+        old = working_steps[self._selected_step_idx]
+        new_kind = self._step_kind_combo.currentText()
+        output = self._step_output_combo.currentText() or old.output
+        if new_kind != old.kind:
+            allowed_ch = allowed_channels_for_kind(new_kind, task.registered_ports)
+            if allowed_ch:
+                if output not in allowed_ch:
+                    output = allowed_ch[0]
+            elif new_kind == "Reward" and output not in REWARD_OUTPUT_CHANNELS:
+                output = "P0"
+            elif new_kind == "Optical train" and output not in OPTICAL_OUTPUT_CHANNELS:
+                output = "P2 DO"
+            elif new_kind == "TTL pulse" and output not in TASK_OUTPUT_CHANNELS:
+                output = "P1"
+        updated_step = dataclasses.replace(
+            old,
+            name=self._step_name_edit.text().strip() or new_kind,
+            kind=new_kind,
+            output=output,
+            delay_ms=float(self._step_delay_spin.value()),
+            voltage_v=float(self._step_voltage_spin.value()),
+            duration_ms=float(self._step_duration_spin.value()),
+            randomize=self._step_random_check.isChecked(),
+            maximum_ms=float(self._step_max_spin.value()),
+            prolong_on_lick=self._step_prolong_check.isChecked(),
+            prolong_min_ms=float(self._step_prolong_min_spin.value()),
+            prolong_max_ms=float(self._step_prolong_max_spin.value()),
+            prolong_window_ms=float(self._step_prolong_win_spin.value()),
+            sound_slot=int(self._step_sound_slot_spin.value()),
+            sound_id=self._step_sound_id_edit.text().strip() or f"slot_{self._step_sound_slot_spin.value()}",
+            pulse_count=int(self._step_pulse_count_spin.value()),
+            interval_ms=float(self._step_interval_spin.value()),
+            true_target=str(self._step_true_combo.currentData() or ""),
+            false_target=str(self._step_false_combo.currentData() or ""),
+            repeat_target=str(self._step_repeat_target_combo.currentData() or ""),
+            repeat_count=int(self._step_repeat_count_spin.value()),
+        )
+        working_steps[self._selected_step_idx] = updated_step
+        if cond_idx is not None:
+            items = list(task.trial_types)
+            items[cond_idx] = dataclasses.replace(items[cond_idx], steps=tuple(working_steps))
+            self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+        else:
+            self._apply_task(dataclasses.replace(task, steps=tuple(working_steps)))
+
+    def _add_step(self) -> None:
+        task = self.current_task()
+        active_steps = self._active_steps(task)
+        kind = self._add_kind_combo.currentText() or "Wait"
+        allowed_ch = allowed_channels_for_kind(kind, task.registered_ports)
+        if allowed_ch:
+            default_output = allowed_ch[0]
+        else:
+            default_output = "P2 DO" if kind == "Optical train" else ("P1" if kind == "TTL pulse" else "P0")
+        default_duration = 5.0 if kind == "Optical train" else (40.0 if kind == "Reward" else 500.0)
+        new_step = TaskStep(
+            id=f"step_{uuid.uuid4().hex[:8]}",
+            name=kind,
+            kind=kind,
+            output=default_output,
+            duration_ms=default_duration,
+            pulse_count=10 if kind == "Optical train" else 1,
+            interval_ms=50.0 if kind == "Optical train" else 1000.0,
+        )
+        insert_at = self._selected_step_idx + 1 if 0 <= self._selected_step_idx < len(active_steps) else len(active_steps)
+        steps = list(active_steps)
+        steps.insert(insert_at, new_step)
+        self._selected_step_idx = insert_at
+        self._apply_task(self._replace_active_steps(tuple(steps)))
+
+    def _duplicate_step(self) -> None:
+        active_steps = self._active_steps()
+        if not (0 <= self._selected_step_idx < len(active_steps)):
+            return
+        src = active_steps[self._selected_step_idx]
+        clone = dataclasses.replace(src, id=f"step_{uuid.uuid4().hex[:8]}", name=f"{src.name} copy")
+        steps = list(active_steps)
+        steps.insert(self._selected_step_idx + 1, clone)
+        self._selected_step_idx += 1
+        self._apply_task(self._replace_active_steps(tuple(steps)))
+
+    def _move_step(self, delta: int) -> None:
+        active_steps = self._active_steps()
+        idx = self._selected_step_idx
+        dst = idx + delta
+        if not (0 <= idx < len(active_steps) and 0 <= dst < len(active_steps)):
+            return
+        steps = list(active_steps)
+        steps[idx], steps[dst] = steps[dst], steps[idx]
+        self._selected_step_idx = dst
+        self._apply_task(self._replace_active_steps(tuple(steps)))
+
+    def _remove_step(self) -> None:
+        task = self.current_task()
+        active_steps = self._active_steps(task)
+        if len(active_steps) <= 1 or not (0 <= self._selected_step_idx < len(active_steps)):
+            return
+        steps = list(active_steps)
+        removed = steps.pop(self._selected_step_idx)
+        cond_idx = self._active_condition_index(task)
+        self._selected_step_idx = max(0, min(self._selected_step_idx, len(steps) - 1))
+        if cond_idx is not None:
+            items = list(task.trial_types)
+            ov = {k: v for k, v in items[cond_idx].overrides.items() if k != removed.id}
+            items[cond_idx] = dataclasses.replace(items[cond_idx], steps=tuple(steps), overrides=ov)
+            self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+        else:
+            new_types = []
+            for tt in task.trial_types:
+                ov = {k: v for k, v in tt.overrides.items() if k != removed.id}
+                new_types.append(dataclasses.replace(tt, overrides=ov))
+            self._apply_task(self._replace_active_steps(tuple(steps), extra_types=tuple(new_types)))
+
+    def _on_type_selected(self, row: int) -> None:
+        if self._syncing:
+            return
+        self._selected_type_idx = row
+        task = self.current_task()
+        if 0 <= row < len(task.trial_types) and task.trial_types[row].steps:
+            self._editing_scope = f"cond:{row}"
+            self._selected_step_idx = 0
+            self._load_active_into_ui()
+            return
+        self._syncing = True
+        try:
+            self._load_selected_trial_type_fields(task)
+        finally:
+            self._syncing = False
+
+    def _add_trial_type(self) -> None:
+        task = self.current_task()
+        idx = len(task.trial_types) + 1
+        new_tt = TaskTrialType(name=f"Condition {idx}", weight=1.0, role="custom", steps=(), overrides={})
+        self._selected_type_idx = len(task.trial_types)
+        self._apply_task(dataclasses.replace(task, trial_types=task.trial_types + (new_tt,)))
+
+    def _remove_trial_type(self) -> None:
+        task = self.current_task()
+        if not (0 <= self._selected_type_idx < len(task.trial_types)):
+            return
+        items = list(task.trial_types)
+        items.pop(self._selected_type_idx)
+        self._editing_scope = "__default__"
+        self._selected_type_idx = max(0, min(self._selected_type_idx, len(items) - 1)) if items else -1
+        self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+
+    def _commit_trial_type_fields(self, *_args) -> None:
+        if self._syncing:
+            return
+        task = self.current_task()
+        if not (0 <= self._selected_type_idx < len(task.trial_types)):
+            return
+        old = task.trial_types[self._selected_type_idx]
+        updated = dataclasses.replace(
+            old,
+            name=self._type_name_edit.text().strip() or old.name,
+            weight=float(self._type_weight_spin.value()),
+            role=str(self._type_role_combo.currentData() or old.role),
+        )
+        items = list(task.trial_types)
+        items[self._selected_type_idx] = updated
+        self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+
+    def _set_override(self) -> None:
+        task = self.current_task()
+        if not (0 <= self._selected_type_idx < len(task.trial_types)):
+            return
+        step_id = self._ov_step_combo.currentData()
+        param = self._ov_param_combo.currentText()
+        raw_val = self._ov_value_edit.text().strip()
+        if not step_id or not raw_val:
+            return
+        try:
+            if param in ("sound_slot", "pulse_count"):
+                val: Any = int(raw_val)
+            elif param == "prolong_on_lick":
+                val = raw_val.lower() in ("1", "true", "yes", "on")
+            elif param in (
+                "delay_ms",
+                "duration_ms",
+                "maximum_ms",
+                "interval_ms",
+                "frequency_hz",
+                "duty_cycle_pct",
+                "voltage_v",
+                "prolong_min_ms",
+                "prolong_max_ms",
+                "prolong_window_ms",
+            ):
+                val = float(raw_val)
+            else:
+                val = raw_val
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "Invalid Override", f"{param} requires a numeric value.")
+            return
+        tt = task.trial_types[self._selected_type_idx]
+        ov = copy.deepcopy(tt.overrides)
+        ov.setdefault(str(step_id), {})[param] = val
+        items = list(task.trial_types)
+        items[self._selected_type_idx] = dataclasses.replace(tt, overrides=ov)
+        self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+
+    def _remove_selected_override(self) -> None:
+        task = self.current_task()
+        if not (0 <= self._selected_type_idx < len(task.trial_types)):
+            return
+        row = self._overrides_table.currentRow()
+        if row < 0:
+            return
+        step_item = self._overrides_table.item(row, 0)
+        param_item = self._overrides_table.item(row, 1)
+        if step_item is None or param_item is None:
+            return
+        step_id = str(step_item.data(QtCore.Qt.UserRole))
+        param = param_item.text()
+        tt = task.trial_types[self._selected_type_idx]
+        ov = copy.deepcopy(tt.overrides)
+        if step_id in ov:
+            ov[step_id].pop(param, None)
+            if not ov[step_id]:
+                ov.pop(step_id, None)
+        items = list(task.trial_types)
+        items[self._selected_type_idx] = dataclasses.replace(tt, overrides=ov)
+        self._apply_task(dataclasses.replace(task, trial_types=tuple(items)))
+
+    def scan_harp_boards(
+        self,
+        boards: list[dict[str, Any]] | None = None,
+        *,
+        scanner=None,
+    ) -> list[dict[str, Any]]:
+        """Scan COM ports (or accept pre-scanned results) and update the Harp board table."""
+        if boards is None:
+            try:
+                boards = (scanner or scan_connected_harp_boards)()
+            except Exception as exc:
+                self._scan_status_label.setText(f"Scan error: {exc}")
+                return []
+        self._discovered_boards = list(boards)
+        self._boards_table.setRowCount(0)
+        connected_count = 0
+        for board in self._discovered_boards:
+            row = self._boards_table.rowCount()
+            self._boards_table.insertRow(row)
+            status = str(board.get("status", ""))
+            if status == "connected":
+                connected_count += 1
+            who = board.get("who_am_i")
+            serial_txt = " / ".join(
+                part
+                for part in (
+                    str(board.get("board_serial") or ""),
+                    str(board.get("usb_serial") or ""),
+                )
+                if part
+            )
+            notes = str(board.get("error") or board.get("description") or "")
+            if board.get("p2_dio_supported") is False:
+                notes = f"P2 DIO requires FW >= 3.4 | {notes}".strip(" |")
+            elif board.get("p2_dio_supported") is True:
+                notes = f"P2 DO & P2 DIO supported | {notes}".strip(" |")
+            values = [
+                str(board.get("port", "")),
+                status,
+                "" if who is None else str(who),
+                str(board.get("board_name", "")),
+                str(board.get("firmware", "")),
+                serial_txt,
+                notes,
+            ]
+            for col, text in enumerate(values):
+                item = QtWidgets.QTableWidgetItem(text)
+                if col == 1:
+                    if status == "connected":
+                        item.setForeground(QtGui.QColor("#15803d"))
+                    elif status == "busy":
+                        item.setForeground(QtGui.QColor("#b45309"))
+                self._boards_table.setItem(row, col, item)
+        if not self._discovered_boards:
+            self._scan_status_label.setText("No serial/COM ports found on this PC.")
+        else:
+            self._scan_status_label.setText(
+                f"Scanned {len(self._discovered_boards)} COM port(s): "
+                f"{connected_count} Harp board(s) identified."
+            )
+        if self._discovered_boards:
+            self._boards_table.selectRow(0)
+        self._refresh_port_map_table()
+        return list(self._discovered_boards)
+
+    def _assign_selected_board_port(self, role: str) -> None:
+        row = self._boards_table.currentRow()
+        if row < 0:
+            return
+        item = self._boards_table.item(row, 0)
+        if item is None:
+            return
+        port = item.text().strip()
+        if not port:
+            return
+        if role == "primary":
+            self._behavior_port_edit.setText(port)
+            self._refresh_port_map_table()
+        elif role == "sound":
+            self._sound_port_edit.setText(port)
+            self._refresh_port_map_table()
+        elif role == "secondary":
+            self._secondary_port_edit.setText(port)
+            self._commit_task_fields()
+
+    def _toggle_port_registered(self, port_key: str, checked: bool) -> None:
+        if self._syncing:
+            return
+        task = self.current_task()
+        current = set(task.registered_ports or ())
+        if checked:
+            current.add(port_key)
+        else:
+            current.discard(port_key)
+        ordered = tuple(port for port in ALL_REGISTERABLE_PORTS if port in current)
+        if port_key in ("DO0", "DO1"):
+            self._camera_ports_touched = True
+        self._apply_task(dataclasses.replace(task, registered_ports=ordered))
+
+    def _register_all_ports(self) -> None:
+        task = self.current_task()
+        prev_reg = set(task.registered_ports or ())
+        next_reg = tuple(ALL_REGISTERABLE_PORTS)
+        if ("DO0" in prev_reg) != ("DO0" in next_reg) or ("DO1" in prev_reg) != ("DO1" in next_reg):
+            self._camera_ports_touched = True
+        self._apply_task(dataclasses.replace(task, registered_ports=next_reg))
+
+    def _register_only_used_ports(self) -> None:
+        task = self.current_task()
+        prev_reg = set(task.registered_ports or ())
+        req_set = set(task.required_ports())
+        ordered = tuple(port for port in ALL_REGISTERABLE_PORTS if port in req_set)
+        if ("DO0" in prev_reg) != ("DO0" in ordered) or ("DO1" in prev_reg) != ("DO1" in ordered):
+            self._camera_ports_touched = True
+        self._apply_task(dataclasses.replace(task, registered_ports=ordered))
+
+    def _scaffold_from_registered_ports(self) -> None:
+        updated = scaffold_task_from_registered_ports(self.current_task())
+        self._selected_step_idx = 0
+        if updated.trial_types and updated.trial_types[0].steps:
+            self._editing_scope = "cond:0"
+        else:
+            self._editing_scope = "__default__"
+        self._apply_task(updated)
+
+    def _refresh_port_map_table(self) -> None:
+        task = self.current_task()
+        registered_list = list(task.registered_ports or ())
+        preview_settings = dataclasses.replace(
+            self._base_settings,
+            behavior_port=self._behavior_port_edit.text().strip() or self._base_settings.behavior_port,
+            sound_port=self._sound_port_edit.text().strip() or self._base_settings.sound_port,
+        )
+        mapping_rows = describe_task_port_mapping(
+            task,
+            preview_settings,
+            discovered_boards=self._discovered_boards,
+        )
+        self._reg_summary_label.setText(
+            f"Registered ({len(registered_list)}/{len(ALL_REGISTERABLE_PORTS)}): "
+            f"{', '.join(registered_list) if registered_list else '(none)'}"
+        )
+        self._step2_ports_label.setText(
+            f"Step 2 — Enabled Ports: "
+            f"{', '.join(registered_list) if registered_list else '(none — return to Step 1 to register ports)'}"
+        )
+
+        self._port_map_table.setRowCount(0)
+        status_colors = {
+            "Active": "#15803d",
+            "Standby": "#0369a1",
+            "Firmware Warning": "#b91c1c",
+            "Not Registered": "#94a3b8",
+            "Unused": "#64748b",
+        }
+        for entry in mapping_rows:
+            port_key = str(entry["port"])
+            status = str(entry["status"])
+            is_reg = bool(entry.get("registered", port_key in registered_list))
+            card = self._port_cards.get(port_key)
+            if card is not None:
+                card.blockSignals(True)
+                card.setChecked(is_reg)
+                card.blockSignals(False)
+                if status == "Firmware Warning":
+                    badge = "[✓ REGISTERED · FW Warning]" if is_reg else "[FW Warning]"
+                    card.setStyleSheet(
+                        "QPushButton { text-align: left; border-radius: 6px; "
+                        "border: 2px solid #dc2626; background: #fef2f2; }"
+                        "QPushButton QLabel { background: transparent; border: none; "
+                        "color: #991b1b; font-size: 11px; }"
+                    )
+                elif is_reg:
+                    badge = "[✓ REGISTERED]"
+                    card.setStyleSheet(
+                        "QPushButton { text-align: left; border-radius: 6px; "
+                        "border: 2px solid #16a34a; background: #f0fdf4; }"
+                        "QPushButton QLabel { background: transparent; border: none; "
+                        "color: #14532d; font-size: 11px; }"
+                    )
+                else:
+                    badge = "[Click to register]"
+                    card.setStyleSheet(
+                        "QPushButton { text-align: left; border-radius: 6px; "
+                        "border: 1px dashed #cbd5e1; background: #f8fafc; }"
+                        "QPushButton QLabel { background: transparent; border: none; "
+                        "color: #475569; font-size: 11px; }"
+                    )
+                card.setText(
+                    f"{port_key}  ({entry['direction']})   {badge}\n"
+                    f"{entry['standard_role']}\n"
+                    f"{entry['assigned_board']} · {entry['task_usage']}"
+                )
+
+            row = self._port_map_table.rowCount()
+            self._port_map_table.insertRow(row)
+            reg_prefix = "Registered | " if is_reg else "Not Registered | "
+            usage_text = f"[{status}] {reg_prefix}{entry['task_usage']} ({entry['notes']})"
+            values = [
+                entry["port"],
+                entry["direction"],
+                entry["hardware_signal"],
+                entry["register_or_mask"],
+                entry["standard_role"],
+                entry["assigned_board"],
+                usage_text,
+            ]
+            for col, text in enumerate(values):
+                item = QtWidgets.QTableWidgetItem(text)
+                if col == 0:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                elif col == 6:
+                    item.setForeground(QtGui.QColor(status_colors.get(status, "#334155")))
+                self._port_map_table.setItem(row, col, item)
+        self._port_map_table.resizeRowsToContents()
+
+    def _new_task(self) -> None:
+        starter = CustomTaskDefinition.starter()
+        new_id = self._unique_id("custom_task")
+        created = dataclasses.replace(starter, id=new_id, name=f"New Custom Task {len(self._tasks) + 1}")
+        self._tasks[created.id] = created
+        self._selected_task_id = created.id
+        self._editing_scope = "__default__"
+        self._selected_step_idx = 0
+        self._selected_type_idx = 0
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._load_active_into_ui()
+
+    def _duplicate_task(self) -> None:
+        src = self.current_task()
+        new_id = self._unique_id(f"{src.id}_copy")
+        clone = dataclasses.replace(src, id=new_id, name=f"{src.name} (copy)")
+        self._tasks[clone.id] = clone
+        self._selected_task_id = clone.id
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._load_active_into_ui()
+
+    def _delete_task(self) -> None:
+        if self._selected_task_id not in self._tasks:
+            return
+        self._tasks.pop(self._selected_task_id, None)
+        if self._tasks:
+            self._selected_task_id = next(iter(self._tasks))
+        else:
+            starter = CustomTaskDefinition.starter()
+            self._tasks[starter.id] = starter
+            self._selected_task_id = starter.id
+        active = self.current_task()
+        self._editing_scope = "cond:0" if (active.trial_types and active.trial_types[0].steps) else "__default__"
+        self._selected_step_idx = 0
+        self._selected_type_idx = 0
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._load_active_into_ui()
+
+    def load_template(self, program_key: str) -> None:
+        """Load a Starter or TwoCamera program template as a new editable custom task."""
+        tpl = template_from_program(program_key, self._base_settings)
+        new_id = self._unique_id(tpl.id)
+        loaded = dataclasses.replace(tpl, id=new_id)
+        self._tasks[loaded.id] = loaded
+        self._selected_task_id = loaded.id
+        self._editing_scope = "cond:0" if (loaded.trial_types and loaded.trial_types[0].steps) else "__default__"
+        self._selected_step_idx = 0
+        self._selected_type_idx = 0
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._load_active_into_ui()
+
+    def import_task_file(self, path: str | pathlib.Path) -> None:
+        """Import a TwoCamera or Taskdesigner prototype JSON file into saved tasks."""
+        loaded = load_task_file(path)
+        new_id = loaded.id if loaded.id not in self._tasks else self._unique_id(loaded.id)
+        loaded = dataclasses.replace(loaded, id=new_id)
+        self._tasks[loaded.id] = loaded
+        self._selected_task_id = loaded.id
+        self._editing_scope = "cond:0" if (loaded.trial_types and loaded.trial_types[0].steps) else "__default__"
+        self._selected_step_idx = 0
+        self._selected_type_idx = 0
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._load_active_into_ui()
+
+    def export_task_file(self, path: str | pathlib.Path) -> None:
+        save_task_file(path, self.current_task())
+
+    def _prompt_import(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Import Task JSON",
+            str(pathlib.Path.cwd()),
+            "JSON files (*.json);;All files (*.*)",
+        )
+        if not path:
+            return
+        try:
+            self.import_task_file(path)
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Import Failed", str(exc))
+
+    def _prompt_export(self) -> None:
+        suggested = f"{_slugify_id(self.current_task().name)}.json"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Task JSON",
+            suggested,
+            "JSON files (*.json);;All files (*.*)",
+        )
+        if not path:
+            return
+        try:
+            self.export_task_file(path)
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Export Failed", str(exc))
+
+    def _show_validation_summary(self) -> bool:
+        errors = self._update_validation_banner(self.current_task())
+        if errors:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Task Validation Issues",
+                "\n".join(f"• {err}" for err in errors),
+            )
+            return False
+        return True
+
+    def _save_to_programs(self) -> None:
+        if not self._show_validation_summary():
+            return
+        self._saved_requested = True
+        self.selected_program_key = self.current_task().program_key
+        QtWidgets.QMessageBox.information(
+            self,
+            "Saved",
+            f"Saved '{self.current_task().name}' to TwoCamera Programs ({self.selected_program_key}).",
+        )
+
+    def _save_and_use(self) -> None:
+        if not self._show_validation_summary():
+            return
+        self._saved_requested = True
+        self.selected_program_key = self.current_task().program_key
+        self.accept()
+
+    def _close_dialog(self) -> None:
+        if self._saved_requested:
+            self.accept()
+        else:
+            self.reject()
+
+
+__all__ = [
+    "STEP_COLORS",
+    "StartupPromptDialog",
+    "TaskdesignerDialog",
+    "TimelineWidget",
+    "prompt_taskdesigner_on_startup",
+]

@@ -50,8 +50,23 @@ class TaskWire(DeliveryWire):
         self.streaming = True
         self.ending = threading.Event()
         self.reader_fail = False
+        self.led_regs = {73: 10, 74: 10, 75: 30, 76: 30}
+        self.led_voltage_history: list[tuple[int, int]] = []
         self.feeder = threading.Thread(target=self._feed, daemon=True)
         self.feeder.start()
+
+    def write(self, data):
+        frame = bytes(data)
+        if frame[2] in self.led_regs:
+            self.writes.append(frame)
+            if frame[0] == 2:
+                self.led_regs[frame[2]] = frame[5]
+                self.led_voltage_history.append((frame[2], frame[5]))
+            from two_camera.harp import PayloadType, build_harp_message
+
+            self.push(build_harp_message(frame[0], frame[2], PayloadType.U8, self.led_regs[frame[2]]))
+            return len(frame)
+        return super().write(data)
 
     def _feed(self):
         origin = time.perf_counter()

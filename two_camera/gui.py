@@ -19,6 +19,20 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .controller import ControllerState, RecordingController
 from .behavior_gui import BehavioralEditor, BehavioralDashboard
 from .optical_gui import OpticalChannelControls
+from .taskdesigner import (
+    ALL_REGISTERABLE_PORTS,
+    CHANNEL_NAME_TO_ID,
+    CUSTOM_PROGRAM_PREFIX,
+    CustomTaskDefinition,
+    DO3_TASK_MODES,
+    LED_OUTPUT_CHANNELS,
+    OPTICAL_OUTPUT_CHANNELS,
+    REWARD_OUTPUT_CHANNELS,
+    TASK_OUTPUT_CHANNELS,
+    TaskStep,
+    save_task_file,
+)
+from .taskdesigner_gui import TaskdesignerDialog, prompt_taskdesigner_on_startup
 from .settings import (
     CameraSettings,
     RecorderSettings,
@@ -30,7 +44,15 @@ from .settings import (
     PROGRAM_RANDOM_REWARD,
     PROGRAM_GONOGO,
     PROGRAM_AUDITORY,
-    PROGRAM_OPTICAL, P2_DO, P2_DIO, OpticalSettings,
+    PROGRAM_OPTICAL,
+    P2_DO,
+    P2_DIO,
+    LED0,
+    LED1,
+    LED_MAX_VOLTAGE_V,
+    LED_MIN_VOLTAGE_V,
+    OPTICAL_CHANNELS,
+    OpticalSettings,
     PROGRAM_LABELS,
     SOUND_DO3_MARKERS,
     SOUND_DO3_SOUND,
@@ -38,6 +60,7 @@ from .settings import (
     SOUND_TRIAL_ORDERS,
     config_path,
     layout_path,
+    led_voltage_to_current_ma,
     load_settings,
     save_settings,
 )
@@ -198,6 +221,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_piezo_sample_count = -1
         self._last_piezo_render_perf = 0.0
         self._piezo_selected_for_run = self._initial.piezo.enabled
+        self._custom_syncing = False
 
         self._build_ui()
         self._connect_controller()
@@ -262,11 +286,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._alignment_width = self._initial.do2_single_width_s
         self._shown_program = PROGRAM_ALIGNMENT
         self._nonbehavior_piezo = self._initial.piezo.enabled
+        self._custom_tasks: dict[str, CustomTaskDefinition] = dict(self._initial.custom_tasks)
         self._program = QtWidgets.QComboBox()
-        for key, label in PROGRAM_LABELS.items():
-            self._program.addItem(label, key)
+        self._rebuild_program_choices()
         self._program.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self._program.setMinimumContentsLength(20)
+        self._open_taskdesigner_button = QtWidgets.QPushButton("Open Taskdesigner…")
+        self._open_taskdesigner_button.setToolTip(
+            "Open Taskdesigner to build, load, edit, or export custom experimental tasks."
+        )
+        self._open_taskdesigner_button.clicked.connect(self._open_taskdesigner)
         self._camera_mode = QtWidgets.QComboBox()
         self._camera_mode.addItem("Record videos", True)
         self._camera_mode.addItem("Preview only", False)
@@ -338,6 +367,7 @@ class MainWindow(QtWidgets.QMainWindow):
         session_form.addRow("Harp Behavior", self._behavior_port)
         session_form.addRow("Duration", duration_widget)
         session_form.addRow("Program", self._program)
+        session_form.addRow("Taskdesigner", self._open_taskdesigner_button)
         session_form.addRow("Camera mode", self._camera_mode)
         session_form.addRow(self._do2_enabled)
         session_form.addRow("Syringe delay", self._do2_single_delay)
@@ -434,15 +464,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self._optical_box = QtWidgets.QGroupBox("P2 optical protocols — repeat each trial")
         optical_layout = QtWidgets.QVBoxLayout(self._optical_box)
         self._optical_controls = {}
-        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO")):
-            card = OpticalChannelControls(label, getattr(self._initial.optical, channel))
+        for channel, label in (
+            (P2_DO, "P2 DO"),
+            (P2_DIO, "P2 DIO"),
+            (LED0, "LED0 (Laser 0.10–5.00 V)"),
+            (LED1, "LED1 (Laser 0.10–5.00 V)"),
+        ):
+            card = OpticalChannelControls(
+                label,
+                getattr(self._initial.optical, channel),
+                adjustable_voltage=channel in (LED0, LED1),
+            )
             card.test_button.clicked.connect(lambda checked=False, c=channel: self._test_optical_pulse(c))
             self._optical_controls[channel] = card
             optical_layout.addWidget(card)
         optical_note = QtWidgets.QLabel(
-            "P2 DIO requires Harp firmware with the DIO mimic fix. "
-            "Leave the P2 valve and supply-return connection unused when using DIO. "
-            "Connect the LED driver to DO or DIO and GND.")
+            "P2 DIO requires Harp firmware with the DIO mimic fix (leave P2 valve and supply-return unused). "
+            "LED0 and LED1 regulate 2–100 mA constant current: connect a 50 Ω shunt resistor across A (+) and K (-) "
+            "to generate 0.10–5.00 V for analog laser modulation (do not short K to GND).")
         optical_note.setWordWrap(True)
         optical_layout.addWidget(optical_note)
         session_form.addRow(self._optical_box)
@@ -454,6 +493,132 @@ class MainWindow(QtWidgets.QMainWindow):
             session_form.addRow(editor)
             editor.changed.connect(self._update_behavior_threshold)
             editor.protocols_changed.connect(lambda: save_settings(self._collect_settings(), self._settings_path))
+        self._custom_task_box = QtWidgets.QGroupBox("Custom Task (Taskdesigner)")
+        custom_layout = QtWidgets.QVBoxLayout(self._custom_task_box)
+        self._custom_summary = QtWidgets.QLabel("")
+        self._custom_summary.setWordWrap(True)
+        custom_layout.addWidget(self._custom_summary)
+
+        self._custom_task_form = QtWidgets.QFormLayout()
+        self._custom_task_form.setFieldGrowthPolicy(
+            QtWidgets.QFormLayout.AllNonFixedFieldsGrow
+        )
+        self._custom_trials_spin = QtWidgets.QSpinBox()
+        self._custom_trials_spin.setRange(1, 100_000)
+        self._custom_initial_delay_spin = self._seconds_control(0.0, 86_400.0, 0.0)
+        self._custom_initial_delay_spin.setDecimals(2)
+        self._custom_initial_delay_spin.setToolTip(
+            "Delay from camera-triggered recording start before Trial 1 begins. Set to 0 s to start immediately."
+        )
+        self._custom_post_trial_spin = self._seconds_control(0.0, 86_400.0, 5.0)
+        self._custom_post_trial_spin.setDecimals(2)
+        self._custom_do3_check = QtWidgets.QCheckBox("Enable DO3 sync/markers")
+
+        self._custom_step_combo = QtWidgets.QComboBox()
+        self._custom_step_output = QtWidgets.QComboBox()
+        self._custom_step_voltage = QtWidgets.QDoubleSpinBox()
+        self._custom_step_voltage.setRange(LED_MIN_VOLTAGE_V, LED_MAX_VOLTAGE_V)
+        self._custom_step_voltage.setDecimals(2)
+        self._custom_step_voltage.setSingleStep(0.05)
+        self._custom_step_voltage.setValue(5.0)
+        self._update_custom_voltage_suffix(5.0)
+        self._custom_step_voltage.setToolTip(
+            "Target voltage across a 50 Ω shunt resistor between A (+) and K (-): "
+            "0.10–5.00 V (2–100 mA constant-current DAC)."
+        )
+        self._custom_step_delay = QtWidgets.QDoubleSpinBox()
+        self._custom_step_delay.setRange(0.0, 3_600_000.0)
+        self._custom_step_delay.setDecimals(1)
+        self._custom_step_delay.setSuffix(" ms")
+        self._custom_step_freq = QtWidgets.QDoubleSpinBox()
+        self._custom_step_freq.setRange(0.01, 250.0)
+        self._custom_step_freq.setDecimals(2)
+        self._custom_step_freq.setSingleStep(1.0)
+        self._custom_step_freq.setSuffix(" Hz")
+        self._custom_step_freq.setToolTip("Pulse repetition frequency (updates Pulse period).")
+        self._custom_step_duty = QtWidgets.QDoubleSpinBox()
+        self._custom_step_duty.setRange(0.1, 99.9)
+        self._custom_step_duty.setDecimals(1)
+        self._custom_step_duty.setSingleStep(5.0)
+        self._custom_step_duty.setSuffix(" %")
+        self._custom_step_duty.setToolTip("Pulse HIGH percentage per period (updates Duration / width).")
+        self._custom_step_duration = QtWidgets.QDoubleSpinBox()
+        self._custom_step_duration.setRange(0.0, 3_600_000.0)
+        self._custom_step_duration.setDecimals(1)
+        self._custom_step_duration.setSuffix(" ms")
+        self._custom_step_pulse_count = QtWidgets.QSpinBox()
+        self._custom_step_pulse_count.setRange(1, 1_000_000)
+        self._custom_step_interval = QtWidgets.QDoubleSpinBox()
+        self._custom_step_interval.setRange(4.0, 86_400_000.0)
+        self._custom_step_interval.setDecimals(1)
+        self._custom_step_interval.setSuffix(" ms")
+        self._custom_step_randomize = QtWidgets.QCheckBox("Randomize uniform range")
+        self._custom_step_max_duration = QtWidgets.QDoubleSpinBox()
+        self._custom_step_max_duration.setRange(0.0, 3_600_000.0)
+        self._custom_step_max_duration.setDecimals(1)
+        self._custom_step_max_duration.setSuffix(" ms")
+        self._custom_step_sound_slot = QtWidgets.QSpinBox()
+        self._custom_step_sound_slot.setRange(0, 31)
+
+        self._custom_task_form.addRow("Trials", self._custom_trials_spin)
+        self._custom_task_form.addRow("Initial delay", self._custom_initial_delay_spin)
+        self._custom_task_form.addRow("Post-trial tail", self._custom_post_trial_spin)
+        self._custom_task_form.addRow(self._custom_do3_check)
+        self._custom_task_form.addRow("Stimulation / trial step", self._custom_step_combo)
+        self._custom_task_form.addRow("Channel", self._custom_step_output)
+        self._custom_task_form.addRow("Laser voltage (50 Ω)", self._custom_step_voltage)
+        self._custom_task_form.addRow("Onset delay", self._custom_step_delay)
+        self._custom_task_form.addRow("Frequency", self._custom_step_freq)
+        self._custom_task_form.addRow("Duty cycle", self._custom_step_duty)
+        self._custom_task_form.addRow("Duration / width", self._custom_step_duration)
+        self._custom_task_form.addRow("Pulse count", self._custom_step_pulse_count)
+        self._custom_task_form.addRow("Pulse period", self._custom_step_interval)
+        self._custom_task_form.addRow(self._custom_step_randomize)
+        self._custom_task_form.addRow("Maximum duration", self._custom_step_max_duration)
+        self._custom_task_form.addRow("Sound slot (0-31)", self._custom_step_sound_slot)
+        custom_layout.addLayout(self._custom_task_form)
+
+        self._custom_test_step_button = QtWidgets.QPushButton("Test step pulse")
+        self._custom_test_step_button.setToolTip(
+            "Send one immediate pulse or sound using the displayed step settings."
+        )
+        self._custom_test_step_button.clicked.connect(self._test_custom_step_output)
+        custom_layout.addWidget(self._custom_test_step_button)
+
+        for widget in (
+            self._custom_trials_spin,
+            self._custom_initial_delay_spin,
+            self._custom_post_trial_spin,
+        ):
+            widget.valueChanged.connect(self._commit_custom_task_fields)
+        self._custom_do3_check.toggled.connect(self._commit_custom_task_fields)
+        self._custom_step_combo.currentIndexChanged.connect(self._load_custom_step_fields)
+        self._custom_step_output.currentIndexChanged.connect(lambda _idx=0: self._commit_custom_step_fields())
+        self._custom_step_voltage.valueChanged.connect(self._update_custom_voltage_suffix)
+        self._custom_step_voltage.valueChanged.connect(lambda _v=0: self._commit_custom_step_fields())
+        self._custom_step_delay.valueChanged.connect(lambda _v=0: self._commit_custom_step_fields())
+        self._custom_step_freq.valueChanged.connect(self._on_custom_step_freq_or_duty_changed)
+        self._custom_step_duty.valueChanged.connect(self._on_custom_step_freq_or_duty_changed)
+        self._custom_step_duration.valueChanged.connect(
+            lambda _v=0: self._commit_custom_step_fields(sync_freq_duty=True)
+        )
+        self._custom_step_pulse_count.valueChanged.connect(lambda _v=0: self._commit_custom_step_fields())
+        self._custom_step_interval.valueChanged.connect(
+            lambda _v=0: self._commit_custom_step_fields(sync_freq_duty=True)
+        )
+        self._custom_step_randomize.toggled.connect(lambda _b=False: self._commit_custom_step_fields())
+        self._custom_step_max_duration.valueChanged.connect(lambda _v=0: self._commit_custom_step_fields())
+        self._custom_step_sound_slot.valueChanged.connect(lambda _v=0: self._commit_custom_step_fields())
+
+        custom_btns = QtWidgets.QHBoxLayout()
+        self._edit_custom_task_button = QtWidgets.QPushButton("Edit in Taskdesigner…")
+        self._edit_custom_task_button.clicked.connect(self._open_taskdesigner)
+        self._export_custom_task_button = QtWidgets.QPushButton("Export task JSON…")
+        self._export_custom_task_button.clicked.connect(self._export_current_custom_task)
+        custom_btns.addWidget(self._edit_custom_task_button)
+        custom_btns.addWidget(self._export_custom_task_button)
+        custom_layout.addLayout(custom_btns)
+        session_form.addRow(self._custom_task_box)
         self._session_form = session_form
         self._program.currentIndexChanged.connect(self._change_program)
         session_form.addRow("Video format", QtWidgets.QLabel("Mono8 / FMP4 AVI"))
@@ -679,7 +844,69 @@ class MainWindow(QtWidgets.QMainWindow):
         widget.setValue(value)
         return widget
 
+    @staticmethod
+    def _is_custom_program(program: str | None) -> bool:
+        return isinstance(program, str) and program.startswith(CUSTOM_PROGRAM_PREFIX)
+
+    def _active_custom_task(self, program: str | None = None) -> CustomTaskDefinition | None:
+        key = self._program.currentData() if program is None else program
+        if not self._is_custom_program(key):
+            return None
+        return self._custom_tasks.get(key[len(CUSTOM_PROGRAM_PREFIX) :])
+
+    def _program_display_label(self, program: str | None) -> str:
+        if program in PROGRAM_LABELS:
+            return PROGRAM_LABELS[program]
+        task = self._active_custom_task(program)
+        if task is not None:
+            return task.name
+        return str(program or "")
+
+    def _rebuild_program_choices(self, selected: str | None = None) -> None:
+        target = selected if selected is not None else self._program.currentData()
+        blocker = QtCore.QSignalBlocker(self._program)
+        self._program.clear()
+        for key, label in PROGRAM_LABELS.items():
+            self._program.addItem(label, key)
+        for task in self._custom_tasks.values():
+            self._program.addItem(f"Custom: {task.name}", task.program_key)
+        if target is not None:
+            idx = self._program.findData(target)
+            if idx >= 0:
+                self._program.setCurrentIndex(idx)
+        del blocker
+
+    def _open_taskdesigner(self) -> None:
+        if self._controller.state not in (ControllerState.IDLE, ControllerState.PREVIEWING):
+            return
+        current = self._collect_settings()
+        dialog = TaskdesignerDialog(current, initial_program=current.program, parent=self)
+        if dialog.exec() == QtWidgets.QDialog.Accepted:
+            updated = dialog.updated_settings(select_current=(dialog.selected_program_key is not None))
+            self._behavior_port.setText(updated.behavior_port)
+            self._sound_port.setText(updated.sound_port)
+            self._custom_tasks = dict(updated.custom_tasks)
+            self._rebuild_program_choices(selected=updated.program)
+            self._change_program()
+            save_settings(self._collect_settings(), self._settings_path)
+
+    def _export_current_custom_task(self) -> None:
+        task = self._active_custom_task()
+        if task is None:
+            return
+        suggested = f"{task.id}.json"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export Custom Task JSON",
+            suggested,
+            "JSON files (*.json);;All files (*.*)",
+        )
+        if path:
+            save_task_file(path, task)
+
     def _remember_profile(self) -> None:
+        if self._is_custom_program(self._shown_program):
+            return
         if self._shown_program != PROGRAM_OPTICAL:
             self._legacy_outputs = self._output_control_values()
         if self._shown_program in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
@@ -715,8 +942,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._remember_profile()
         program = self._program.currentData()
         was_behavioral = self._shown_program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
+        was_custom = self._active_custom_task(self._shown_program)
+        was_piezo_locked = was_behavioral or (was_custom is not None and was_custom.requires_piezo)
+        custom_task = self._active_custom_task(program)
+        is_custom = custom_task is not None
         behavioral = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
-        if behavioral and not was_behavioral:
+        uses_dashboard = behavioral or is_custom
+        requires_piezo = behavioral or (is_custom and custom_task.requires_piezo)
+        if requires_piezo and not was_piezo_locked:
             self._nonbehavior_piezo = self._piezo_box.isChecked()
         self._shown_program = program
         values = (dataclasses.asdict(self._program_profiles[PROGRAM_OPTICAL])
@@ -726,7 +959,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._do3_width.setValue(values["do3_pulse_width_ms"])
         self._do3_interval.setValue(values["do3_interval_s"])
         self._optical_box.setVisible(program == PROGRAM_OPTICAL)
-        is_trial = program != PROGRAM_ALIGNMENT and not behavioral
+        is_trial = program != PROGRAM_ALIGNMENT and not behavioral and not is_custom
         is_reward = program == PROGRAM_RANDOM_REWARD
         if is_trial:
             profile = self._program_profiles[program]
@@ -741,8 +974,11 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 self._syringe_offset.setValue(profile.syringe_offset_s)
                 self._do2_single_width.setValue(profile.syringe_width_s)
-        else:
+        elif not is_custom:
             self._do2_single_width.setValue(self._alignment_width)
+        self._custom_task_box.setVisible(is_custom)
+        if is_custom:
+            self._load_custom_task_controls(custom_task)
         self._trial_box.setVisible(is_trial)
         self._trial_box.setTitle("Delivery trials" if is_reward else "Paired trials")
         self._trial_note.setText(("ITI: pulse ends → next pulse starts." if is_reward else
@@ -759,8 +995,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 label.setVisible(not is_reward)
         self._p1_box.setVisible(program == PROGRAM_P1)
         self._sound_box.setVisible(program == PROGRAM_SOUND)
-        self._duration_widget.setEnabled(not is_trial)
-        self._duration_widget.setToolTip("Trial count plus post-trial recording controls automatic Stop." if is_trial else "")
+        self._duration_widget.setEnabled(not is_trial and not is_custom)
+        self._duration_widget.setToolTip(
+            "Trial count plus post-trial recording controls automatic Stop." if (is_trial or is_custom) else ""
+        )
         self._do2_single_delay.setVisible(not is_trial)
         self._session_form.labelForField(self._do2_single_delay).setVisible(not is_trial)
         self._do2_single_width.setToolTip("Syringe width for each trial." if is_trial else "Width of the single delayed syringe pulse.")
@@ -774,15 +1012,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_output_controls()
         for key, editor in self._behavior_editors.items():
             editor.setVisible(key == program)
-        self._behavior_dashboard.setVisible(behavioral)
-        self._docks["task_results"].setVisible(behavioral)
-        self._docks["task_results" if behavioral else "status"].raise_()
-        self._behavior_controls.setVisible(behavioral)
-        self._reward_shortcut.setEnabled(behavioral)
-        if behavioral:
+        self._behavior_dashboard.setVisible(uses_dashboard)
+        self._docks["task_results"].setVisible(uses_dashboard)
+        self._docks["task_results" if uses_dashboard else "status"].raise_()
+        self._behavior_controls.setVisible(behavioral or is_custom)
+        self._reward_shortcut.setEnabled(behavioral or is_custom)
+        if requires_piezo:
             self._piezo_box.setChecked(True)
             self._piezo_box.setToolTip("Required: the full Piezo stream is saved to CSV and binary.")
-        elif was_behavioral:
+        elif was_piezo_locked:
             self._piezo_box.setChecked(self._nonbehavior_piezo)
             self._piezo_box.setToolTip("")
         for widget in (self._data_root.parentWidget(), self._subject, self._session_name):
@@ -790,7 +1028,7 @@ class MainWindow(QtWidgets.QMainWindow):
             label = self._session_form.labelForField(widget)
             if label:
                 label.setVisible(not behavioral)
-        self._sound_box.setVisible(program == PROGRAM_SOUND or behavioral)
+        self._sound_box.setVisible(program == PROGRAM_SOUND or behavioral or (is_custom and custom_task.uses_sound))
         for widget in (
             self._sound_id,
             self._sound_duration,
@@ -800,11 +1038,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._control_sound_trials,
             self._sound_trial_order,
         ):
-            widget.setVisible(not behavioral)
+            widget.setVisible(not behavioral and not is_custom)
             label = self._sound_box.layout().labelForField(widget)
             if label is not None:
-                label.setVisible(not behavioral)
-        if behavioral:
+                label.setVisible(not behavioral and not is_custom)
+        if behavioral or is_custom:
             for widget in (self._do2_enabled, self._do3_enabled, self._sound_do3_mode, self._do2_single_width,
                            self._do3_width, self._do3_interval, self._do2_single_delay, self._duration_widget):
                 widget.hide()
@@ -822,8 +1060,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_behavior_threshold(self):
         program = self._program.currentData()
-        value = (self._behavior_editors[program].value().lick_threshold
-                 if program in self._behavior_editors else self._initial.piezo.threshold_v)
+        custom_task = self._active_custom_task(program)
+        if custom_task is not None:
+            value = custom_task.lick_threshold_v
+        elif program in self._behavior_editors:
+            value = self._behavior_editors[program].value().lick_threshold
+        else:
+            value = self._initial.piezo.threshold_v
         try:
             value = float(value)
             if np.isfinite(value):
@@ -836,6 +1079,283 @@ class MainWindow(QtWidgets.QMainWindow):
         for widget, visible in ((self._reward_p0_width, is_p0), (self._reward_do2_width, not is_p0)):
             widget.setVisible(visible)
             self._reward_form.labelForField(widget).setVisible(visible)
+
+    def _update_custom_voltage_suffix(self, val: float) -> None:
+        self._custom_step_voltage.setSuffix(
+            f" V ({led_voltage_to_current_ma(val)} mA @ 50 Ω)"
+        )
+
+    def _update_custom_task_summary(self, task: CustomTaskDefinition) -> None:
+        do3_text = (
+            DO3_TASK_MODES.get(task.do3_mode, task.do3_mode)
+            if task.do3_enabled
+            else "DO3 disabled"
+        )
+        summary = (
+            f"{task.name} — {task.trials} trial(s), {len(task.steps)} step(s), "
+            f"delay {task.initial_delay_s:g} s, tail {task.post_trial_s:g} s, {do3_text}."
+        )
+        errors = task.validate()
+        if errors:
+            summary += f" [Check: {errors[0]}]"
+        self._custom_summary.setText(summary)
+
+    def _load_custom_task_controls(self, task: CustomTaskDefinition | None) -> None:
+        if task is None:
+            return
+        self._custom_syncing = True
+        try:
+            self._update_custom_task_summary(task)
+            self._custom_trials_spin.setValue(int(task.trials))
+            self._custom_initial_delay_spin.setValue(float(task.initial_delay_s))
+            self._custom_post_trial_spin.setValue(float(task.post_trial_s))
+            self._custom_do3_check.setChecked(bool(task.do3_enabled))
+
+            self._custom_step_combo.clear()
+            default_idx = 0
+            found_stim = False
+            for idx, step in enumerate(task.steps):
+                self._custom_step_combo.addItem(f"{idx + 1}. {step.name} [{step.kind}]", idx)
+                if not found_stim and step.kind in ("Optical train", "TTL pulse", "Play sound", "Reward"):
+                    default_idx = idx
+                    found_stim = True
+            if task.steps:
+                self._custom_step_combo.setCurrentIndex(default_idx)
+        finally:
+            self._custom_syncing = False
+        self._load_custom_step_fields()
+
+    def _load_custom_step_fields(self, *_args) -> None:
+        task = self._active_custom_task()
+        if task is None or not task.steps:
+            self._set_custom_step_visibility("", False, output="")
+            self._custom_test_step_button.setVisible(False)
+            return
+        idx = self._custom_step_combo.currentIndex()
+        if not (0 <= idx < len(task.steps)):
+            idx = 0
+        step = task.steps[idx]
+        self._custom_syncing = True
+        try:
+            if step.kind == "Optical train":
+                channels = OPTICAL_OUTPUT_CHANNELS
+            elif step.kind == "Reward":
+                channels = REWARD_OUTPUT_CHANNELS
+            else:
+                channels = TASK_OUTPUT_CHANNELS
+            self._custom_step_output.clear()
+            for ch in channels:
+                self._custom_step_output.addItem(ch)
+            if step.output and step.output not in channels and step.kind in ("Reward", "TTL pulse", "Optical train"):
+                self._custom_step_output.addItem(step.output)
+            out_idx = self._custom_step_output.findText(step.output)
+            self._custom_step_output.setCurrentIndex(out_idx if out_idx >= 0 else 0)
+
+            self._custom_step_voltage.setValue(float(step.voltage_v))
+            self._update_custom_voltage_suffix(float(step.voltage_v))
+            self._custom_step_delay.setValue(float(step.delay_ms))
+            self._custom_step_freq.setValue(min(250.0, max(0.01, step.frequency_hz)))
+            self._custom_step_duty.setValue(min(99.9, max(0.1, step.duty_cycle_pct)))
+            self._custom_step_duration.setValue(float(step.duration_ms))
+            self._custom_step_pulse_count.setValue(max(1, int(step.pulse_count)))
+            self._custom_step_interval.setValue(max(4.0, float(step.interval_ms)))
+            self._custom_step_randomize.setChecked(bool(step.randomize))
+            self._custom_step_max_duration.setValue(float(step.maximum_ms))
+            self._custom_step_sound_slot.setValue(max(0, min(31, int(step.sound_slot))))
+        finally:
+            self._custom_syncing = False
+        self._set_custom_step_visibility(
+            step.kind,
+            step.randomize,
+            output=self._custom_step_output.currentText(),
+        )
+        self._update_custom_test_button(step)
+
+    def _set_custom_step_visibility(
+        self, kind: str, randomize: bool, *, output: str = ""
+    ) -> None:
+        show_map = {
+            self._custom_step_output: kind in ("Optical train", "TTL pulse", "Reward"),
+            self._custom_step_voltage: (
+                kind in ("Optical train", "TTL pulse") and output in LED_OUTPUT_CHANNELS
+            ),
+            self._custom_step_delay: kind in ("Optical train", "TTL pulse", "Reward"),
+            self._custom_step_freq: kind in ("Optical train", "TTL pulse"),
+            self._custom_step_duty: kind in ("Optical train", "TTL pulse"),
+            self._custom_step_duration: kind in (
+                "Wait",
+                "Play sound",
+                "Await response",
+                "Reward",
+                "TTL pulse",
+                "Optical train",
+            ),
+            self._custom_step_pulse_count: kind in ("Optical train", "TTL pulse"),
+            self._custom_step_interval: kind in ("Optical train", "TTL pulse"),
+            self._custom_step_randomize: kind == "Wait",
+            self._custom_step_max_duration: kind == "Wait" and randomize,
+            self._custom_step_sound_slot: kind == "Play sound",
+        }
+        for widget, visible in show_map.items():
+            widget.setVisible(visible)
+            label = self._custom_task_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(visible)
+
+    def _update_custom_test_button(self, step: TaskStep) -> None:
+        testable = step.kind in ("Optical train", "TTL pulse", "Reward", "Play sound")
+        self._custom_test_step_button.setVisible(testable)
+        if not testable:
+            return
+        if step.kind == "Play sound":
+            self._custom_test_step_button.setText("Test Sound")
+        elif step.kind == "Reward" and step.output == "P0":
+            self._custom_test_step_button.setText("Test P0 reward")
+        else:
+            self._custom_test_step_button.setText(f"Test {step.output} pulse")
+
+    def _commit_custom_task_fields(self, *_args) -> None:
+        if self._custom_syncing:
+            return
+        task = self._active_custom_task()
+        if task is None:
+            return
+        updated = dataclasses.replace(
+            task,
+            trials=int(self._custom_trials_spin.value()),
+            initial_delay_s=float(self._custom_initial_delay_spin.value()),
+            post_trial_s=float(self._custom_post_trial_spin.value()),
+            do3_enabled=bool(self._custom_do3_check.isChecked()),
+        )
+        merged = set(updated.registered_ports or ()) | set(updated.required_ports())
+        updated = dataclasses.replace(
+            updated,
+            registered_ports=tuple(p for p in ALL_REGISTERABLE_PORTS if p in merged),
+        )
+        self._custom_tasks[task.id] = updated
+        self._update_custom_task_summary(updated)
+
+    def _on_custom_step_freq_or_duty_changed(self, *_args) -> None:
+        if self._custom_syncing:
+            return
+        task = self._active_custom_task()
+        idx = self._custom_step_combo.currentIndex()
+        if task is None or not (0 <= idx < len(task.steps)):
+            return
+        step = task.steps[idx]
+        output = self._custom_step_output.currentText() or step.output
+        min_w = 2.0 if (step.kind == "Optical train" or output in OPTICAL_OUTPUT_CHANNELS) else 1.0
+        freq = max(0.01, float(self._custom_step_freq.value()))
+        duty = min(99.9, max(0.1, float(self._custom_step_duty.value())))
+        interval_ms = max(4.0, round(1000.0 / freq, 1))
+        max_w = max(min_w, interval_ms - min_w)
+        width_ms = min(max_w, max(min_w, round(interval_ms * (duty / 100.0), 1)))
+        b1 = QtCore.QSignalBlocker(self._custom_step_interval)
+        b2 = QtCore.QSignalBlocker(self._custom_step_duration)
+        self._custom_step_interval.setValue(interval_ms)
+        self._custom_step_duration.setValue(width_ms)
+        del b1, b2
+        self._commit_custom_step_fields(sync_freq_duty=False)
+
+    def _commit_custom_step_fields(self, *, sync_freq_duty: bool = False) -> None:
+        if self._custom_syncing:
+            return
+        task = self._active_custom_task()
+        idx = self._custom_step_combo.currentIndex()
+        if task is None or not (0 <= idx < len(task.steps)):
+            return
+        old = task.steps[idx]
+        output = self._custom_step_output.currentText() or old.output
+        duration_ms = float(self._custom_step_duration.value())
+        interval_ms = float(self._custom_step_interval.value())
+        if sync_freq_duty and old.kind in ("Optical train", "TTL pulse") and interval_ms > 0:
+            b1 = QtCore.QSignalBlocker(self._custom_step_freq)
+            b2 = QtCore.QSignalBlocker(self._custom_step_duty)
+            self._custom_step_freq.setValue(min(250.0, max(0.01, round(1000.0 / interval_ms, 2))))
+            self._custom_step_duty.setValue(
+                round(min(99.9, max(0.1, duration_ms / interval_ms * 100.0)), 1)
+            )
+            del b1, b2
+        updated_step = dataclasses.replace(
+            old,
+            output=output,
+            voltage_v=float(self._custom_step_voltage.value()),
+            delay_ms=float(self._custom_step_delay.value()),
+            duration_ms=duration_ms,
+            pulse_count=int(self._custom_step_pulse_count.value()),
+            interval_ms=interval_ms,
+            randomize=bool(self._custom_step_randomize.isChecked()),
+            maximum_ms=float(self._custom_step_max_duration.value()),
+            sound_slot=int(self._custom_step_sound_slot.value()),
+        )
+        new_steps = list(task.steps)
+        new_steps[idx] = updated_step
+        new_trial_types = tuple(
+            dataclasses.replace(
+                tt,
+                steps=tuple(
+                    updated_step if s.id == updated_step.id else s
+                    for s in tt.steps
+                ),
+            )
+            if tt.steps
+            else tt
+            for tt in task.trial_types
+        )
+        updated_task = dataclasses.replace(
+            task,
+            steps=tuple(new_steps),
+            trial_types=new_trial_types,
+        )
+        merged = set(updated_task.registered_ports or ()) | set(updated_task.required_ports())
+        updated_task = dataclasses.replace(
+            updated_task,
+            registered_ports=tuple(p for p in ALL_REGISTERABLE_PORTS if p in merged),
+        )
+        self._custom_tasks[task.id] = updated_task
+        self._update_custom_task_summary(updated_task)
+        self._set_custom_step_visibility(
+            updated_step.kind,
+            updated_step.randomize,
+            output=updated_step.output,
+        )
+        self._update_custom_test_button(updated_step)
+
+    def _test_custom_step_output(self) -> None:
+        settings = self._collect_settings()
+        task = settings.active_custom_task
+        if task is None or not task.steps:
+            return
+        idx = self._custom_step_combo.currentIndex()
+        if not (0 <= idx < len(task.steps)):
+            return
+        step = task.steps[idx]
+        self._error.clear()
+        started = False
+        if step.kind == "Play sound":
+            started = self._controller.test_sound(
+                settings.sound_port,
+                int(step.sound_slot),
+                float(step.duration_ms) / 1000.0,
+                behavior_port=settings.behavior_port,
+                mirror_do3=settings.sound_do3_ttl,
+            )
+        elif step.kind in ("Optical train", "TTL pulse", "Reward"):
+            if step.output == "P0":
+                started = self._controller.test_reward(settings)
+            else:
+                channel_id = CHANNEL_NAME_TO_ID.get(step.output)
+                if channel_id is not None:
+                    kwargs: dict[str, Any] = {"channel": channel_id}
+                    if step.output in LED_OUTPUT_CHANNELS:
+                        kwargs["voltage_v"] = float(step.voltage_v)
+                    started = self._controller.test_pulse(
+                        settings.behavior_port,
+                        float(step.duration_ms) / 1000.0,
+                        **kwargs,
+                    )
+        if started:
+            save_settings(settings, self._settings_path)
 
     def _install_docks(self, status_box):
         self.setDockOptions(QtWidgets.QMainWindow.AnimatedDocks | QtWidgets.QMainWindow.AllowNestedDocks
@@ -882,6 +1402,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._reset_layout_action = menu.addAction("Reset panel layout")
         self._reset_layout_action.triggered.connect(self._reset_panel_layout)
         menu.addAction("Save panel layout", self._save_layout)
+        task_menu = self.menuBar().addMenu("Taskdesigner")
+        self._taskdesigner_menu_action = task_menu.addAction("Open Taskdesigner…")
+        self._taskdesigner_menu_action.triggered.connect(self._open_taskdesigner)
 
     def _size_default_docks(self):
         d = self._docks
@@ -893,11 +1416,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.restoreState(self._default_dock_state, self.LAYOUT_VERSION)
         self._show_program_docks()
         self._size_default_docks()
-        self._docks["task_results" if self._program.currentData() in (PROGRAM_GONOGO, PROGRAM_AUDITORY) else "status"].raise_()
+        program = self._program.currentData()
+        uses_dashboard = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY) or self._is_custom_program(program)
+        self._docks["task_results" if uses_dashboard else "status"].raise_()
 
     def _show_program_docks(self):
+        program = self._program.currentData()
+        uses_dashboard = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY) or self._is_custom_program(program)
         for key, dock in self._docks.items():
-            dock.setVisible(key != "task_results" or self._program.currentData() in (PROGRAM_GONOGO, PROGRAM_AUDITORY))
+            dock.setVisible(key != "task_results" or uses_dashboard)
 
     def _connect_controller(self) -> None:
         self._controller.state_changed.connect(self._on_state_changed)
@@ -945,6 +1472,7 @@ class MainWindow(QtWidgets.QMainWindow):
             control_sound_duration_s=self._control_sound_duration.value(),
             control_sound_trials=self._control_sound_trials.value(),
             sound_trial_order=self._sound_trial_order.currentData(),
+            custom_tasks=dict(self._custom_tasks),
             save_video=bool(self._camera_mode.currentData()),
             camera_codec="FMP4",
             pixel_format="Mono8",
@@ -960,7 +1488,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(bool)
     def _on_piezo_toggled(self, checked: bool) -> None:
-        if not checked and self._program.currentData() in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
+        program = self._program.currentData()
+        custom_task = self._active_custom_task(program)
+        requires_piezo = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY) or (
+            custom_task is not None and custom_task.requires_piezo
+        )
+        if not checked and requires_piezo:
             self._piezo_box.setChecked(True)
             return
         active = self._controller.state not in (
@@ -1023,6 +1556,7 @@ class MainWindow(QtWidgets.QMainWindow):
         program = self._program.currentData() if hasattr(self, "_program") else self._initial.program
         is_sound = program == PROGRAM_SOUND
         is_reward = program == PROGRAM_RANDOM_REWARD
+        is_custom = self._is_custom_program(program)
         behavioral = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
         sound_ttl = is_sound and self._sound_do3_mode.currentData() == SOUND_DO3_SOUND
         self._do3_enabled.setText(
@@ -1033,7 +1567,7 @@ class MainWindow(QtWidgets.QMainWindow):
             mode_label = self._session_form.labelForField(self._sound_do3_mode)
             if mode_label is not None:
                 mode_label.setVisible(is_sound)
-            show_markers = not is_reward and not behavioral and not sound_ttl
+            show_markers = not is_reward and not behavioral and not is_custom and not sound_ttl
             for widget in (self._do3_width, self._do3_interval):
                 widget.setVisible(show_markers)
                 label = self._session_form.labelForField(widget)
@@ -1047,7 +1581,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "_syringe_offset"):
             self._syringe_offset.setEnabled(self._do2_enabled.isChecked())
         if hasattr(self, "_test_do3_button"):
-            self._test_do3_button.setVisible(not is_reward and not behavioral and not sound_ttl)
+            self._test_do3_button.setVisible(not is_reward and not behavioral and not is_custom and not sound_ttl)
         if hasattr(self, "_test_sound_button"):
             suffix = " + DO3" if (sound_ttl and self._do3_enabled.isChecked()) else ""
             self._test_sound_button.setText(f"Test Sound{suffix}")
@@ -1055,9 +1589,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _test_optical_pulse(self, channel: str) -> None:
         settings = self._collect_settings()
+        profile = getattr(settings.optical, channel)
         self._error.clear()
-        if self._controller.test_pulse(settings.behavior_port,
-                getattr(settings.optical, channel).width_ms / 1000, channel=channel):
+        kwargs: dict[str, Any] = {"channel": channel}
+        if channel in (LED0, LED1):
+            kwargs["voltage_v"] = profile.voltage_v
+        if self._controller.test_pulse(
+            settings.behavior_port,
+            profile.width_ms / 1000,
+            **kwargs,
+        ):
             save_settings(settings, self._settings_path)
 
     def _start_preview(self) -> None:
@@ -1160,6 +1701,8 @@ class MainWindow(QtWidgets.QMainWindow):
         editable = not recording and not busy
         for widget in self._settings_widgets:
             widget.setEnabled(editable)
+        if hasattr(self, "_taskdesigner_menu_action"):
+            self._taskdesigner_menu_action.setEnabled(editable)
         self._preview_button.setEnabled(editable)
         self._preview_button.setText(
             "Restart Preview" if previewing else "Start Preview"
@@ -1174,6 +1717,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_control_sound_button.setEnabled(editable)
         self._test_delivery_button.setEnabled(editable)
         self._test_reward_button.setEnabled(editable)
+        self._custom_test_step_button.setEnabled(editable)
         self._finish_trial_button.setEnabled(recording)
         self._manual_reward_button.setEnabled(recording)
 
@@ -1222,7 +1766,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_output_folder = folder
         self._output.setText(f"Output: {folder}")
         self._error.clear()
-        self._program_status.setText(PROGRAM_LABELS[self._program.currentData()])
+        self._program_status.setText(self._program_display_label(self._program.currentData()))
 
     @QtCore.Slot(object)
     def _on_recording_stopped(self, summary: object) -> None:
@@ -1236,6 +1780,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._behavior_dashboard.export_performance(behavioral)
             except Exception as exc:
                 export_error = f"Could not export performance plot: {exc}"
+        elif self._is_custom_program(behavioral.get("program")):
+            self._behavior_dashboard.show_result(behavioral)
         duration = float(summary.get("duration_s", 0.0))
         camera_parts = []
         warnings = [export_error] if export_error else []
@@ -1298,12 +1844,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     f" (infusion: {trials.get('completed_infusion_trials', 0)}, "
                     f"no infusion: {trials.get('completed_control_trials', 0)})"
                 )
-            self._program_status.setText(f"{PROGRAM_LABELS.get(trials.get('program'), '')}: "
+            self._program_status.setText(f"{self._program_display_label(trials.get('program'))}: "
                 f"{trials.get('completed_trials', 0)}/{trials.get('total_trials', 0)} trials completed{extra}; "
                 f"{trials.get('aborted_trials', 0)} aborted. {trials.get('state', '')}")
         else:
             self._program_status.clear()
-        for key in ("p0", "p1", "sound", "trials", P2_DO, P2_DIO):
+        for key in ("p0", "p1", "sound", "trials", *OPTICAL_CHANNELS):
             if summary.get(key, {}).get("error"):
                 warnings.append(f"{key}: {summary[key]['error']}")
         if summary.get("error"):
@@ -1326,10 +1872,11 @@ class MainWindow(QtWidgets.QMainWindow):
                     warnings.append("DO3 alignment is incomplete: missing start or stop marker.")
             if output.get("error"):
                 warnings.append(f"{key.upper()} output error: {output['error']}")
-        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO")):
+        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
             output = summary.get(channel, {})
             if output.get("enabled"):
-                output_parts.append(f"{label}: {output.get('pulse_total', 0)} pulses")
+                v_note = f" @ {output['voltage_v']:.2f} V" if channel in (LED0, LED1) and "voltage_v" in output else ""
+                output_parts.append(f"{label}{v_note}: {output.get('pulse_total', 0)} pulses")
         self._status.setText(
             f"Task finalized ({duration:.1f} s). "
             + "; ".join(filter(None, [detail, *output_parts]))
@@ -1372,7 +1919,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     activity = " | ".join(
                         f"{label}: {harp.get(c, {}).get('state', 'idle')} "
                         f"{harp.get(c, {}).get('pulse_index', 0)}/{harp.get(c, {}).get('pulses_per_trial', 0)}"
-                        for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO")) if harp.get(c, {}).get("enabled"))
+                        for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1"))
+                        if harp.get(c, {}).get("enabled"))
                 elif trials.get("program") == PROGRAM_RANDOM_REWARD:
                     selected_output = trials.get("requested", {}).get("output", "p0")
                     activity = (f"{selected_output.upper()}: {harp.get(selected_output, {}).get('pulse_total', 0)} pulses | "
@@ -1391,11 +1939,52 @@ class MainWindow(QtWidgets.QMainWindow):
                         f"Infusion: {trials.get('completed_infusion_trials', 0)} | "
                         f"No infusion: {trials.get('completed_control_trials', 0)}"
                     )
+                elif self._is_custom_program(trials.get("program")):
+                    self._behavior_dashboard.show_result(trials)
+                    active = trials.get("state") not in ("waiting", "post_trial", "error", "cancelled", "completed")
+                    self._manual_reward_button.setEnabled(active and not trials.get("manual_busy") and not trials.get("finish_requested"))
+                    self._finish_trial_button.setEnabled(active and not trials.get("finish_requested"))
+                    step_name = trials.get("current_step", "")
+                    counts = trials.get("counts", {})
+                    count_summary = ", ".join(f"{k}: {v}" for k, v in counts.items()) if counts else ""
+                    requested = trials.get("requested", {})
+                    req_steps = requested.get("steps", ()) if isinstance(requested, dict) else ()
+                    all_req_steps = list(req_steps)
+                    for tt in (requested.get("trial_types", ()) if isinstance(requested, dict) else ()):
+                        if isinstance(tt, dict):
+                            all_req_steps.extend(tt.get("steps", ()))
+                    optical_parts = []
+                    for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
+                        opt = harp.get(c, {})
+                        if not opt.get("enabled"):
+                            continue
+                        state_str = str(opt.get("state", "idle"))
+                        v_note = f" ({opt['voltage_v']:.2f} V)" if c in (LED0, LED1) and "voltage_v" in opt else ""
+                        req_count = next(
+                            (int(s.get("pulse_count", 0)) for s in all_req_steps if isinstance(s, dict) and s.get("output") == label),
+                            0,
+                        )
+                        total_pulses = int(opt.get("pulses_per_trial", 0))
+                        if state_str == "waiting" and req_count > total_pulses:
+                            total_pulses = req_count
+                        optical_parts.append(
+                            f"{label}{v_note}: {state_str} {int(opt.get('pulse_index', 0))}/{total_pulses}"
+                        )
+                    p0_total = int(harp.get("p0", {}).get("pulse_total", 0) or 0)
+                    uses_p0 = any(
+                        isinstance(s, dict) and s.get("output") == "P0" and s.get("kind") in ("Reward", "TTL pulse")
+                        for s in all_req_steps
+                    )
+                    p0_text = f"P0: {p0_total} pulses" if (p0_total > 0 or uses_p0) else ""
+                    parts = [p for p in (step_name, *optical_parts, count_summary, p0_text) if p]
+                    if trials.get("finish_requested"):
+                        parts.append("Finishing current trial")
+                    activity = " | ".join(parts)
                 else:
                     activity = (f"P1: {harp.get('p1', {}).get('pulse_total', 0)} pulses | "
                                 f"Sound: {harp.get('sound', {}).get('state', 'off')}")
                 self._program_status.setText(
-                    f"{PROGRAM_LABELS.get(trials.get('program'), '')} | Trial "
+                    f"{self._program_display_label(trials.get('program'))} | Trial "
                     f"{trials.get('current_trial', 0)}/{trials.get('total_trials', 0)} | "
                     f"{trials.get('state', '').replace('_', ' ')} | "
                     + activity)
@@ -1418,7 +2007,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     part for part in (count_text, piezo_text) if part
                 )
                 piezo_error = str(piezo_diag.get("error", "")).strip()
-            output_errors = [f"{c.upper()}: {harp[c]['error']}" for c in (P2_DO, P2_DIO)
+            output_errors = [f"{c.upper()}: {harp[c]['error']}" for c in OPTICAL_CHANNELS
                              if harp.get(c, {}).get("error")]
             for channel in (0, 2, 3):
                 key = "p0" if channel == 0 else f"do{channel}"
@@ -1735,7 +2324,7 @@ class MainWindow(QtWidgets.QMainWindow):
         event.accept()
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, prompt_startup: bool = True) -> int:
     del argv
     global _FAULT_LOG_HANDLE
     diagnostics_dir = config_path().parent
@@ -1765,6 +2354,18 @@ def main(argv: list[str] | None = None) -> int:
     log.info("Starting Two-Camera FLIR Recorder")
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     app.setApplicationName("Two-Camera FLIR Recorder")
-    window = MainWindow()
+    initial_settings = load_settings(config_path())
+    if prompt_startup:
+        choice = prompt_taskdesigner_on_startup(task_count=len(initial_settings.custom_tasks))
+        if choice == "cancel":
+            return 0
+        if choice == "taskdesigner":
+            dialog = TaskdesignerDialog(initial_settings)
+            if dialog.exec() == QtWidgets.QDialog.Accepted:
+                initial_settings = dialog.updated_settings(
+                    select_current=(dialog.selected_program_key is not None)
+                )
+                save_settings(initial_settings, config_path())
+    window = MainWindow(initial_settings=initial_settings)
     window.show()
     return app.exec()

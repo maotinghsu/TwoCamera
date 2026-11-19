@@ -8,6 +8,7 @@ Go/NoGo rig sequence.
 from __future__ import annotations
 
 import csv
+import dataclasses
 import enum
 import logging
 import struct
@@ -18,8 +19,20 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .session import RecordingSession
-from .settings import (PiezoSettings, RecorderSettings, PROGRAM_P1, PROGRAM_RANDOM_REWARD,
-                       PROGRAM_OPTICAL, P2_DO, P2_DIO, PulseTrainSettings)
+from .settings import (
+    LED0,
+    LED1,
+    OPTICAL_CHANNELS,
+    P2_DIO,
+    P2_DO,
+    PROGRAM_OPTICAL,
+    PROGRAM_P1,
+    PROGRAM_RANDOM_REWARD,
+    PiezoSettings,
+    PulseTrainSettings,
+    RecorderSettings,
+    led_voltage_to_current_ma,
+)
 from .outputs import PulseOutput, MirroredPulseOutput, PulseTrainOutput
 
 log = logging.getLogger(__name__)
@@ -52,6 +65,10 @@ class Reg(enum.IntEnum):
     CAMERA0_FREQUENCY = 93
     CAMERA1_FRAME = 94
     CAMERA1_FREQUENCY = 95
+    LED0_CURRENT = 73
+    LED1_CURRENT = 74
+    LED0_MAX_CURRENT = 75
+    LED1_MAX_CURRENT = 76
     ENABLE_SERIAL_TIMESTAMP = 110
     MIMIC_PORT0_IR = 111
     MIMIC_PORT1_IR = 112
@@ -84,18 +101,21 @@ class DigitalOutputs(enum.IntFlag):
     P0 = 0x0008  # SupplyPort0 (12 V reward valve).
     P1 = 0x0010  # SupplyPort1 (12 V), NOT DOPort1 (0x0002).
     SUPPLYPORT2 = 0x0020
+    LED0 = 0x0040
+    LED1 = 0x0080
     DO2 = 0x1000
     DO3 = 0x2000
 
 
 OUTPUT_MASKS = {0: DigitalOutputs.P0, 1: DigitalOutputs.P1,
                 2: DigitalOutputs.DO2, 3: DigitalOutputs.DO3,
-                P2_DO: DigitalOutputs.DOPORT2, P2_DIO: DigitalOutputs.SUPPLYPORT2}
+                P2_DO: DigitalOutputs.DOPORT2, P2_DIO: DigitalOutputs.SUPPLYPORT2,
+                LED0: DigitalOutputs.LED0, LED1: DigitalOutputs.LED1}
 
 
 def output_label(channel: int | str) -> str:
-    if channel in (P2_DO, P2_DIO):
-        return "P2 DO" if channel == P2_DO else "P2 DIO"
+    if channel in OPTICAL_CHANNELS:
+        return {P2_DO: "P2 DO", P2_DIO: "P2 DIO", LED0: "LED0", LED1: "LED1"}[str(channel)]
     return f"P{channel}" if channel in (0, 1) else f"DO{channel}"
 
 
@@ -416,6 +436,7 @@ class HarpCameraController:
         self._optical_owned: set[str] = set()
         self._optical_original_pulse_mask: int | None = None
         self._optical_original_mimic: int | None = None
+        self._led_configured_ma: dict[str, int] = {}
         self._config_lock = threading.Lock()
         self._pending_config: dict[tuple[int, int], dict[str, Any]] = {}
         self._serial_factory = serial_factory
@@ -470,42 +491,98 @@ class HarpCameraController:
         self._raw_piezo_file = None
         self.on_piezo_sample = None
         settings = session.settings if session is not None else RecorderSettings()
+        self._custom_task = (
+            settings.active_custom_task
+            if (session is not None and settings.is_custom_task)
+            else None
+        )
         self._behavioral = reward_test_sync is not None or (session is not None and settings.is_behavioral)
         self._reward_sync = reward_test_sync if reward_test_sync is not None else (self._behavioral and settings.behavioral_settings.reward_sync_pulse_enabled)
         self._trial_program = session is not None and settings.is_trial_program
         self._random_reward = session is not None and settings.program == PROGRAM_RANDOM_REWARD
         self._sound_do3_ttl = session is not None and settings.sound_do3_ttl
-        self._outputs = {
-            0: PulseOutput(0, self._write_output_level, enabled=False,
-                           width_s=settings.random_reward.p0_width_ms / 1000),
-            1: PulseOutput(
-                1, self._write_output_level,
-                enabled=session is not None and settings.program == PROGRAM_P1,
-                width_s=settings.p1_pulse_width_ms / 1000,
-            ),
-            2: PulseOutput(
-                2, self._write_output_level,
-                enabled=session is not None and settings.task_do2_enabled,
-                width_s=settings.syringe_width_s,
-                delay_s=settings.do2_single_delay_s,
-            ),
-            3: PulseOutput(
-                3, self._write_output_level,
-                enabled=session is not None and settings.task_do3_enabled,
-                width_s=(
-                    settings.sound_duration_s
-                    if self._sound_do3_ttl
-                    else settings.task_do3_width_ms / 1000.0
+        if self._custom_task is not None:
+            used = self._custom_task.used_channels
+            marker_do3 = self._custom_task.uses_independent_do3_markers
+            direct_do3 = self._custom_task.uses_direct_do3
+            first_led0_v = next(
+                (float(s.voltage_v) for s in self._custom_task.all_steps() if s.output == "LED0"),
+                5.0,
+            )
+            first_led1_v = next(
+                (float(s.voltage_v) for s in self._custom_task.all_steps() if s.output == "LED1"),
+                5.0,
+            )
+            self._outputs = {
+                0: PulseOutput(
+                    0,
+                    self._write_output_level,
+                    enabled=True,
+                    width_s=0.04,
                 ),
-                interval_s=settings.task_do3_interval_s,
-                marker_mode=not self._sound_do3_ttl,
-            ),
-        }
-        for channel in (P2_DO, P2_DIO):
-            profile = (getattr(settings.optical, channel)
-                       if session is not None and settings.program == PROGRAM_OPTICAL
-                       else PulseTrainSettings(enabled=False))
-            self._outputs[channel] = PulseTrainOutput(channel, self._write_output_level, profile)
+                1: PulseOutput(1, self._write_output_level, enabled=(1 in used), width_s=0.1),
+                2: PulseOutput(2, self._write_output_level, enabled=(2 in used), width_s=1.0),
+                3: PulseOutput(
+                    3,
+                    self._write_output_level,
+                    enabled=(marker_do3 or direct_do3),
+                    width_s=self._custom_task.do3_pulse_width_ms / 1000.0,
+                    interval_s=self._custom_task.do3_interval_s,
+                    marker_mode=marker_do3,
+                ),
+                P2_DO: PulseTrainOutput(
+                    P2_DO,
+                    self._write_output_level,
+                    PulseTrainSettings(enabled=(P2_DO in used)),
+                ),
+                P2_DIO: PulseTrainOutput(
+                    P2_DIO,
+                    self._write_output_level,
+                    PulseTrainSettings(enabled=(P2_DIO in used)),
+                ),
+                LED0: PulseTrainOutput(
+                    LED0,
+                    self._write_output_level,
+                    PulseTrainSettings(enabled=(LED0 in used), voltage_v=first_led0_v),
+                ),
+                LED1: PulseTrainOutput(
+                    LED1,
+                    self._write_output_level,
+                    PulseTrainSettings(enabled=(LED1 in used), voltage_v=first_led1_v),
+                ),
+            }
+        else:
+            self._outputs = {
+                0: PulseOutput(0, self._write_output_level, enabled=False,
+                               width_s=settings.random_reward.p0_width_ms / 1000),
+                1: PulseOutput(
+                    1, self._write_output_level,
+                    enabled=session is not None and settings.program == PROGRAM_P1,
+                    width_s=settings.p1_pulse_width_ms / 1000,
+                ),
+                2: PulseOutput(
+                    2, self._write_output_level,
+                    enabled=session is not None and settings.task_do2_enabled,
+                    width_s=settings.syringe_width_s,
+                    delay_s=settings.do2_single_delay_s,
+                ),
+                3: PulseOutput(
+                    3, self._write_output_level,
+                    enabled=session is not None and settings.task_do3_enabled,
+                    width_s=(
+                        settings.sound_duration_s
+                        if self._sound_do3_ttl
+                        else settings.task_do3_width_ms / 1000.0
+                    ),
+                    interval_s=settings.task_do3_interval_s,
+                    marker_mode=not self._sound_do3_ttl,
+                ),
+            }
+            for channel in OPTICAL_CHANNELS:
+                profile = (getattr(settings.optical, channel)
+                           if session is not None and settings.program == PROGRAM_OPTICAL
+                           else PulseTrainSettings(enabled=False))
+                self._outputs[channel] = PulseTrainOutput(channel, self._write_output_level, profile)
         self._delivery: MirroredPulseOutput | None = None
         if self._random_reward:
             channel = settings.random_reward.channel
@@ -552,7 +629,7 @@ class HarpCameraController:
                 **{channel: {**self._outputs[channel].diagnostics,
                              "set_confirmation": output_stats[channel, True],
                              "clear_confirmation": output_stats[channel, False]}
-                   for channel in (P2_DO, P2_DIO)},
+                   for channel in OPTICAL_CHANNELS},
                 "do2": {**self._outputs[2].diagnostics,
                         "set_confirmation": output_stats[2, True],
                         "clear_confirmation": output_stats[2, False]},
@@ -640,7 +717,7 @@ class HarpCameraController:
             if self.session is not None:
                 for channel, output in self._outputs.items():
                     path = (
-                        self.session.optical_pulses_path(channel) if channel in (P2_DO, P2_DIO)
+                        self.session.optical_pulses_path(channel) if channel in OPTICAL_CHANNELS
                         else self.session.p0_pulses_path() if channel == 0
                         else self.session.p1_pulses_path() if channel == 1
                         else self.session.do2_pulses_path() if channel == 2
@@ -667,12 +744,18 @@ class HarpCameraController:
                     self._raw_piezo_file = open(self.session.folder / name, "wb")
 
             # Clear only this program's lines before enabling its outputs.
-            startup_channels = ((0, 3) if self._reward_sync else (0,)) if self._behavioral else (2, 3)
-            self._write_frames(
-                [self._output_frame(c, active=False) for c in startup_channels],
-                reset_input=False,
-                settle_s=0.02,
-            )
+            if self._custom_task is not None:
+                startup_channels = tuple(c for c in (0, 1, 2, 3, LED0, LED1) if self._outputs[c].enabled)
+            elif self._behavioral:
+                startup_channels = (0, 3) if self._reward_sync else (0,)
+            else:
+                startup_channels = (2, 3, *(c for c in (LED0, LED1) if self._outputs[c].enabled))
+            if startup_channels:
+                self._write_frames(
+                    [self._output_frame(c, active=False) for c in startup_channels],
+                    reset_input=False,
+                    settle_s=0.02,
+                )
 
             enable = build_harp_message(
                 MSG_WRITE,
@@ -708,15 +791,22 @@ class HarpCameraController:
                 daemon=True,
             )
             self._reader_thread.start()
-            optical_channels = tuple(c for c in (P2_DO, P2_DIO) if self._outputs[c].enabled)
+            optical_channels = tuple(c for c in OPTICAL_CHANNELS if self._outputs[c].enabled)
             if optical_channels:
                 self.prepare_optical(optical_channels)
             if self._outputs[1].enabled:
                 self.prepare_p1()
-            if self._sound_do3_ttl:
-                self.prepare_do3_direct()
-            if self._delivery is not None:
-                self.prepare_delivery(self._delivery.channel, sync=self._reward_sync if self._behavioral else True)
+            if self._custom_task is not None:
+                if self._custom_task.uses_direct_do3:
+                    self.prepare_do3_direct()
+                custom_delivery = tuple(c for c in (0, 2) if self._outputs[c].enabled)
+                if custom_delivery:
+                    self.prepare_custom_delivery(custom_delivery)
+            else:
+                if self._sound_do3_ttl:
+                    self.prepare_do3_direct()
+                if self._delivery is not None:
+                    self.prepare_delivery(self._delivery.channel, sync=self._reward_sync if self._behavioral else True)
             log.info(
                 "Harp stream opened in Active mode "
                 "(%s; camera_events=%s; piezo=%s)",
@@ -782,6 +872,19 @@ class HarpCameraController:
         # DO2 is armed before waiting for the complete DO3 start marker. Its
         # zero-delay deadline must not be postponed by the marker width.
         try:
+            if self._custom_task is not None:
+                for channel in (0, 1, 2, *OPTICAL_CHANNELS):
+                    if self._outputs[channel].enabled:
+                        self._outputs[channel].arm_trials(origin=recording_start_perf)
+                if self._outputs[3].enabled and not self._outputs[3].marker_mode:
+                    self._outputs[3].arm_trials(origin=recording_start_perf)
+                if on_trials_armed is not None:
+                    on_trials_armed()
+                if self._outputs[3].enabled and self._outputs[3].marker_mode:
+                    self._outputs[3].start(
+                        origin=recording_start_perf, deadline=automatic_stop_perf
+                    )
+                return
             if self._delivery is not None:
                 self._delivery.arm_trials(origin=recording_start_perf)
                 self._outputs[3].arm_trials(origin=recording_start_perf)
@@ -791,7 +894,7 @@ class HarpCameraController:
             if self._trial_program:
                 for channel in (1, 2):
                     self._outputs[channel].arm_trials(origin=recording_start_perf)
-                for channel in (P2_DO, P2_DIO):
+                for channel in OPTICAL_CHANNELS:
                     if self._outputs[channel].enabled:
                         self._outputs[channel].arm_trials(origin=recording_start_perf)
                 if self._sound_do3_ttl:
@@ -809,19 +912,22 @@ class HarpCameraController:
         except Exception:
             if self._delivery is not None:
                 self._delivery.cancel()
+            self._outputs[0].cancel()
+            self._outputs[1].cancel()
             self._outputs[2].cancel()
             self._outputs[3].cancel()
             self._force_outputs_low()
             raise
 
     def request_syringe_stop(self) -> None:
-        for channel in (P2_DO, P2_DIO):
+        for channel in OPTICAL_CHANNELS:
             self._outputs[channel].request_stop()
         if self._delivery is not None:
             self._delivery.request_stop()
+        self._outputs[0].request_stop()
         self._outputs[2].request_stop()
         self._outputs[1].request_stop()
-        if self._sound_do3_ttl:
+        if self._sound_do3_ttl or (self._custom_task is not None and not self._outputs[3].marker_mode):
             self._outputs[3].request_stop()
 
     def trial_pulse(self, channel: int) -> dict[str, Any]:
@@ -830,9 +936,112 @@ class HarpCameraController:
         return self._outputs[channel].trial_pulse()
 
     def trial_optical_train(self, channel: str, *, trial_index: int, scheduled_start: float) -> dict[str, Any]:
-        if channel not in (P2_DO, P2_DIO) or not self._outputs[channel].enabled:
+        if channel not in OPTICAL_CHANNELS or not self._outputs[channel].enabled:
             raise ValueError("Optical output is not selected")
         return self._outputs[channel].trial_train(trial_index=trial_index, scheduled_start=scheduled_start)
+
+    def custom_pulse(
+        self,
+        channel: int | str,
+        width_s: float,
+        *,
+        trial_index: int = 1,
+        mirror_do3: bool = False,
+    ) -> dict[str, Any]:
+        if channel in OPTICAL_CHANNELS:
+            return self.custom_optical_train(
+                str(channel),
+                trial_index=trial_index,
+                scheduled_start=time.perf_counter(),
+                width_ms=width_s * 1000.0,
+                interval_s=max(0.004, width_s + 0.002),
+                pulse_count=1,
+            )
+        if channel not in (0, 1, 2, 3) or not self._outputs[channel].enabled:
+            raise ValueError(f"{output_label(channel)} output is not enabled for this task")
+        primary = self._outputs[channel]
+        primary.width_s = width_s
+        if (
+            mirror_do3
+            and channel in (0, 2)
+            and self._outputs[3].enabled
+            and not self._outputs[3].marker_mode
+        ):
+            mirror = self._outputs[3]
+            mirror.width_s = width_s
+            def write_level(_channel, active):
+                sent = self._write_output_mask_level(
+                    (channel, 3), active, stop_event=primary._stop,
+                )
+                if active:
+                    mirror._state = "high"
+                return sent
+            delivery = MirroredPulseOutput(
+                channel,
+                write_level,
+                mirror=mirror,
+                width_s=width_s,
+                record_pulses=True,
+                stop_event=primary._stop,
+            )
+            delivery._file = primary._file
+            delivery._writer = primary._writer
+            delivery._t0 = primary._t0
+            delivery._started = primary._started
+            delivery._deadline = primary._deadline
+            try:
+                return delivery.trial_pulse()
+            finally:
+                primary._counts["single"] += delivery._counts["single"]
+                primary._width_count += delivery._width_count
+                primary._width_total += delivery._width_total
+                if delivery._width_min is not None:
+                    primary._width_min = (
+                        delivery._width_min
+                        if primary._width_min is None
+                        else min(primary._width_min, delivery._width_min)
+                    )
+                if delivery._width_max is not None:
+                    primary._width_max = (
+                        delivery._width_max
+                        if primary._width_max is None
+                        else max(primary._width_max, delivery._width_max)
+                    )
+                primary._last_edges = delivery._last_edges
+                primary._state = delivery._state
+                if delivery._error:
+                    primary._record_error(RuntimeError(delivery._error))
+        return primary.trial_pulse()
+
+    def custom_optical_train(
+        self,
+        channel: str,
+        *,
+        trial_index: int,
+        scheduled_start: float,
+        width_ms: float,
+        interval_s: float,
+        pulse_count: int,
+        voltage_v: float | None = None,
+    ) -> dict[str, Any]:
+        if channel not in OPTICAL_CHANNELS or not self._outputs[channel].enabled:
+            raise ValueError(f"{output_label(channel)} output is not enabled for this task")
+        output = self._outputs[channel]
+        if channel in (LED0, LED1) and voltage_v is not None:
+            self.set_led_voltage(channel, float(voltage_v))
+        resolved_v = float(voltage_v if voltage_v is not None else output.profile.voltage_v)
+        output.profile = PulseTrainSettings(
+            enabled=True,
+            delay_s=0.0,
+            width_ms=float(width_ms),
+            interval_s=float(interval_s),
+            pulse_count=int(pulse_count),
+            voltage_v=resolved_v,
+        )
+        output.width_s = float(width_ms) / 1000.0
+        return output.trial_train(
+            trial_index=trial_index, scheduled_start=scheduled_start
+        )
 
     def trial_delivery_pulse(self) -> dict[str, Any]:
         if self._delivery is None:
@@ -861,7 +1070,7 @@ class HarpCameraController:
     def stop_recording_outputs(
         self, *, send_final: bool, automatic_stop_perf: float | None = None,
     ) -> None:
-        for channel in (P2_DO, P2_DIO):
+        for channel in OPTICAL_CHANNELS:
             self._outputs[channel].cancel()
         if self._random_reward or self._behavioral:
             self._delivery.cancel()
@@ -871,15 +1080,19 @@ class HarpCameraController:
             return
         # Manual Stop requests syringe cancellation without delaying DO3.
         # Timed Stop leaves it available until its own absolute deadline.
+        direct_do3 = self._sound_do3_ttl or (
+            self._custom_task is not None and not self._outputs[3].marker_mode
+        )
         if automatic_stop_perf is None:
             # Signal DO2 immediately, but do not join its acknowledgement/retry
             # work before DO3 finishes its independent final-marker protocol.
+            self._outputs[0].request_stop()
             self._outputs[2].request_stop()
             self._outputs[1].request_stop()
-            if self._sound_do3_ttl:
+            if direct_do3:
                 self._outputs[3].request_stop()
         try:
-            if self._sound_do3_ttl:
+            if direct_do3:
                 self._outputs[3].cancel()
             else:
                 self._outputs[3].finish_markers(
@@ -888,6 +1101,7 @@ class HarpCameraController:
         finally:
             if automatic_stop_perf is not None:
                 PulseOutput.wait_until(automatic_stop_perf)
+            self._outputs[0].cancel()
             self._outputs[2].cancel()
             self._outputs[1].cancel()
             self._force_outputs_low()
@@ -1093,8 +1307,14 @@ class HarpCameraController:
     def prepare_delivery(self, channel: int, *, sync: bool = True) -> None:
         if channel not in (0, 2):
             raise ValueError("Delivery output must be P0 or DO2")
+        owned = (channel, 3) if sync else (channel,)
+        self.prepare_custom_delivery(owned)
+
+    def prepare_custom_delivery(self, channels: tuple[int, ...]) -> None:
         with self._config_lock:
-            owned = (channel, 3) if sync else (channel,)
+            owned = tuple(dict.fromkeys(channels))
+            if not owned:
+                return
             if self._delivery_channels == owned:
                 return
             if self._delivery_channels is not None:
@@ -1155,10 +1375,33 @@ class HarpCameraController:
             finally:
                 self._restore_delivery()
 
-    def prepare_optical(self, channels: tuple[str, ...]) -> None:
-        """Reserve only P2 lines; DIO uses the firmware's valve mimic path."""
-        if any(c not in (P2_DO, P2_DIO) for c in channels):
-            raise ValueError("Optical output must be P2 DO or P2 DIO")
+    def set_led_voltage(self, channel: str, voltage_v: float) -> int:
+        """Set Harp LED0/LED1 DAC current corresponding to 0.10–5.00 V across 50 Ω."""
+        if channel not in (LED0, LED1):
+            raise ValueError("LED voltage control requires LED0 or LED1")
+        target_ma = led_voltage_to_current_ma(voltage_v)
+        max_reg = Reg.LED0_MAX_CURRENT if channel == LED0 else Reg.LED1_MAX_CURRENT
+        cur_reg = Reg.LED0_CURRENT if channel == LED0 else Reg.LED1_CURRENT
+        with self._config_lock:
+            if channel not in self._led_configured_ma:
+                self._config_exchange(MSG_WRITE, 100, address=max_reg, payload_type=PayloadType.U8)
+            if self._led_configured_ma.get(channel) != target_ma:
+                self._config_exchange(MSG_WRITE, target_ma, address=cur_reg, payload_type=PayloadType.U8)
+                self._led_configured_ma[channel] = target_ma
+        self._outputs[channel].profile = dataclasses.replace(
+            self._outputs[channel].profile, voltage_v=float(voltage_v)
+        )
+        return target_ma
+
+    def prepare_optical(
+        self,
+        channels: tuple[str, ...],
+        *,
+        led_voltages: Mapping[str, float] | None = None,
+    ) -> None:
+        """Reserve P2 and LED optical lines; P2 DIO uses the firmware's valve mimic path."""
+        if any(c not in OPTICAL_CHANNELS for c in channels):
+            raise ValueError("Optical output must be P2 DO, P2 DIO, LED0, or LED1")
         with self._config_lock:
             new = set(channels) - self._optical_owned
             if not new:
@@ -1200,6 +1443,22 @@ class HarpCameraController:
                 self._config_exchange(MSG_WRITE, 3, address=Reg.MIMIC_PORT2_VALVE, payload_type=PayloadType.U8)
                 self._write_output_level(P2_DIO, False)
                 self._verify_p2_dio_low()
+            for led_ch in (LED0, LED1):
+                if led_ch in new:
+                    voltage = (
+                        float(led_voltages[led_ch])
+                        if led_voltages and led_ch in led_voltages
+                        else float(self._outputs[led_ch].profile.voltage_v)
+                    )
+                    max_reg = Reg.LED0_MAX_CURRENT if led_ch == LED0 else Reg.LED1_MAX_CURRENT
+                    cur_reg = Reg.LED0_CURRENT if led_ch == LED0 else Reg.LED1_CURRENT
+                    target_ma = led_voltage_to_current_ma(voltage)
+                    self._config_exchange(MSG_WRITE, 100, address=max_reg, payload_type=PayloadType.U8)
+                    self._config_exchange(MSG_WRITE, target_ma, address=cur_reg, payload_type=PayloadType.U8)
+                    self._led_configured_ma[led_ch] = target_ma
+                    self._outputs[led_ch].profile = dataclasses.replace(
+                        self._outputs[led_ch].profile, voltage_v=voltage
+                    )
             owned_mask = sum(int(OUTPUT_MASKS[c]) for c in self._optical_owned)
             self._config_exchange(MSG_WRITE, original_mask & ~owned_mask)
 
@@ -1236,6 +1495,7 @@ class HarpCameraController:
                 raise failures[0]
             self._optical_owned.clear()
             self._optical_original_pulse_mask = None
+            self._led_configured_ma.clear()
 
     def _read_config_u8(self, register: Reg) -> int:
         return self._config_exchange(MSG_READ, address=register, payload_type=PayloadType.U8)
@@ -1292,14 +1552,19 @@ class HarpCameraController:
                 pending["event"].set()
 
     def run_test_pulse(
-        self, *, channel: int, width_s: float, stop_event: threading.Event,
+        self,
+        *,
+        channel: int | str,
+        width_s: float,
+        stop_event: threading.Event,
+        voltage_v: float = 5.0,
     ) -> dict[str, Any]:
         """Test one line through the active reader without resetting input."""
         if channel not in OUTPUT_MASKS:
-            raise ValueError("Test output must be P1, DO2 or DO3")
+            raise ValueError("Test output must be P1, DO2, DO3, P2 DO, P2 DIO, LED0 or LED1")
         width = float(width_s)
-        if not (0.002 if channel in (P2_DO, P2_DIO) else 0.001) <= width <= (86_400.0 if channel == 2 else 60.0):
-            raise ValueError(f"DO{channel} test pulse width is out of range")
+        if not (0.002 if channel in OPTICAL_CHANNELS else 0.001) <= width <= (86_400.0 if channel == 2 else 60.0):
+            raise ValueError(f"{output_label(channel)} test pulse width is out of range")
         if stop_event.is_set():
             return {"actual_width_s": 0.0, "completed": False,
                     "cancelled_before_start": True}
@@ -1308,13 +1573,16 @@ class HarpCameraController:
         try:
             if channel == 1:
                 self.prepare_p1()
-            if channel in (P2_DO, P2_DIO):
-                self.prepare_optical((channel,))
+            if channel in OPTICAL_CHANNELS:
+                self.prepare_optical(
+                    (str(channel),),
+                    led_voltages={str(channel): float(voltage_v)} if channel in (LED0, LED1) else None,
+                )
             rising = self._write_output_level(channel, True, stop_event=stop_event)
             completed = PulseOutput.wait_until(rising + width, stop_event)
             falling = self._write_output_level(channel, False)
         finally:
-            if channel in (P2_DO, P2_DIO):
+            if channel in OPTICAL_CHANNELS:
                 self.restore_optical()
             else:
                 self._write_output_level(channel, False)

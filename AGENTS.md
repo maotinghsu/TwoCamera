@@ -8,15 +8,33 @@
 - Acute infusion + Sound supports control trials without infusion and a choice
   of DO3 recording markers or sound playback TTL. `Trials.csv` records the sound
   ID, playback command times, and infusion status.
-- Infusion + Optical Pulse saves independent P2 DO and DIO protocols with DO2
-  infusion and DO3 alignment markers. Each enabled optical channel records its
-  own pulse CSV. See [optical timing and wiring](README.md#infusion--optical-pulse).
+- Infusion + Optical Pulse saves independent P2 DO, P2 DIO, LED0, and LED1
+  protocols with DO2 infusion and DO3 alignment markers, configurable delay,
+  frequency (Hz), and duty cycle (%). LED0 and LED1 (`0x0040`/`0x0080`, Reg
+  `73`–`76`) drive `2–100 mA` constant current (`0.10–5.00 V` in `0.05 V` steps
+  across a `50 Ω` shunt resistor wired across `A`/`Mod+` and `K`/`Mod-`; never
+  short `K` to `GND`). Each enabled channel records its own pulse CSV
+  (`P2DOPulses.csv`, `P2DIOPulses.csv`, `LED0Pulses.csv`, `LED1Pulses.csv`).
+  See [optical timing and wiring](README.md#infusion--optical-pulse).
+- Taskdesigner (`taskdesigner.py`, `taskdesigner_gui.py`) adds custom
+  multi-step/multi-condition tasks accessible via the startup prompt,
+  **Open Taskdesigner…**, and the **Taskdesigner** menu. Step 1 provides
+  read-only COM board scanning (`WHO_AM_I`, firmware, serial) and port
+  registration across `DO0`, `DO1`, `P0`, `P1`, `DO2`, `DO3`, `P2 DO`,
+  `P2 DIO`, `LED0`, `LED1`, `ADC0`, and Sound Card. Step 2 provides timeline
+  protocols (`Wait` with optional lick-prolongation, `Play sound`, `Await
+  response`, `Branch`, `Reward`, `TTL pulse`, `Optical train`, `Marker`,
+  `Repeat`), named trial conditions (`Fixed`, `Shuffled blocks`, `Weighted
+  random`), templates for all seven built-in programs, JSON import/export,
+  inline parameter editing/testing in the main window, and custom session logs
+  (`TaskEvents.csv`, `StateTransitions.csv`, `Trials.csv`, `custom_task.json`).
+  See [Taskdesigner documentation](README.md#taskdesigner-custom-tasks).
 - The behavioral programs have independent profiles, live trial rasters, and
   manual P0 reward. Go/NoGo scores responses from debounced Piezo licks and
   exports rolling performance. Auditory Response plays shuffled sound protocols
   and counts presentations. TwoCamera imports available settings and protocols
   on first use, then uses its own saved copies.
-- Software verification on 2026-11-10 passed all 374 simulated-device tests in
+- Software verification on 2026-11-19 passed all 387 simulated-device tests in
   `rig` using the workspace-local pytest temp directory below.
 - Before experimental use, verify camera rates, continuous Piezo recording
   during rewards, P0/DO3 edge alignment, and Sound Card slots and levels.
@@ -71,8 +89,11 @@
 ## Code organization
 
 - `two_camera/gui.py` owns the main window, live camera/Piezo displays, status,
-  and dock layout. `behavior_gui.py` owns the behavioral editor and dashboard.
-  `optical_gui.py` owns the P2 pulse controls.
+  dock layout, and inline custom-task controls. `behavior_gui.py` owns the
+  behavioral editor and dashboard. `optical_gui.py` owns the P2/LED pulse
+  controls. `taskdesigner.py` and `taskdesigner_gui.py` own custom-task
+  models, board scanning/port registration, Taskdesigner JSON I/O, the visual
+  protocol editor, and `CustomTaskRunner`.
 - `settings.py` and `session.py`: validated persisted settings, session paths,
   metadata, and summary JSON. `behavior_settings.py` defines the behavioral
   profiles and sound protocol validation.
@@ -91,7 +112,9 @@
   these dependency-injection patterns rather than opening real devices in tests.
   `test_video_mode.py` covers the camera startup gate and both save modes.
   `test_behavioral*.py` covers behavior, settings import, logs, and results UI.
-  `test_optical.py` covers P2 scheduling, firmware checks, and cleanup.
+  `test_optical.py` covers P2/LED scheduling, firmware checks, and cleanup.
+  `test_taskdesigner.py` covers port registration, templates, JSON I/O, and
+  custom-task execution.
 
 ## Behavior to preserve
 
@@ -120,8 +143,13 @@
   the same P0/DO3 Set and Clear commands. Behavioral sound Play commands require
   acknowledgement and are sent once.
 - P0/P1 are supply outputs (`0x0008`/`0x0010`), not Port0/Port1 digital pins.
-  DO2 and DO3 are `0x1000` and `0x2000`. Random reward/infusion sends combined
-  Set/Clear masks so delivery and DO3 share each edge command.
+  DO2 and DO3 are `0x1000` and `0x2000`. LED0 (`0x0040`) and LED1 (`0x0080`)
+  program `2–100 mA` via registers `73–76` for `0.10–5.00 V` across a `50 Ω`
+  shunt across `A`/`K`; never short `K` to `GND`. Random reward/infusion sends
+  combined Set/Clear masks so delivery and DO3 share each edge command.
+- Custom tasks (`custom:*`) run through `CustomTaskRunner` on the same Harp,
+  Sound Card, Piezo, and camera startup/cleanup pipeline, honoring Stop, Finish
+  current trial, manual reward, and registered-port safety constraints.
 - Preserve acknowledgement matching, bounded retries, cancellation before
   further HIGH attempts, output clearing, and restoration of board settings.
 - Keep the serial reader active while waiting for output acknowledgements.

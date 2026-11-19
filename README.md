@@ -446,11 +446,25 @@ configuration or reset changes it. Check startup, shutdown, reset, and power-on
 levels on the rig before using an LED driver; software cleanup is not an
 electrical interlock. No firmware flashing is performed by TwoCamera.
 
-Enabled channels create `P2DOPulses.csv` and/or `P2DIOPulses.csv`:
+Enabled channels create `P2DOPulses.csv`, `P2DIOPulses.csv`, `LED0Pulses.csv`,
+and/or `LED1Pulses.csv`:
 
 ```text
 trial_index,pulse_index,scheduled_host_elapsed_s,requested_width_ms,requested_interval_s,rising_host_elapsed_s,falling_host_elapsed_s,host_width_ms,status,error
 ```
+
+**LED0 / LED1 analog laser modulation (e.g., CNI `MDL-III-635-200mW`):** Harp
+Behavior `LED0` (`L0`, Reg `73`/`75`, mask `0x0040`) and `LED1` (`L1`, Reg
+`74`/`76`, mask `0x0080`) regulate constant current (`2–100 mA`), with
+configurable **delay**, **frequency (`Hz`)**, and **duty cycle (`%`)** in both
+**Infusion + Optical Pulse** and **Taskdesigner**. Wire a **50 Ω
+($\ge 0.5\text{ W}$) shunt resistor** directly across `A` (`Mod +`) and `K` (`Mod -`) in
+parallel with the laser modulation input to produce a programmable **0.10–5.00 V**
+modulation range in `0.05 V` steps (`0 V` when OFF). Note that terminal `A`
+is always wired to `+5 V` on the Harp PCB and `K` is the regulated low-side sink,
+so measuring `A` to `GND` or measuring without a `50 Ω` shunt resistor across
+`A`–`K` will read continuous `5 V`. **Do not short `K` to Harp `GND`**, and verify
+`Mod -` isolation before connecting the laser.
 
 Indices are one-based within the session/trial. `scheduled_host_elapsed_s` is
 the scheduled first onset or the next onset adjusted to retain the LOW gap after
@@ -459,7 +473,64 @@ acknowledged host commands, not measured electrical edges. Unconfirmed times are
 blank. Attempted pulses are flushed with `completed`, `cancelled`, or `error`
 status; pulses cancelled before their scheduled start are not emitted or counted.
 `Trials.csv` retains the four-column paired-trial schema. Summary sections
-`p2_do` and `p2_dio` report counts, progress, widths, acknowledgements, and errors.
+`p2_do`, `p2_dio`, `led0`, and `led1` report counts, progress, widths,
+voltages/currents, acknowledgements, and errors.
+
+### Taskdesigner (custom tasks)
+
+On launch (`run_two_camera.bat` or `python -m two_camera`), TwoCamera asks
+whether to open **Taskdesigner** before entering the main recording window. You
+can also open it at any time while idle via **Open Taskdesigner…** beside the
+**Program** selector (or from the **Taskdesigner** menu).
+
+- **Step 1 — Register Harp Ports (Board Map)**: Taskdesigner opens on the
+  **1. Register Harp Ports (Board Map)** tab. Scan connected COM ports read-only
+  (`WHO_AM_I`, firmware version, serial) and assign Primary Behavior, Sound
+  Card, or Secondary Behavior ports, then click interactive board cards across
+  `DO0`, `DO1`, `P0`, `P1`, `DO2`, `DO3`, `P2 DO`, `P2 DIO`, `LED0`, `LED1`,
+  `ADC0`, and the Sound Card to register the ports for your experiment (or use
+  **Register All Ports** / **Register Only Used by Task**). Clicking `DO0` or
+  `DO1` also updates Camera 0 / Camera 1 enablement when saving back to TwoCamera,
+  and the detailed reference table shows hardware signals, Harp registers/masks,
+  FW `>= 3.4` warnings for `P2 DIO`, and live task usage.
+- **Step 2 — Design Experiment Protocol**: Switch via **Next: Design Experiment
+  Protocol →** (or the second tab) to build protocols filtered to the
+  registered ports (e.g., `Play sound` requires `Sound Card`, `Await response`
+  and wait lick-prolongation require `ADC0`, `Optical train` channels follow
+  `P2 DO`/`P2 DIO`/`LED0`/`LED1` with modifiable `0.10–5.00 V` laser voltage for
+  `LED0`/`LED1`, and `Reward` follows `P0`/`DO2`). Click **Build Starter Flow
+  from Registered Ports** to generate a ready-to-run protocol matching your
+  selected hardware, then customize `Wait`, `Play sound` (slots `0–31`), `Await
+  response`, `Branch`, `Reward`, `TTL pulse`, `Optical train`, `Marker`, and
+  `Repeat` steps on the interactive timeline. Each `Wait` step can enable
+  early-lick extension (**Extend wait if mouse licks**, adding
+  `prolong_min_ms..prolong_max_ms` when licked inside the remaining-time cutoff
+  window). Named trial conditions (`custom`, `go`, `nogo`, or `catch` roles)
+  can either inherit Shared Default Steps with parameter overrides or define
+  independent per-condition step flows (e.g., Go reward vs. NoGo 15 s Penalty
+  timeout vs. Catch alignment markers), scheduled in `Fixed`, `Shuffled blocks`,
+  or `Weighted random` order with a fixed seed or **New random seed each
+  session**.
+- **Load from existing programs & JSON**: Use **Templates…**
+  to start from the Starter template or any of the 7 built-in TwoCamera
+  programs (including full 3-condition Go / NoGo / Catch templates), or
+  **Import JSON…** / **Export JSON…** to read and write task JSON files
+  compatible with `Taskdesigner` `task.json` (and companion `sounds.json`
+  mappings when present).
+- **Save and run directly**: Click **Save to TwoCamera Programs** or **Save &
+  Use in Recorder →** to store custom tasks in `%LOCALAPPDATA%\two_camera\settings.json`
+  and run them from the **Program** dropdown on TwoCamera's validated Harp,
+  Sound Card, Piezo, and camera engine. In the main Recorder window's **Custom
+  Task (Taskdesigner)** panel, you can also directly edit task timing (`Trials`,
+  `Initial delay`, `Post-trial tail`, **Enable DO3 sync/markers**) and step
+  stimulation parameters (`Channel`, `Laser voltage (50 Ω)`, `Onset delay`,
+  `Frequency`, `Duty cycle`, `Duration / width`, `Pulse count`, `Pulse period`,
+  Wait ranges, or Sound slots) and run an immediate **Test \<channel\> pulse**
+  (or reward/sound test) while idle or previewing. Live **Task results**,
+  **Finish current trial**, **Manual reward (Shift+1)**, and **Test reward (P0)**
+  are available when relevant. Custom task sessions record `TaskEvents.csv`,
+  `StateTransitions.csv`, `Trials.csv`, `custom_task.json`, and any enabled
+  channel/Piezo/Sound logs inside the session folder.
 
 ## Validated rig defaults
 

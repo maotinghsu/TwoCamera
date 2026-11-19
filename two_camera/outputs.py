@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .settings import P2_DO, P2_DIO, PulseTrainSettings
+from .settings import LED0, LED1, P2_DO, P2_DIO, PulseTrainSettings, led_voltage_to_current_ma
 
 log = logging.getLogger(__name__)
 PULSE_COLUMNS = [
@@ -28,7 +28,12 @@ class PulseOutput:
         interval_s: float = 10.0, marker_mode: bool | None = None,
     ) -> None:
         self.channel = channel
-        self.label = {P2_DO: "P2 DO", P2_DIO: "P2 DIO"}.get(channel, f"P{channel}" if channel in (0, 1) else f"DO{channel}")
+        self.label = {
+            P2_DO: "P2 DO",
+            P2_DIO: "P2 DIO",
+            LED0: "LED0",
+            LED1: "LED1",
+        }.get(channel, f"P{channel}" if channel in (0, 1) else f"DO{channel}")
         self.marker_mode = channel == 3 if marker_mode is None else marker_mode
         self.enabled = enabled
         self.width_s = width_s
@@ -345,8 +350,18 @@ class PulseTrainOutput(PulseOutput):
 
     @property
     def diagnostics(self):
-        return {**super().diagnostics, "trial_index": self._trial_index,
-                "pulse_index": self._pulse_index, "pulses_per_trial": self.profile.pulse_count}
+        return {
+            **super().diagnostics,
+            "trial_index": self._trial_index,
+            "pulse_index": self._pulse_index,
+            "pulses_per_trial": self.profile.pulse_count,
+            "voltage_v": float(self.profile.voltage_v),
+            "current_ma": (
+                led_voltage_to_current_ma(self.profile.voltage_v)
+                if self.channel in (LED0, LED1)
+                else None
+            ),
+        }
 
     def open_log(self, path: pathlib.Path, *, t0: float) -> None:
         self._t0 = t0

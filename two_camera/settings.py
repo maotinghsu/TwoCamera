@@ -12,6 +12,34 @@ import re
 from typing import Any, Iterable
 from .behavior_settings import GoNoGoSettings, AuditoryResponseSettings
 
+P2_DO = "p2_do"
+P2_DIO = "p2_dio"
+LED0 = "led0"
+LED1 = "led1"
+OPTICAL_CHANNELS = (P2_DO, P2_DIO, LED0, LED1)
+LED_SHUNT_OHMS = 50.0
+LED_MIN_VOLTAGE_V = 0.10
+LED_MAX_VOLTAGE_V = 5.00
+
+
+def led_voltage_to_current_ma(voltage_v: float) -> int:
+    """Convert 0.10–5.00 V across a 50 Ω load into Harp LED current (2–100 mA)."""
+    if not math.isfinite(float(voltage_v)):
+        return 100
+    return max(2, min(100, int(round(float(voltage_v) * (1000.0 / LED_SHUNT_OHMS)))))
+
+
+def led_current_ma_to_voltage(current_ma: int | float) -> float:
+    """Convert Harp LED current (2–100 mA) across a 50 Ω load into volts (0.10–5.00 V)."""
+    return round(float(current_ma) * LED_SHUNT_OHMS / 1000.0, 2)
+
+
+from .taskdesigner import (
+    CUSTOM_PROGRAM_PREFIX,
+    CustomTaskDefinition,
+    DO3_MODE_MIRROR_SOUND,
+)
+
 log = logging.getLogger(__name__)
 
 DEFAULT_DATA_ROOT = r"C:\Users\sippylab\Desktop\Data\Videos"
@@ -23,8 +51,6 @@ PROGRAM_RANDOM_REWARD = "random_reward"
 PROGRAM_GONOGO = "gonogo"
 PROGRAM_AUDITORY = "aud_response"
 PROGRAM_OPTICAL = "optical"
-P2_DO = "p2_do"
-P2_DIO = "p2_dio"
 PROGRAM_LABELS = {
     PROGRAM_ALIGNMENT: "Acute infusion",
     PROGRAM_P1: "Acute infusion + Whisker Stimulus",
@@ -249,6 +275,17 @@ class PulseTrainSettings:
     width_ms: float = 100.0
     interval_s: float = 1.0
     pulse_count: int = 1
+    voltage_v: float = 5.0
+
+    @property
+    def frequency_hz(self) -> float:
+        return round(1.0 / self.interval_s, 4) if self.interval_s > 0 else 1.0
+
+    @property
+    def duty_cycle_pct(self) -> float:
+        if self.interval_s <= 0:
+            return 10.0
+        return round(min(99.9, max(0.1, (self.width_ms / 1000.0) / self.interval_s * 100.0)), 2)
 
     @classmethod
     def from_dict(cls, value: Any, *, enabled: bool = True) -> "PulseTrainSettings":
@@ -266,6 +303,15 @@ class PulseTrainSettings:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
                 errors.append(f"{label}: {name} must be between {low:g} and {high:g}.")
+        if (
+            isinstance(self.voltage_v, bool)
+            or not isinstance(self.voltage_v, (int, float))
+            or not math.isfinite(self.voltage_v)
+            or not LED_MIN_VOLTAGE_V <= float(self.voltage_v) <= LED_MAX_VOLTAGE_V
+        ):
+            errors.append(
+                f"{label}: voltage_v must be between {LED_MIN_VOLTAGE_V:.2f} and {LED_MAX_VOLTAGE_V:.2f} V."
+            )
         if isinstance(self.pulse_count, bool) or not isinstance(self.pulse_count, int) or not 1 <= self.pulse_count <= 1_000_000:
             errors.append(f"{label}: pulse count must be an integer from 1 to 1,000,000.")
         if not errors and self.pulse_count > 1 and self.interval_s - self.width_ms / 1000 < 0.002 - 1e-12:
@@ -283,23 +329,25 @@ class OpticalSettings(TrialSettings):
     do3_interval_s: float = 10.0
     p2_do: PulseTrainSettings = dataclasses.field(default_factory=PulseTrainSettings)
     p2_dio: PulseTrainSettings = dataclasses.field(default_factory=lambda: PulseTrainSettings(enabled=False))
+    led0: PulseTrainSettings = dataclasses.field(default_factory=lambda: PulseTrainSettings(enabled=False))
+    led1: PulseTrainSettings = dataclasses.field(default_factory=lambda: PulseTrainSettings(enabled=False))
 
     @classmethod
     def from_dict(cls, value: Any) -> "OpticalSettings":
         base = cls()
         raw = value if isinstance(value, dict) else {}
         values = {f.name: raw.get(f.name, getattr(base, f.name)) for f in dataclasses.fields(cls)}
-        for channel in (P2_DO, P2_DIO):
+        for channel in OPTICAL_CHANNELS:
             values[channel] = PulseTrainSettings.from_dict(raw.get(channel), enabled=channel == P2_DO)
         return cls(**values)
 
     def validate(self, **_kwargs) -> list[str]:
         errors = super().validate(syringe=self.do2_enabled,
                                  marker_width_s=self.do3_pulse_width_ms / 1000 if self.do3_enabled else 0)
-        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO")):
+        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
             errors.extend(getattr(self, channel).validate(label))
-        if not self.p2_do.enabled and not self.p2_dio.enabled:
-            errors.append("Enable P2 DO or P2 DIO for the optical program.")
+        if not any(getattr(self, channel).enabled for channel in OPTICAL_CHANNELS):
+            errors.append("Enable P2 DO, P2 DIO, LED0, or LED1 for the optical program.")
         return errors
 
 
@@ -341,29 +389,60 @@ class RecorderSettings:
     pixel_format: str = "Mono8"
     piezo: PiezoSettings = dataclasses.field(default_factory=PiezoSettings)
     cameras: tuple[CameraSettings, ...] = dataclasses.field(default_factory=default_cameras)
+    custom_tasks: dict[str, CustomTaskDefinition] = dataclasses.field(default_factory=dict)
 
     @property
     def selected_cameras(self) -> tuple[CameraSettings, ...]:
         return tuple(camera for camera in self.cameras if camera.enabled)
 
     @property
+    def is_custom_task(self) -> bool:
+        return self.program.startswith(CUSTOM_PROGRAM_PREFIX)
+
+    @property
+    def active_custom_task(self) -> CustomTaskDefinition | None:
+        if not self.is_custom_task:
+            return None
+        return self.custom_tasks.get(self.program[len(CUSTOM_PROGRAM_PREFIX):])
+
+    @property
+    def program_label(self) -> str:
+        if self.is_custom_task:
+            task = self.active_custom_task
+            return f"Task: {task.name}" if task is not None else "Custom task"
+        return PROGRAM_LABELS.get(self.program, self.program)
+
+    @property
     def is_trial_program(self) -> bool:
-        return self.program in (PROGRAM_P1, PROGRAM_SOUND, PROGRAM_RANDOM_REWARD, PROGRAM_GONOGO, PROGRAM_AUDITORY, PROGRAM_OPTICAL)
+        return (
+            self.program in (PROGRAM_P1, PROGRAM_SOUND, PROGRAM_RANDOM_REWARD, PROGRAM_GONOGO, PROGRAM_AUDITORY, PROGRAM_OPTICAL)
+            or self.is_custom_task
+        )
 
     @property
     def task_do2_enabled(self) -> bool:
+        if self.is_custom_task:
+            task = self.active_custom_task
+            return bool(task is not None and 2 in task.used_channels)
         return self.optical.do2_enabled if self.program == PROGRAM_OPTICAL else self.do2_enabled
 
     @property
     def task_do3_enabled(self) -> bool:
+        if self.is_custom_task:
+            task = self.active_custom_task
+            return bool(task is not None and task.task_do3_enabled)
         return self.optical.do3_enabled if self.program == PROGRAM_OPTICAL else self.do3_enabled
 
     @property
     def task_do3_width_ms(self) -> int:
+        if self.is_custom_task and self.active_custom_task is not None:
+            return self.active_custom_task.do3_pulse_width_ms
         return self.optical.do3_pulse_width_ms if self.program == PROGRAM_OPTICAL else self.do3_pulse_width_ms
 
     @property
     def task_do3_interval_s(self) -> float:
+        if self.is_custom_task and self.active_custom_task is not None:
+            return self.active_custom_task.do3_interval_s
         return self.optical.do3_interval_s if self.program == PROGRAM_OPTICAL else self.do3_interval_s
 
     @property
@@ -376,6 +455,13 @@ class RecorderSettings:
 
     @property
     def sound_do3_ttl(self) -> bool:
+        if self.is_custom_task:
+            task = self.active_custom_task
+            return bool(
+                task is not None
+                and task.do3_enabled
+                and task.do3_mode == DO3_MODE_MIRROR_SOUND
+            )
         return (
             self.program == PROGRAM_SOUND
             and self.do3_enabled
@@ -384,6 +470,9 @@ class RecorderSettings:
 
     @property
     def independent_do3_markers(self) -> bool:
+        if self.is_custom_task:
+            task = self.active_custom_task
+            return bool(task is not None and task.uses_independent_do3_markers)
         return (
             self.task_do3_enabled
             and self.program != PROGRAM_RANDOM_REWARD
@@ -447,7 +536,20 @@ class RecorderSettings:
             ):
                 errors.append("DO2 syringe width must be between 0.001 and 86,400 seconds.")
         if for_recording:
-            if self.program not in PROGRAM_LABELS:
+            if self.is_custom_task:
+                task = self.active_custom_task
+                if task is None:
+                    errors.append("Select a supported recording program.")
+                else:
+                    errors.extend(task.validate())
+                    if task.requires_piezo and not self.piezo.enabled:
+                        errors.append("Piezo recording is required for tasks with an Await response step.")
+                    if task.uses_sound and (
+                        not self.sound_port.strip()
+                        or self.sound_port.strip().casefold() == self.behavior_port.strip().casefold()
+                    ):
+                        errors.append("Sound Card requires a separate COM port from Harp Behavior.")
+            elif self.program not in PROGRAM_LABELS:
                 errors.append("Select a supported recording program.")
             if self.is_behavioral:
                 errors.extend(self.behavioral_settings.validate())
@@ -455,7 +557,7 @@ class RecorderSettings:
                     errors.append("Piezo recording is required for behavioral tasks.")
             elif self.program == PROGRAM_RANDOM_REWARD:
                 errors.extend(self.random_reward.validate())
-            elif self.is_trial_program:
+            elif self.is_trial_program and not self.is_custom_task:
                 errors.extend(self.trial_settings.validate(
                     syringe=self.task_do2_enabled,
                     marker_width_s=self.task_do3_width_ms / 1000 if self.independent_do3_markers else 0,
@@ -667,7 +769,21 @@ class RecorderSettings:
             pixel_format=str(value.get("pixel_format", base.pixel_format)),
             piezo=piezo,
             cameras=tuple(sorted(cameras, key=lambda camera: camera.channel)),
+            custom_tasks=cls._parse_custom_tasks(value.get("custom_tasks")),
         )
+
+    @staticmethod
+    def _parse_custom_tasks(raw: Any) -> dict[str, CustomTaskDefinition]:
+        if not isinstance(raw, dict):
+            return {}
+        parsed: dict[str, CustomTaskDefinition] = {}
+        for key, item in raw.items():
+            try:
+                task = CustomTaskDefinition.from_dict(item)
+                parsed[task.id or str(key)] = task
+            except Exception as exc:
+                log.warning("Skipping invalid custom task %r (%s).", key, exc)
+        return parsed
 
 
 def config_path() -> pathlib.Path:

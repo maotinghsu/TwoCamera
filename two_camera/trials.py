@@ -11,10 +11,13 @@ from typing import Any
 
 from .outputs import PulseOutput
 from .settings import (
+    OPTICAL_CHANNELS,
+    P2_DIO,
+    P2_DO,
+    PROGRAM_OPTICAL,
     PROGRAM_P1,
     PROGRAM_RANDOM_REWARD,
     PROGRAM_SOUND,
-    PROGRAM_OPTICAL, P2_DO, P2_DIO,
     SOUND_ORDER_ALTERNATING,
     SOUND_ORDER_CONTROL_FIRST,
     SOUND_ORDER_INFUSION_FIRST,
@@ -250,7 +253,7 @@ class TrialCoordinator:
                     offset = self.profile.syringe_offset_s if self.settings.task_do2_enabled else 0.0
                     reference = due + max(0.0, -offset)
                     activities = []
-                    for channel in (P2_DO, P2_DIO):
+                    for channel in OPTICAL_CHANNELS:
                         protocol = getattr(self.profile, channel)
                         if protocol.enabled:
                             optical_due = reference + protocol.delay_s

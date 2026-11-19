@@ -17,8 +17,20 @@ from PySide6 import QtCore
 from .cameras import CameraSpec, SpinnakerRecorder
 from .harp import HarpCameraController, HarpPulseTester, output_label
 from .session import RecordingSession
-from .settings import RecorderSettings, PROGRAM_SOUND, PROGRAM_OPTICAL, P2_DO, P2_DIO
+from .settings import (
+    LED0,
+    LED1,
+    LED_MAX_VOLTAGE_V,
+    LED_MIN_VOLTAGE_V,
+    OPTICAL_CHANNELS,
+    P2_DIO,
+    P2_DO,
+    PROGRAM_OPTICAL,
+    PROGRAM_SOUND,
+    RecorderSettings,
+)
 from .sound import SoundCard
+from .taskdesigner import CustomTaskRunner, DO3_MODE_MIRROR_REWARD
 from .trials import TrialCoordinator, play_sound_with_optional_do3
 from .behavior.runner import BehavioralRunner
 
@@ -70,7 +82,7 @@ class RecordingController(QtCore.QObject):
         self._session_factory = session_factory
         self._sound_factory = sound_factory
         self._sound: SoundCard | None = None
-        self._trials: TrialCoordinator | BehavioralRunner | None = None
+        self._trials: TrialCoordinator | BehavioralRunner | CustomTaskRunner | None = None
         self._commands: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._state_lock = threading.Lock()
         self._state = ControllerState.IDLE
@@ -246,7 +258,7 @@ class RecordingController(QtCore.QObject):
 
     def finish_current_trial(self) -> bool:
         runner = self._trials
-        if self.state != ControllerState.RECORDING or not isinstance(runner, BehavioralRunner):
+        if self.state != ControllerState.RECORDING or not isinstance(runner, (BehavioralRunner, CustomTaskRunner)):
             return False
         runner.request_finish_trial()
         self.status_message.emit("Finishing the current trial, then recording its tail. Stop task remains available.")
@@ -254,10 +266,14 @@ class RecordingController(QtCore.QObject):
 
     def manual_reward(self) -> bool:
         runner = self._trials
-        return bool(self.state == ControllerState.RECORDING and isinstance(runner, BehavioralRunner) and runner.manual_reward())
+        return bool(self.state == ControllerState.RECORDING and isinstance(runner, (BehavioralRunner, CustomTaskRunner)) and runner.manual_reward())
 
     def test_reward(self, settings: RecorderSettings) -> bool:
-        errors = settings.behavioral_settings.validate()
+        task = settings.active_custom_task if settings.is_custom_task else None
+        if task is not None:
+            errors = task.validate()
+        else:
+            errors = settings.behavioral_settings.validate()
         if errors or not settings.behavior_port.strip():
             self.error_message.emit(" ".join(errors) or "Behavior port is required.")
             return False
@@ -314,19 +330,32 @@ class RecordingController(QtCore.QObject):
         )
         return True
 
-    def test_pulse(self, behavior_port: str, width_s: float, *, channel: int | str,
-                   mirror_do3: bool = False) -> bool:
+    def test_pulse(
+        self,
+        behavior_port: str,
+        width_s: float,
+        *,
+        channel: int | str,
+        mirror_do3: bool = False,
+        voltage_v: float = 5.0,
+    ) -> bool:
         """Queue one immediate pulse while idle or previewing."""
         port = str(behavior_port).strip()
         width = float(width_s)
         if not port:
             self.error_message.emit("Harp Behavior port is required.")
             return False
-        allowed = (0, 2) if mirror_do3 else (1, 2, 3, P2_DO, P2_DIO)
-        minimum = 0.002 if channel in (P2_DO, P2_DIO) else 0.001
+        allowed = (0, 2) if mirror_do3 else (1, 2, 3, *OPTICAL_CHANNELS)
+        minimum = 0.002 if channel in OPTICAL_CHANNELS else 0.001
         if channel not in allowed or not minimum <= width <= (86_400.0 if channel == 2 else 60.0):
             self.error_message.emit(
                 f"{output_label(channel)} test pulse width is out of range."
+            )
+            return False
+        if channel in (LED0, LED1) and not LED_MIN_VOLTAGE_V <= float(voltage_v) <= LED_MAX_VOLTAGE_V:
+            self.error_message.emit(
+                f"{output_label(channel)} voltage must be between "
+                f"{LED_MIN_VOLTAGE_V:.2f} and {LED_MAX_VOLTAGE_V:.2f} V."
             )
             return False
         with self._state_lock:
@@ -339,13 +368,19 @@ class RecordingController(QtCore.QObject):
             self._state = ControllerState.TESTING_OUTPUT
         self._pulse_test_stop.clear()
         self.state_changed.emit(ControllerState.TESTING_OUTPUT.value)
+        voltage_note = f" at {float(voltage_v):.2f} V" if channel in (LED0, LED1) else ""
         self.status_message.emit(
-            f"Sending one {width:g}-second {output_label(channel)} test pulse on {port}..."
+            f"Sending one {width:g}-second {output_label(channel)} test pulse{voltage_note} on {port}..."
         )
-        self._commands.put(
-            ("test_pulse", {"behavior_port": port, "width_s": width, "channel": channel,
-                            "mirror_do3": mirror_do3})
-        )
+        payload = {
+            "behavior_port": port,
+            "width_s": width,
+            "channel": channel,
+            "mirror_do3": mirror_do3,
+        }
+        if channel in (LED0, LED1):
+            payload["voltage_v"] = float(voltage_v)
+        self._commands.put(("test_pulse", payload))
         return True
 
     def shutdown(self, timeout_s: float = 15.0) -> bool:
@@ -502,18 +537,33 @@ class RecordingController(QtCore.QObject):
                     if owned and tester is not None:
                         tester.close()
             elif return_state == ControllerState.PREVIEWING and shared_harp is not None:
+                kwargs = (
+                    {"voltage_v": float(payload.get("voltage_v", 5.0))}
+                    if payload["channel"] in (LED0, LED1)
+                    else {}
+                )
                 result = shared_harp.run_test_pulse(
                     channel=payload["channel"],
                     width_s=float(payload["width_s"]),
                     stop_event=self._pulse_test_stop,
+                    **kwargs,
                 )
-            elif payload["channel"] in (1, P2_DO, P2_DIO):
+            elif payload["channel"] in (1, *OPTICAL_CHANNELS):
                 tester = self._harp_factory(payload["behavior_port"], set(), None,
                                             camera_events=False, output_only=True)
                 try:
                     tester.open(t0=time.perf_counter())
-                    result = tester.run_test_pulse(channel=payload["channel"], width_s=payload["width_s"],
-                                                  stop_event=self._pulse_test_stop)
+                    kwargs = (
+                        {"voltage_v": float(payload.get("voltage_v", 5.0))}
+                        if payload["channel"] in (LED0, LED1)
+                        else {}
+                    )
+                    result = tester.run_test_pulse(
+                        channel=payload["channel"],
+                        width_s=payload["width_s"],
+                        stop_event=self._pulse_test_stop,
+                        **kwargs,
+                    )
                 finally:
                     tester.close()
             else:
@@ -606,18 +656,26 @@ class RecordingController(QtCore.QObject):
     def _handle_test_reward(self, settings):
         tester = self._harp
         owned = tester is None
-        profile = settings.behavioral_settings
+        task = settings.active_custom_task if settings.is_custom_task else None
+        if task is not None:
+            reward_step = next((step for step in task.steps if step.kind == "Reward" and step.output == "P0"), None)
+            width_ms = float(reward_step.duration_ms if reward_step is not None else 40.0)
+            sync = bool(task.do3_enabled and task.do3_mode == DO3_MODE_MIRROR_REWARD)
+        else:
+            profile = settings.behavioral_settings
+            width_ms = profile.reward_pulse_period_ms
+            sync = profile.reward_sync_pulse_enabled
         try:
             if self._pulse_test_stop.is_set():
                 return
             if owned:
                 tester = self._harp_factory(settings.behavior_port, set(), None,
-                    camera_events=False, output_only=True, reward_test_sync=profile.reward_sync_pulse_enabled)
+                    camera_events=False, output_only=True, reward_test_sync=sync)
                 tester.open(t0=time.perf_counter())
             elif tester.behavior_port.casefold() != settings.behavior_port.strip().casefold():
                 raise ValueError("Stop Preview before changing the Behavior port.")
-            result = tester.run_test_reward(width_s=profile.reward_pulse_period_ms / 1000,
-                sync=profile.reward_sync_pulse_enabled, stop_event=self._pulse_test_stop)
+            result = tester.run_test_reward(width_s=width_ms / 1000,
+                sync=sync, stop_event=self._pulse_test_stop)
             self.status_message.emit("P0 reward test completed." if result["completed"] else "P0 reward test cancelled.")
         except Exception as exc:
             self.error_message.emit(f"Reward test failed: {exc}")
@@ -633,7 +691,7 @@ class RecordingController(QtCore.QObject):
         harp: HarpCameraController | None = None
         capture: SpinnakerRecorder | None = None
         sound: SoundCard | None = None
-        trials: TrialCoordinator | BehavioralRunner | None = None
+        trials: TrialCoordinator | BehavioralRunner | CustomTaskRunner | None = None
         channels: set[int] = set()
         camera_status: dict[int, dict[str, Any]] = {}
 
@@ -663,20 +721,35 @@ class RecordingController(QtCore.QObject):
             check_start()
             harp.open(t0=t0)
             check_start()
-            if settings.program == PROGRAM_SOUND or settings.is_behavioral:
+            custom_task = settings.active_custom_task
+            if settings.program == PROGRAM_SOUND or settings.is_behavioral or (custom_task is not None and custom_task.uses_sound):
                 sound = self._sound_factory(settings.sound_port)
-                sound.open(t0=t0, path=None)
+                sound_path = (
+                    session.sound_playback_path()
+                    if (custom_task is not None and custom_task.uses_sound)
+                    else None
+                )
+                sound.open(t0=t0, path=sound_path)
                 if settings.is_behavioral:
                     profile = settings.behavioral_settings
                     sound.configure_behavioral(attenuation_db=profile.sound_attenuation_db,
                         idle_mute=profile.sound_idle_mute, idle_attenuation_db=profile.sound_idle_attenuation_db)
+                elif custom_task is not None and custom_task.uses_sound:
+                    sound.configure_behavioral(
+                        attenuation_db=custom_task.sound_attenuation_db,
+                        idle_mute=False,
+                        idle_attenuation_db=0.0,
+                    )
             check_start()
             if settings.is_trial_program:
                 def tail_ready(deadline):
                     harp.set_recording_deadline(deadline)
                     self._commands.put(("trial_tail", (session, deadline)))
                 on_error = lambda message: self._commands.put(("trial_error", (session, message)))
-                if settings.is_behavioral:
+                if custom_task is not None:
+                    trials = CustomTaskRunner(settings, harp, sound, session, t0=t0,
+                                              on_tail=tail_ready, on_error=on_error)
+                elif settings.is_behavioral:
                     trials = BehavioralRunner(settings, harp, sound, session, t0=t0,
                                               on_tail=tail_ready, on_error=on_error)
                 else:
@@ -987,7 +1060,7 @@ class RecordingController(QtCore.QObject):
             "do3": dict(harp_diagnostics.get("do3", {})),
             "p1": dict(harp_diagnostics.get("p1", {})),
             "p0": dict(harp_diagnostics.get("p0", {})),
-            **{c: dict(harp_diagnostics.get(c, {})) for c in (P2_DO, P2_DIO)},
+            **{c: dict(harp_diagnostics.get(c, {})) for c in OPTICAL_CHANNELS},
             "sound": sound.diagnostics if sound is not None else {},
             "trials": trials.diagnostics if trials is not None else {},
             "program": session.settings.program if session is not None else None,
@@ -1042,6 +1115,13 @@ class RecordingController(QtCore.QObject):
                 summary["result"] = "error"
         if session is not None and session.settings.program == PROGRAM_OPTICAL:
             failures = [summary.get(key, {}).get("error", "") for key in (P2_DO, P2_DIO, "do2", "do3", "trials")]
+            if error or any(failures):
+                summary["result"] = "error"
+        if session is not None and session.settings.is_custom_task:
+            failures = [
+                summary.get(key, {}).get("error", "")
+                for key in ("piezo", "p0", "p1", "do2", "do3", P2_DO, P2_DIO, "sound", "trials")
+            ]
             if error or any(failures):
                 summary["result"] = "error"
         with self._state_lock:

@@ -13,7 +13,8 @@ from two_camera.outputs import OPTICAL_PULSE_COLUMNS, PulseTrainOutput
 from two_camera.session import RecordingSession
 from two_camera.settings import (
     RecorderSettings, OpticalSettings, PulseTrainSettings, PROGRAM_OPTICAL,
-    PROGRAM_ALIGNMENT, P2_DO, P2_DIO, save_settings, load_settings,
+    PROGRAM_ALIGNMENT, P2_DO, P2_DIO, LED0, LED1, led_voltage_to_current_ma,
+    save_settings, load_settings,
 )
 from .test_controller import FakeCapture, wait_state
 from .test_harp import wait_until, timestamped_analog_event
@@ -21,13 +22,20 @@ from .test_programs import BehaviorWire, controller_for, finished, rows
 
 
 class OpticalWire(BehaviorWire):
-    """Emulate implemented valve mirroring; direct DIO registers do nothing."""
+    """Emulate implemented valve mirroring and LED0/LED1 current DAC registers."""
     def __init__(self):
         super().__init__()
-        self.pulse_mask |= 0x24
+        self.pulse_mask |= 0xE4
         self.config = {r: 0 for r in (82, 110, 111, 112, 113, 117, 118, 119)}
-        self.config.update({Reg.FIRMWARE_MAJOR: 3, Reg.FIRMWARE_MINOR: 4})
-        self.levels.update({P2_DO: False, P2_DIO: False})
+        self.config.update({
+            Reg.FIRMWARE_MAJOR: 3,
+            Reg.FIRMWARE_MINOR: 4,
+            Reg.LED0_CURRENT: 10,
+            Reg.LED1_CURRENT: 10,
+            Reg.LED0_MAX_CURRENT: 30,
+            Reg.LED1_MAX_CURRENT: 30,
+        })
+        self.levels.update({P2_DO: False, P2_DIO: False, LED0: False, LED1: False})
         self.drop_config = None
         self.source_high = False
         self.dio_stuck_high = False
@@ -49,7 +57,7 @@ class OpticalWire(BehaviorWire):
             return len(frame)
         if address in (Reg.OUTPUT_SET, Reg.OUTPUT_CLEAR):
             mask = int.from_bytes(frame[5:7], "little")
-            channel = {4: P2_DO, 32: P2_DIO}.get(mask)
+            channel = {4: P2_DO, 32: P2_DIO, 64: LED0, 128: LED1}.get(mask)
             if channel:
                 high = address == Reg.OUTPUT_SET
                 self.writes.append(frame)
@@ -58,7 +66,7 @@ class OpticalWire(BehaviorWire):
                     raise IOError("simulated optical edge failure")
                 if channel == P2_DIO:
                     self.source_high = high
-                if channel == P2_DO or self.config[119] == 3:
+                if channel in (P2_DO, LED0, LED1) or self.config[119] == 3:
                     if self.levels[channel] != high:
                         self.edges.append((channel, high, time.perf_counter()))
                     self.levels[channel] = high
@@ -347,20 +355,37 @@ def test_optical_gui_profiles_tests_locking_and_render(tmp_path):
         window._do3_width.setValue(47)
         window._syringe_offset.setValue(-0.2)
         do, dio = window._optical_controls[P2_DO], window._optical_controls[P2_DIO]
+        led0 = window._optical_controls[LED0]
+        assert not do.voltage.isEnabled() and not dio.voltage.isEnabled()
         do.count.setValue(5)
         do.width.setValue(20)
         dio.setChecked(True)
         dio.delay.setValue(0.3)
         dio.count.setValue(3)
+        led0.setChecked(True)
+        assert led0.voltage.isEnabled()
+        led0.delay.setValue(0.1)
+        led0.frequency.setValue(20.0)
+        led0.duty_cycle.setValue(25.0)
+        assert led0.interval.value() == pytest.approx(0.05)
+        assert led0.width.value() == pytest.approx(12.5)
+        led0.width.setValue(15)
+        led0.voltage.setValue(2.50)
+        assert led0.duty_cycle.value() == pytest.approx(30.0)
         requested = []
         controller.test_pulse = lambda port, width, **options: requested.append((port, width, options)) or True
         do.test_button.click()
         assert requested == [("COM5", 0.02, {"channel": P2_DO})]
+        led0.test_button.click()
+        assert requested[-1] == ("COM5", 0.015, {"channel": LED0, "voltage_v": 2.5})
         window._test_do3_button.click()
         assert requested[-1] == ("COM5", 0.047, {"channel": 3})
         collected = window._collect_settings()
         assert collected.optical.total_trials == 4 and collected.optical.p2_do.pulse_count == 5
         assert collected.optical.p2_dio.delay_s == 0.3 and collected.optical.do3_pulse_width_ms == 47
+        assert collected.optical.led0.enabled and collected.optical.led0.delay_s == pytest.approx(0.1)
+        assert collected.optical.led0.frequency_hz == pytest.approx(20.0)
+        assert collected.optical.led0.voltage_v == pytest.approx(2.5)
         assert collected.do3_pulse_width_ms == 37 and not collected.do2_enabled
         window._program.setCurrentIndex(window._program.findData(PROGRAM_ALIGNMENT))
         assert window._do3_width.value() == 37 and not window._do2_enabled.isChecked()
@@ -431,7 +456,7 @@ def test_optical_camera_gate_and_both_save_modes(tmp_path, monkeypatch, save_vid
             assert (folder / "VideoTimestamps_cam1.csv").exists() is save_video
             assert not (folder / "VideoTimestamps_cam0.csv").exists()
             assert optical_rows(folder / "P2DOPulses.csv")
-        assert wire.config[119] == 0 and wire.pulse_mask == 0x303c
+        assert wire.config[119] == 0 and wire.pulse_mask == 0x30fc
         assert not any(wire.levels.values())
     finally:
         controller.shutdown()
@@ -516,5 +541,61 @@ def test_optical_only_uses_its_own_disabled_pump_and_alignment(tmp_path):
         assert not (folder / "P2DIOPulses.csv").exists()
         assert len(optical_rows(folder / "P2DOPulses.csv")) == 3
         assert {c for c, high, _ in wire.edges if high} == {P2_DO}
+    finally:
+        controller.shutdown()
+
+
+def test_led0_led1_modifiable_voltage_range_and_pulses(tmp_path):
+    """Verify LED0/LED1 programmable 0.10–5.00 V (2–100 mA @ 50 Ω) control & logs."""
+    assert PulseTrainSettings(voltage_v=0.05).validate("LED0")
+    assert PulseTrainSettings(voltage_v=5.5).validate("LED0")
+    assert not PulseTrainSettings(voltage_v=0.10).validate("LED0")
+    assert not PulseTrainSettings(voltage_v=5.00).validate("LED1")
+    assert led_voltage_to_current_ma(0.10) == 2
+    assert led_voltage_to_current_ma(2.50) == 50
+    assert led_voltage_to_current_ma(5.00) == 100
+
+    settings = optical_settings(
+        tmp_path,
+        total_trials=1,
+        initial_delay_s=0.02,
+        do2_enabled=False,
+        do3_enabled=False,
+        post_trial_s=0.02,
+        p2_do=PulseTrainSettings(enabled=False),
+        p2_dio=PulseTrainSettings(enabled=False),
+        led0=PulseTrainSettings(enabled=True, width_ms=10, interval_s=0.025, pulse_count=2, voltage_v=2.50),
+        led1=PulseTrainSettings(enabled=True, width_ms=12, interval_s=0.03, pulse_count=1, voltage_v=1.25),
+    )
+    assert not settings.validate()
+
+    wire = OpticalWire()
+    controller, _ = controller_for(wire)
+    try:
+        assert not controller.test_pulse("COM5", 0.02, channel=LED0, voltage_v=0.05)
+        assert controller.test_pulse("COM5", 0.015, channel=LED0, voltage_v=3.00)
+        wait_state(controller, ControllerState.IDLE, timeout=4)
+        assert wire.config[Reg.LED0_MAX_CURRENT] == 100
+        assert wire.config[Reg.LED0_CURRENT] == 60
+        assert not any(wire.levels.values())
+
+        assert controller.start_recording(settings)
+        wait_state(controller, ControllerState.IDLE, timeout=5)
+        folder, summary = finished(tmp_path)
+        assert summary["result"] == "completed", summary
+        assert wire.config[Reg.LED0_MAX_CURRENT] == 100
+        assert wire.config[Reg.LED0_CURRENT] == 50
+        assert wire.config[Reg.LED1_MAX_CURRENT] == 100
+        assert wire.config[Reg.LED1_CURRENT] == 25
+        assert summary[LED0]["pulse_total"] == 2
+        assert summary[LED0]["voltage_v"] == pytest.approx(2.50)
+        assert summary[LED0]["current_ma"] == 50
+        assert summary[LED1]["pulse_total"] == 1
+        assert summary[LED1]["voltage_v"] == pytest.approx(1.25)
+        assert summary[LED1]["current_ma"] == 25
+        assert len(optical_rows(folder / "LED0Pulses.csv")) == 2
+        assert len(optical_rows(folder / "LED1Pulses.csv")) == 1
+        assert not (folder / "P2DOPulses.csv").exists()
+        assert not any(wire.levels.values())
     finally:
         controller.shutdown()

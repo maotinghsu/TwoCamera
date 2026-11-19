@@ -299,7 +299,7 @@ class BehavioralDashboard(QtWidgets.QWidget):
         for state, item in self.event_items.items():
             selected = points.get(state, [])
             item.setData([p[0] for p in selected], [p[1] for p in selected])
-        self.tabs.setTabVisible(1, result.get("program") == "gonogo")
+        self.tabs.setTabVisible(1, result.get("program") == "gonogo" or bool(result.get("performance")))
         self.set_performance(result.get("performance", []))
 
     def set_performance(self, points):
