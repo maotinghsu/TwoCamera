@@ -14,9 +14,10 @@ import logging
 import struct
 import threading
 import time
-from collections import deque
 from collections.abc import Callable, Mapping
 from typing import Any
+
+import numpy as np
 
 from .session import RecordingSession
 from .settings import (
@@ -474,8 +475,11 @@ class HarpCameraController:
                 )
             ),
         )
-        self._piezo_times: deque[float] = deque(maxlen=piezo_buffer_size)
-        self._piezo_volts: deque[float] = deque(maxlen=piezo_buffer_size)
+        self._piezo_capacity = piezo_buffer_size
+        self._piezo_times_buf = np.empty(piezo_buffer_size, dtype=np.float64)
+        self._piezo_volts_buf = np.empty(piezo_buffer_size, dtype=np.float64)
+        self._piezo_write_idx = 0
+        self._piezo_buf_count = 0
         self._piezo_file: Any | None = None
         self._piezo_writer: Any | None = None
         self._piezo_sample_count = 0
@@ -657,20 +661,96 @@ class HarpCameraController:
                 },
             }
 
-    def piezo_snapshot(self) -> dict[str, Any]:
+    @staticmethod
+    def _downsample_minmax(
+        times: np.ndarray, volts: np.ndarray, max_points: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return a peak-preserving min/max envelope with exact endpoints."""
+        n = int(times.size)
+        if n <= max_points or max_points < 6:
+            return times, volts
+        mid_t = times[1:-1]
+        mid_v = volts[1:-1]
+        mid_n = int(mid_v.size)
+        total_bins = (max_points - 2) // 2
+        if mid_n <= total_bins * 2:
+            return times, volts
+        step = (mid_n + total_bins - 1) // total_bins
+        bulk_bins = mid_n // step
+        bulk_n = bulk_bins * step
+        t2 = mid_t[:bulk_n].reshape(bulk_bins, step)
+        v2 = mid_v[:bulk_n].reshape(bulk_bins, step)
+        imin = np.argmin(v2, axis=1)
+        imax = np.argmax(v2, axis=1)
+        lo = np.minimum(imin, imax)
+        hi = np.maximum(imin, imax)
+        rows = np.arange(bulk_bins)
+        rem = mid_n - bulk_n
+        out_len = 2 + bulk_bins * 2 + (2 if rem else 0)
+        out_t = np.empty(out_len, dtype=np.float64)
+        out_v = np.empty(out_len, dtype=np.float64)
+        out_t[0] = times[0]
+        out_v[0] = volts[0]
+        end_bulk = 1 + bulk_bins * 2
+        out_t[1:end_bulk:2] = t2[rows, lo]
+        out_t[2:end_bulk:2] = t2[rows, hi]
+        out_v[1:end_bulk:2] = v2[rows, lo]
+        out_v[2:end_bulk:2] = v2[rows, hi]
+        if rem:
+            tv = mid_v[bulk_n:]
+            tt = mid_t[bulk_n:]
+            ri_min = int(np.argmin(tv))
+            ri_max = int(np.argmax(tv))
+            r_lo, r_hi = (ri_min, ri_max) if ri_min <= ri_max else (ri_max, ri_min)
+            out_t[-3] = tt[r_lo]
+            out_v[-3] = tv[r_lo]
+            out_t[-2] = tt[r_hi]
+            out_v[-2] = tv[r_hi]
+        out_t[-1] = times[-1]
+        out_v[-1] = volts[-1]
+        return out_t, out_v
+
+    def piezo_snapshot(self, *, max_points: int | None = None) -> dict[str, Any]:
         """Return one consistent copy of the bounded live trace."""
         with self._state_lock:
-            return {
-                "enabled": self.piezo.enabled,
-                "sample_count": self._piezo_sample_count,
-                "effective_rate_hz": self._piezo_rate_hz_locked(),
-                "last_voltage_v": (
-                    self._piezo_volts[-1] if self._piezo_volts else None
-                ),
-                "times": tuple(self._piezo_times),
-                "volts": tuple(self._piezo_volts),
-                "error": self._piezo_error_text_locked(),
-            }
+            count = self._piezo_buf_count
+            if count == 0:
+                times = np.empty(0, dtype=np.float64)
+                volts = np.empty(0, dtype=np.float64)
+                last_voltage_v = None
+            elif count < self._piezo_capacity:
+                times = self._piezo_times_buf[:count].copy()
+                volts = self._piezo_volts_buf[:count].copy()
+                last_voltage_v = float(volts[-1])
+            else:
+                idx = self._piezo_write_idx
+                if idx == 0:
+                    times = self._piezo_times_buf.copy()
+                    volts = self._piezo_volts_buf.copy()
+                else:
+                    cap = self._piezo_capacity
+                    tail = cap - idx
+                    times = np.empty(cap, dtype=np.float64)
+                    volts = np.empty(cap, dtype=np.float64)
+                    times[:tail] = self._piezo_times_buf[idx:]
+                    times[tail:] = self._piezo_times_buf[:idx]
+                    volts[:tail] = self._piezo_volts_buf[idx:]
+                    volts[tail:] = self._piezo_volts_buf[:idx]
+                last_voltage_v = float(volts[-1])
+            sample_count = self._piezo_sample_count
+            effective_rate_hz = self._piezo_rate_hz_locked()
+            error = self._piezo_error_text_locked()
+        if max_points is not None and times.size > max_points:
+            times, volts = self._downsample_minmax(times, volts, int(max_points))
+        return {
+            "enabled": self.piezo.enabled,
+            "sample_count": sample_count,
+            "effective_rate_hz": effective_rate_hz,
+            "last_voltage_v": last_voltage_v,
+            "times": times,
+            "volts": volts,
+            "error": error,
+        }
 
     def _piezo_error_text_locked(self) -> str:
         errors = []
@@ -1730,7 +1810,7 @@ class HarpCameraController:
 
     def _read_loop(self) -> None:
         serial_port = self._serial
-        buffer = b""
+        buffer = bytearray()
         # Match the rig-validated streaming reader: re-assert Active
         # immediately after the reader starts.  On this Behavior firmware the
         # first OperationControl write made during setup is acknowledged, but
@@ -1758,8 +1838,8 @@ class HarpCameraController:
                 time.sleep(0.01)
                 continue
             if chunk:
-                buffer += bytes(chunk)
-                buffer = self._consume_frames(buffer)
+                buffer.extend(chunk)
+                self._consume_bytearray(buffer)
             else:
                 time.sleep(0.001)
 
@@ -1781,50 +1861,65 @@ class HarpCameraController:
 
     def _consume_frames(self, buffer: bytes) -> bytes:
         """Parse complete frames and resynchronize after corrupt boundaries."""
-        while True:
-            if len(buffer) < 2:
-                return buffer
-            if buffer[0] not in VALID_MESSAGE_TYPES:
-                buffer = buffer[1:]
-                self.parser_errors += 1
-                continue
-            length = int(buffer[1])
-            if length < 4 or length > 126:
-                buffer = buffer[1:]
-                self.parser_errors += 1
-                continue
-            total = 2 + length
-            if len(buffer) < total:
-                # A corrupt byte can look like a valid message type followed by
-                # a plausible-but-wrong length. Do not wait indefinitely when a
-                # later complete, checksum-valid frame is already present.
-                recovered = self._find_complete_frame_start(buffer)
-                if recovered is not None:
-                    buffer = buffer[recovered:]
-                    self.parser_errors += recovered
+        buf = bytearray(buffer)
+        self._consume_bytearray(buf)
+        return bytes(buf)
+
+    def _consume_bytearray(self, buf: bytearray) -> None:
+        """Parse complete frames in-place and delete consumed prefix once."""
+        pos = 0
+        n = len(buf)
+        try:
+            while True:
+                if n - pos < 2:
+                    return
+                if buf[pos] not in VALID_MESSAGE_TYPES:
+                    pos += 1
+                    self.parser_errors += 1
                     continue
-                return buffer
-            frame = buffer[:total]
-            if (sum(frame[:-1]) & 0xFF) != frame[-1]:
-                buffer = buffer[1:]
-                self.parser_errors += 1
-                continue
-            buffer = buffer[total:]
-            self._handle_frame(frame)
+                length = int(buf[pos + 1])
+                if length < 4 or length > 126:
+                    pos += 1
+                    self.parser_errors += 1
+                    continue
+                total = 2 + length
+                if n - pos < total:
+                    # A corrupt byte can look like a valid message type followed by
+                    # a plausible-but-wrong length. Do not wait indefinitely when a
+                    # later complete, checksum-valid frame is already present.
+                    recovered = self._find_complete_frame_start(buf, start=pos)
+                    if recovered is not None:
+                        self.parser_errors += recovered - pos
+                        pos = recovered
+                        continue
+                    return
+                if (sum(memoryview(buf)[pos : pos + total - 1]) & 0xFF) != buf[pos + total - 1]:
+                    pos += 1
+                    self.parser_errors += 1
+                    continue
+                frame = bytes(buf[pos : pos + total])
+                pos += total
+                self._handle_frame(frame)
+        finally:
+            if pos > 0:
+                del buf[:pos]
 
     @staticmethod
-    def _find_complete_frame_start(buffer: bytes) -> int | None:
-        for index in range(1, max(1, len(buffer) - 1)):
+    def _find_complete_frame_start(
+        buffer: bytes | bytearray, *, start: int = 0
+    ) -> int | None:
+        n = len(buffer)
+        view = memoryview(buffer)
+        for index in range(start + 1, max(start + 1, n - 1)):
             if buffer[index] not in VALID_MESSAGE_TYPES:
                 continue
             length = int(buffer[index + 1])
             if length < 4 or length > 126:
                 continue
             total = 2 + length
-            if index + total > len(buffer):
+            if index + total > n:
                 continue
-            candidate = buffer[index : index + total]
-            if (sum(candidate[:-1]) & 0xFF) == candidate[-1]:
+            if (sum(view[index : index + total - 1]) & 0xFF) == buffer[index + total - 1]:
                 return index
         return None
 
@@ -1832,17 +1927,22 @@ class HarpCameraController:
         if len(frame) < 6:
             return
         address = int(frame[2])
-        with self._state_lock:
-            self.parsed_frames += 1
-            self.parsed_addresses[address] = (
-                self.parsed_addresses.get(address, 0) + 1
-            )
         if int(frame[0]) != MSG_EVENT:
+            with self._state_lock:
+                self.parsed_frames += 1
+                self.parsed_addresses[address] = (
+                    self.parsed_addresses.get(address, 0) + 1
+                )
             self._handle_output_reply(frame)
             return
         payload_type = int(frame[4])
         timestamped = bool(payload_type & 0x10)
         if not timestamped or len(frame) < 12:
+            with self._state_lock:
+                self.parsed_frames += 1
+                self.parsed_addresses[address] = (
+                    self.parsed_addresses.get(address, 0) + 1
+                )
             return
         seconds, fraction = struct.unpack("<IH", frame[5:11])
         # This Behavior firmware reports the fractional timestamp in 32-us
@@ -1853,27 +1953,50 @@ class HarpCameraController:
             address == int(Reg.ANALOG_DATA)
             and (payload_type & 0xEF) != int(PayloadType.S16)
         ):
+            with self._state_lock:
+                self.parsed_frames += 1
+                self.parsed_addresses[address] = (
+                    self.parsed_addresses.get(address, 0) + 1
+                )
             return
         host_elapsed = time.perf_counter() - self._t0
+
+        if address == int(Reg.ANALOG_DATA):
+            self._handle_piezo_sample(
+                0.0,
+                frame[11:-1],
+                harp_time=harp_time,
+                host_elapsed=host_elapsed,
+                count_address=address,
+            )
+            return
+
+        if address not in (int(Reg.CAMERA0_FRAME), int(Reg.CAMERA1_FRAME)):
+            with self._state_lock:
+                self.parsed_frames += 1
+                self.parsed_addresses[address] = (
+                    self.parsed_addresses.get(address, 0) + 1
+                )
+                if self._harp_offset is None:
+                    self._harp_offset = harp_time - host_elapsed
+            return
+
+        channel = 0 if address == int(Reg.CAMERA0_FRAME) else 1
+        pulse_writer = self._pulse_writers.get(channel)
         with self._state_lock:
+            self.parsed_frames += 1
+            self.parsed_addresses[address] = (
+                self.parsed_addresses.get(address, 0) + 1
+            )
             if self._harp_offset is None:
                 self._harp_offset = harp_time - host_elapsed
             elapsed = harp_time - self._harp_offset
-
-        if address == int(Reg.ANALOG_DATA):
-            self._handle_piezo_sample(elapsed, frame[11:-1])
-            return
-        if address not in (int(Reg.CAMERA0_FRAME), int(Reg.CAMERA1_FRAME)):
-            return
-        channel = 0 if address == int(Reg.CAMERA0_FRAME) else 1
-        if channel not in self._pulse_writers:
-            return
-
-        with self._state_lock:
+            if pulse_writer is None:
+                return
             pulse_index = self._pulse_counts[channel]
             self._pulse_counts[channel] = pulse_index + 1
 
-        self._pulse_writers[channel].writerow(
+        pulse_writer.writerow(
             [f"{elapsed:.6f}"]
         )
         if pulse_index == 0:
@@ -1888,9 +2011,23 @@ class HarpCameraController:
             self._last_flush[channel] = now
 
     def _handle_piezo_sample(
-        self, elapsed: float, payload: bytes
+        self,
+        elapsed: float,
+        payload: bytes,
+        *,
+        harp_time: float | None = None,
+        host_elapsed: float | None = None,
+        count_address: int | None = None,
     ) -> None:
         if not self.piezo.enabled or len(payload) < 2:
+            if count_address is not None:
+                with self._state_lock:
+                    self.parsed_frames += 1
+                    self.parsed_addresses[count_address] = (
+                        self.parsed_addresses.get(count_address, 0) + 1
+                    )
+                    if harp_time is not None and host_elapsed is not None and self._harp_offset is None:
+                        self._harp_offset = harp_time - host_elapsed
             return
         channel_count = len(payload) // 2
         channels = struct.unpack(
@@ -1905,13 +2042,27 @@ class HarpCameraController:
         self._piezo_last_received_perf = time.perf_counter()
 
         with self._state_lock:
+            if count_address is not None:
+                self.parsed_frames += 1
+                self.parsed_addresses[count_address] = (
+                    self.parsed_addresses.get(count_address, 0) + 1
+                )
+            if harp_time is not None and host_elapsed is not None:
+                if self._harp_offset is None:
+                    self._harp_offset = harp_time - host_elapsed
+                elapsed = harp_time - self._harp_offset
             previous_elapsed = self._piezo_last_elapsed
             if self._piezo_first_elapsed is None:
                 self._piezo_first_elapsed = elapsed
             self._piezo_last_elapsed = elapsed
             self._piezo_sample_count += 1
-            self._piezo_times.append(elapsed)
-            self._piezo_volts.append(voltage_v)
+            idx = self._piezo_write_idx
+            self._piezo_times_buf[idx] = elapsed
+            self._piezo_volts_buf[idx] = voltage_v
+            cap = self._piezo_capacity
+            self._piezo_write_idx = (idx + 1) % cap
+            if self._piezo_buf_count < cap:
+                self._piezo_buf_count += 1
             self._piezo_min_v = (
                 voltage_v
                 if self._piezo_min_v is None

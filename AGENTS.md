@@ -34,7 +34,21 @@
   exports rolling performance. Auditory Response plays shuffled sound protocols
   and counts presentations. TwoCamera imports available settings and protocols
   on first use, then uses its own saved copies.
-- Software verification on 2026-11-19 passed all 387 simulated-device tests in
+- Default video encoding uses out-of-process FFmpeg `h264_nvenc` fragmented `.mp4`
+  (`video_writer.py`: direct-`nv12` with static `0x80` UV plane, `-bf 0`,
+  `-color_range pc`, `constqp` QP `20`, short GOP) for DeepLabCut compatibility,
+  with selectable `CPU FMP4 (.avi)` (`OpenCvVideoWriter`) and automatic fallback
+  when FFmpeg/NVENC is unavailable or an ROI is below `160 × 128`. Live camera
+  previews render directly via `QImage` at 50 Hz (Cam 0) / 30 Hz (Cam 1), the
+  live Piezo trace plots continuous session-elapsed timestamps at 50 Hz (10 Hz /
+  0.1 s quantized scrolling X-axis with cached axes) using peak-preserving
+  min/max downsampling (`<= 1,000` points) backed by a NumPy ring buffer while saving the full 1,000 Hz `PiezoTrace.csv`/`.bin` stream
+  unchanged, status/metrics labels refresh at 10 Hz, and
+  `VideoTimestamps_cam*.csv` flushes at 1 Hz plus on Stop. Dock layouts
+  (positions, sizes, tab groups, and floating panels) persist independently per
+  program—including `custom:*` tasks—in `layout.json` across program switches
+  and restarts (`Reset panel layout` resets only the active program).
+- Software verification on 2026-11-19 passed all 396 simulated-device tests in
   `rig` using the workspace-local pytest temp directory below.
 - Before experimental use, verify camera rates, continuous Piezo recording
   during rewards, P0/DO3 edge alignment, and Sound Card slots and levels.
@@ -67,7 +81,8 @@
 ## Environment and commands
 
 - This is a Windows/Python 3.10 desktop application using PySide6, pyqtgraph,
-  FLIR Spinnaker/PySpin, OpenCV, PySerial, and Harp Behavior hardware.
+  FLIR Spinnaker/PySpin, OpenCV, `imageio-ffmpeg`, PySerial, and Harp Behavior
+  hardware.
 - Use the existing `rig` environment. Do not replace PySpin or independently
   upgrade NumPy as part of a routine change; the installed native SDK and
   Python packages must remain compatible.
@@ -100,8 +115,10 @@
 - `controller.py`: serialized lifecycle worker, preview/task transitions,
   output tests, stopping, and resource cleanup. Its recording lifecycle also
   runs tasks whose cameras are preview-only.
-- `cameras.py`: camera configuration, acquisition, preview, optional video
-  writers, and video frame timestamps.
+- `cameras.py` and `video_writer.py`: camera configuration, acquisition, preview,
+  optional GPU `h264_nvenc` (`.mp4`) and OpenCV `FMP4` (`.avi`) video writers,
+  automatic fallback for `< 160 × 128` ROIs or missing NVENC, and 1 Hz-flushed
+  video frame timestamps.
 - `harp.py` and `outputs.py`: board protocol, streaming, acknowledged output
   commands, pulse timing, cancellation, and pulse logs.
 - `trials.py` schedules infusion, optical, and random delivery trials. `sound.py` handles
@@ -111,6 +128,8 @@
 - `tests/`: simulated serial, camera, writer, GUI, and program tests. Follow
   these dependency-injection patterns rather than opening real devices in tests.
   `test_video_mode.py` covers the camera startup gate and both save modes.
+  `test_video_writer.py` covers NVENC detection, `NvencFfmpegWriter`, `.mp4`
+  roundtrip, and automatic `FMP4 .avi` fallback.
   `test_behavioral*.py` covers behavior, settings import, logs, and results UI.
   `test_optical.py` covers P2/LED scheduling, firmware checks, and cleanup.
   `test_taskdesigner.py` covers port registration, templates, JSON I/O, and
@@ -129,9 +148,21 @@
 - Camera mode is independent of triggering. During a task, both video-saving
   and preview-only cameras use Harp triggers. Standalone preview free-runs.
   Preview-only tasks retain camera-trigger/Piezo/output/trial logs but create
-  no AVI files or video frame-timestamp files.
-- Preserve backward-compatible defaults when adding settings. Keep each
-  program's parameters independent, and lock task settings while running.
+  no video files or video frame-timestamp files. In Record videos mode,
+  preserve `video_encoder` default (`nvenc_h264` `.mp4`) with `fmp4_avi`
+  `.avi` fallback, and keep `VideoTimestamps_cam*.csv` flushing at 1 Hz plus on
+  Stop.
+- Preserve 50/30 Hz direct-`QImage` camera previews, 50 Hz session-elapsed Piezo
+  curve updates on a 10 Hz / 0.1 s quantized scrolling X-axis with cached axes
+  (up to 1,000 peak-preserved points from the NumPy ring buffer; default `piezo_snapshot()` returns full
+  unbinned history unless `max_points` is set), and 10 Hz throttled status/metrics
+  label updates (while direct `_refresh()` refreshes text immediately). Do not
+  alter the full 1,000 Hz Piezo saving (`PiezoTrace.csv`/`.bin`) or 1 kHz lick
+  detection.
+- Preserve backward-compatible defaults when adding settings or layout keys (`layout.json`
+  stores per-program dock arrangements while retaining top-level v2 keys for the
+  active program). Keep each program's parameters and saved panel layout
+  independent, and lock task settings while running.
 - Go/NoGo and Auditory Response require Piezo even without cameras. Wait for a
   valid sample within two seconds after camera startup and fail on a one-second
   stream stall. Preserve full-rate `PiezoTrace.csv` and the legacy binary stream

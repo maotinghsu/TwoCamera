@@ -13,6 +13,15 @@ from typing import Any
 
 from .session import RecordingSession
 from .settings import CameraSettings
+from .video_writer import (
+    MIN_NVENC_HEIGHT,
+    MIN_NVENC_WIDTH,
+    VIDEO_ENCODER_FMP4_AVI,
+    VIDEO_ENCODER_NVENC_MP4,
+    NvencFfmpegWriter,
+    OpenCvVideoWriter,
+    detect_nvenc_ffmpeg,
+)
 
 log = logging.getLogger(__name__)
 
@@ -52,9 +61,11 @@ class SpinnakerRecorder:
         fourcc: str = "FMP4",
         pixel_format: str = "Mono8",
         save_video: bool,
+        video_encoder: str = VIDEO_ENCODER_FMP4_AVI,
         max_queue: int = 200,
         pyspin: Any | None = None,
         cv2_module: Any | None = None,
+        nvenc_writer_factory: Any | None = None,
     ) -> None:
         ordered = tuple(sorted(specs, key=lambda spec: spec.channel))
         channels = [spec.channel for spec in ordered]
@@ -66,9 +77,17 @@ class SpinnakerRecorder:
         self.fourcc = fourcc
         self.pixel_format = pixel_format
         self.save_video = bool(save_video)
+        self.video_encoder = str(video_encoder)
         self.max_queue = int(max_queue)
         self._PySpin = pyspin
         self._cv2 = cv2_module
+        self._cv2_injected = cv2_module is not None
+        self._nvenc_writer_factory = nvenc_writer_factory
+        self._resolved_encoder = (
+            self.video_encoder if self.save_video else "preview"
+        )
+        self._nvenc_ffmpeg_path: str | None = None
+        self._encoder_fallback_reason = ""
 
         self._system = None
         self._camera_list = None
@@ -152,6 +171,22 @@ class SpinnakerRecorder:
                 self._cameras[spec.channel] = camera
 
             if self.save_video:
+                if (
+                    self._resolved_encoder == VIDEO_ENCODER_NVENC_MP4
+                    and self._nvenc_writer_factory is None
+                    and any(
+                        int(self._cameras[s.channel].Width.GetValue()) < MIN_NVENC_WIDTH
+                        or int(self._cameras[s.channel].Height.GetValue()) < MIN_NVENC_HEIGHT
+                        for s in self.specs
+                    )
+                ):
+                    self._resolved_encoder = VIDEO_ENCODER_FMP4_AVI
+                    self._encoder_fallback_reason = (
+                        f"Camera ROI is smaller than NVENC minimum "
+                        f"({MIN_NVENC_WIDTH}x{MIN_NVENC_HEIGHT}); fell back to CPU FMP4 AVI."
+                    )
+                    log.warning("%s", self._encoder_fallback_reason)
+                    self._ensure_cv2()
                 for spec in self.specs:
                     self._open_outputs(spec, session)
 
@@ -311,6 +346,8 @@ class SpinnakerRecorder:
                     "mode": self.mode,
                     "triggered": self.triggered,
                     "save_video": self.save_video,
+                    "video_encoder": self._resolved_encoder,
+                    "encoder_fallback": self._encoder_fallback_reason,
                 }
                 for spec in self.specs
             }
@@ -320,6 +357,16 @@ class SpinnakerRecorder:
         for item in snapshot.values():
             item.pop("frame", None)
         return snapshot
+
+    def _ensure_cv2(self) -> None:
+        if self._cv2 is None:
+            try:
+                import cv2
+            except ImportError as exc:
+                raise RuntimeError(
+                    "OpenCV is unavailable in the active environment."
+                ) from exc
+            self._cv2 = cv2
 
     def _load_dependencies(self) -> None:
         if self._PySpin is None:
@@ -331,14 +378,30 @@ class SpinnakerRecorder:
                     "rig conda environment and installed Spinnaker SDK."
                 ) from exc
             self._PySpin = PySpin
-        if self.save_video and self._cv2 is None:
-            try:
-                import cv2
-            except ImportError as exc:
-                raise RuntimeError(
-                    "OpenCV is unavailable in the active environment."
-                ) from exc
-            self._cv2 = cv2
+        if not self.save_video:
+            return
+        self._encoder_fallback_reason = ""
+        use_nvenc = self.video_encoder == VIDEO_ENCODER_NVENC_MP4 and (
+            self._nvenc_writer_factory is not None or not self._cv2_injected
+        )
+        if use_nvenc:
+            if self._nvenc_writer_factory is None:
+                ffmpeg_path = detect_nvenc_ffmpeg()
+                if ffmpeg_path is None:
+                    self._resolved_encoder = VIDEO_ENCODER_FMP4_AVI
+                    self._encoder_fallback_reason = (
+                        "GPU H.264 NVENC (FFmpeg) is unavailable; fell back to CPU FMP4 AVI."
+                    )
+                    log.warning("%s", self._encoder_fallback_reason)
+                else:
+                    self._resolved_encoder = VIDEO_ENCODER_NVENC_MP4
+                    self._nvenc_ffmpeg_path = ffmpeg_path
+            else:
+                self._resolved_encoder = VIDEO_ENCODER_NVENC_MP4
+        else:
+            self._resolved_encoder = VIDEO_ENCODER_FMP4_AVI
+        if self._resolved_encoder == VIDEO_ENCODER_FMP4_AVI:
+            self._ensure_cv2()
 
     def _initialize_with_retry(
         self, camera: Any, spec: CameraSpec, triggered: bool
@@ -377,22 +440,64 @@ class SpinnakerRecorder:
         width = int(camera.Width.GetValue())
         height = int(camera.Height.GetValue())
         is_color = self.pixel_format.lower() != "mono8"
-        codec = self._cv2.VideoWriter_fourcc(*self.fourcc)
-        writer = self._cv2.VideoWriter(
-            str(session.video_path(spec.channel)),
-            codec,
-            float(spec.frame_rate_hz),
-            (width, height),
-            isColor=is_color,
-        )
-        if hasattr(writer, "isOpened") and not writer.isOpened():
+        writer = None
+        if self._resolved_encoder == VIDEO_ENCODER_NVENC_MP4:
+            mp4_path = session.video_path(
+                spec.channel, encoder=VIDEO_ENCODER_NVENC_MP4
+            )
             try:
-                writer.release()
-            except Exception:
-                pass
-            raise RuntimeError(
-                f"Could not open the AVI writer for Camera {spec.channel}: "
-                f"{session.video_path(spec.channel)}"
+                if self._nvenc_writer_factory is not None:
+                    writer = self._nvenc_writer_factory(
+                        mp4_path,
+                        width,
+                        height,
+                        float(spec.frame_rate_hz),
+                        pixel_format=self.pixel_format,
+                    )
+                else:
+                    writer = NvencFfmpegWriter(
+                        mp4_path,
+                        width,
+                        height,
+                        float(spec.frame_rate_hz),
+                        ffmpeg_path=str(self._nvenc_ffmpeg_path),
+                        pixel_format=self.pixel_format,
+                    )
+                if hasattr(writer, "isOpened") and not writer.isOpened():
+                    raise RuntimeError(
+                        f"NVENC writer failed to open for Camera {spec.channel}: {mp4_path}"
+                    )
+            except Exception as exc:
+                if writer is not None:
+                    try:
+                        writer.release()
+                    except Exception:
+                        pass
+                    writer = None
+                if self._nvenc_writer_factory is not None or self._writers:
+                    raise RuntimeError(
+                        f"Could not open the MP4 NVENC writer for Camera {spec.channel}: {exc}"
+                    ) from exc
+                self._resolved_encoder = VIDEO_ENCODER_FMP4_AVI
+                self._encoder_fallback_reason = (
+                    f"GPU H.264 NVENC failed to open ({exc}); fell back to CPU FMP4 AVI."
+                )
+                log.warning("%s", self._encoder_fallback_reason)
+                self._ensure_cv2()
+
+        if writer is None:
+            avi_path = session.video_path(
+                spec.channel, encoder=VIDEO_ENCODER_FMP4_AVI
+            )
+            writer = OpenCvVideoWriter(
+                self._cv2,
+                avi_path,
+                self.fourcc,
+                float(spec.frame_rate_hz),
+                width,
+                height,
+                is_color=is_color,
+                channel=spec.channel,
             )
         self._writers[spec.channel] = writer
 
@@ -515,24 +620,29 @@ class SpinnakerRecorder:
         self, channel: int, host_elapsed: float, camera_timestamp: int
     ) -> None:
         with self._metrics_lock:
-            window = self._fps_windows[channel]
-            window.append((host_elapsed, camera_timestamp))
-            if len(window) < 2:
-                return
-            first_host, first_camera = window[0]
-            last_host, last_camera = window[-1]
-            if last_host > first_host:
-                self._measured_fps_host[channel] = (
-                    len(window) - 1
-                ) / (last_host - first_host)
-            if (
-                first_camera
-                and last_camera
-                and last_camera > first_camera
-            ):
-                self._measured_fps_camera[channel] = (
-                    len(window) - 1
-                ) / ((last_camera - first_camera) / 1_000_000_000.0)
+            self._update_fps_locked(channel, host_elapsed, camera_timestamp)
+
+    def _update_fps_locked(
+        self, channel: int, host_elapsed: float, camera_timestamp: int
+    ) -> None:
+        window = self._fps_windows[channel]
+        window.append((host_elapsed, camera_timestamp))
+        if len(window) < 2:
+            return
+        first_host, first_camera = window[0]
+        last_host, last_camera = window[-1]
+        if last_host > first_host:
+            self._measured_fps_host[channel] = (
+                len(window) - 1
+            ) / (last_host - first_host)
+        if (
+            first_camera
+            and last_camera
+            and last_camera > first_camera
+        ):
+            self._measured_fps_camera[channel] = (
+                len(window) - 1
+            ) / ((last_camera - first_camera) / 1_000_000_000.0)
 
     def _grab_loop(
         self,
@@ -585,18 +695,20 @@ class SpinnakerRecorder:
                 camera_timestamp = int(image.GetTimeStamp())
             except Exception:
                 camera_timestamp = 0
-            array = image.GetNDArray().copy()
+            want_preview = (frame_index % stride == 0)
+            want_save = (frame_queue is not None)
+            array = image.GetNDArray().copy() if (want_preview or want_save) else None
             image.Release()
-            self._update_fps(channel, host_elapsed, camera_timestamp)
 
             with self._metrics_lock:
+                self._update_fps_locked(channel, host_elapsed, camera_timestamp)
                 self._captured_frames[channel] = frame_index + 1
                 self._errors[channel] = ""
-                if frame_index % stride == 0:
+                if want_preview and array is not None:
                     self._latest_frames[channel] = array
                     self._latest_frame_counts[channel] += 1
 
-            if frame_queue is not None:
+            if want_save and array is not None:
                 try:
                     frame_queue.put_nowait(
                         (
@@ -622,28 +734,38 @@ class SpinnakerRecorder:
         writer = self._writers[channel]
         timestamp_writer = self._timestamp_writers[channel]
         timestamp_file = self._timestamp_files[channel]
-        while True:
-            try:
-                item = frame_queue.get(timeout=0.5)
-            except queue.Empty:
-                if self._stop_flag.is_set():
+        last_flush = time.perf_counter()
+        try:
+            while True:
+                try:
+                    item = frame_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if self._stop_flag.is_set():
+                        return
+                    continue
+                if item is None:
                     return
-                continue
-            if item is None:
-                return
-            _frame_index, host_elapsed, camera_timestamp, array = item
+                _frame_index, host_elapsed, camera_timestamp, array = item
+                try:
+                    writer.write(array)
+                    timestamp_writer.writerow(
+                        [
+                            f"{host_elapsed:.6f}",
+                            camera_timestamp,
+                        ]
+                    )
+                    now = time.perf_counter()
+                    if now - last_flush >= 1.0:
+                        timestamp_file.flush()
+                        last_flush = now
+                    with self._metrics_lock:
+                        self._saved_frames[channel] += 1
+                except Exception as exc:
+                    with self._metrics_lock:
+                        self._errors[channel] = f"Video write failed: {exc}"
+                    log.exception("Camera %d video write failed", channel)
+        finally:
             try:
-                writer.write(array)
-                timestamp_writer.writerow(
-                    [
-                        f"{host_elapsed:.6f}",
-                        camera_timestamp,
-                    ]
-                )
                 timestamp_file.flush()
-                with self._metrics_lock:
-                    self._saved_frames[channel] += 1
-            except Exception as exc:
-                with self._metrics_lock:
-                    self._errors[channel] = f"Video write failed: {exc}"
-                log.exception("Camera %d video write failed", channel)
+            except Exception:
+                pass

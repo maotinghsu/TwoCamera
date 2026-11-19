@@ -275,6 +275,7 @@ class BehavioralDashboard(QtWidgets.QWidget):
         layout.addWidget(self.tabs)
         self.setMinimumSize(200, 160)
         self._last_key = None
+        self._last_perf_key = None
 
     def _resize_dview(self):
         self.dview.setGeometry(self.performance.getViewBox().sceneBoundingRect())
@@ -284,7 +285,7 @@ class BehavioralDashboard(QtWidgets.QWidget):
         states = result.get("states", [])
         key = (result.get("current_trial"), result.get("completed_trials"), result.get("manual_rewards"),
                tuple(states[-1].items()) if states else (), result.get("state"), tuple(result.get("counts", {}).items()),
-               round(result.get("elapsed_s", 0), 1))
+               round(result.get("elapsed_s", 0), 2))
         if key == self._last_key:
             return
         self._last_key = key
@@ -299,8 +300,12 @@ class BehavioralDashboard(QtWidgets.QWidget):
         for state, item in self.event_items.items():
             selected = points.get(state, [])
             item.setData([p[0] for p in selected], [p[1] for p in selected])
-        self.tabs.setTabVisible(1, result.get("program") == "gonogo" or bool(result.get("performance")))
-        self.set_performance(result.get("performance", []))
+        perf = result.get("performance", [])
+        self.tabs.setTabVisible(1, result.get("program") == "gonogo" or bool(perf))
+        perf_key = (len(perf), perf[-1].get("trial") if perf else None)
+        if perf_key != self._last_perf_key:
+            self._last_perf_key = perf_key
+            self.set_performance(perf)
 
     def set_performance(self, points):
         for item, key in ((self.hit, "hit_rate_pct"), (self.fa, "false_alarm_rate_pct"), (self.dprime, "d_prime")):

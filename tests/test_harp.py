@@ -509,3 +509,37 @@ def test_harp_fractional_timestamp_uses_32_microsecond_ticks(tmp_path):
     rows = session.camera_pulses_path(0).read_text().strip().splitlines()[1:]
     values = [float(row) for row in rows]
     assert abs((values[1] - values[0]) - 0.004992) < 0.000001
+
+
+def test_piezo_ring_buffer_preserves_single_sample_spike_when_downsampled():
+    controller = HarpCameraController(
+        "COM5",
+        set(),
+        None,
+        piezo=PiezoSettings(enabled=True),
+        camera_events=False,
+    )
+    controller._t0 = time.perf_counter()
+    # Push 10,050 samples (exceeding ring capacity of 10,000) with a single sharp spike
+    spike_index = 4_321
+    for index in range(1, 10_051):
+        seconds, tick = divmod(index * 31, 31_250)
+        adc_val = 4000 if index == spike_index else 0
+        controller._handle_frame(
+            timestamped_analog_event(1 + seconds, tick, (adc_val, 0, 0))
+        )
+
+    full = controller.piezo_snapshot()
+    binned = controller.piezo_snapshot(max_points=1000)
+    assert full["sample_count"] == 10_050
+    assert len(full["times"]) == 10_000
+    assert len(full["volts"]) == 10_000
+    assert len(binned["times"]) <= 1000
+    assert len(binned["times"]) == len(binned["volts"])
+    assert binned["times"][0] == pytest.approx(full["times"][0])
+    assert binned["times"][-1] == pytest.approx(full["times"][-1])
+    assert float(binned["volts"].max()) == pytest.approx(float(full["volts"].max()))
+    assert all(
+        binned["times"][i] <= binned["times"][i + 1]
+        for i in range(len(binned["times"]) - 1)
+    )

@@ -11,6 +11,11 @@ import pathlib
 import re
 from typing import Any, Iterable
 from .behavior_settings import GoNoGoSettings, AuditoryResponseSettings
+from .video_writer import (
+    VIDEO_ENCODER_FMP4_AVI,
+    VIDEO_ENCODER_NVENC_MP4,
+    VIDEO_ENCODERS,
+)
 
 P2_DO = "p2_do"
 P2_DIO = "p2_dio"
@@ -385,6 +390,7 @@ class RecorderSettings:
     control_sound_trials: int = 1
     sound_trial_order: str = SOUND_ORDER_SHUFFLED
     save_video: bool = True
+    video_encoder: str = VIDEO_ENCODER_NVENC_MP4
     camera_codec: str = "FMP4"
     pixel_format: str = "Mono8"
     piezo: PiezoSettings = dataclasses.field(default_factory=PiezoSettings)
@@ -509,8 +515,11 @@ class RecorderSettings:
         for camera in self.cameras:
             errors.extend(camera.validate())
         errors.extend(self.piezo.validate())
-        if for_recording and selected and self.save_video and len(self.camera_codec) != 4:
-            errors.append("The video codec must contain exactly four characters.")
+        if for_recording and selected and self.save_video:
+            if self.video_encoder not in VIDEO_ENCODERS:
+                errors.append("Select a supported video encoder.")
+            if len(self.camera_codec) != 4:
+                errors.append("The video codec must contain exactly four characters.")
         if not self.is_trial_program and self.duration_s < 0:
             errors.append("Automatic recording duration cannot be negative.")
         if self.independent_do3_markers:
@@ -765,6 +774,7 @@ class RecorderSettings:
                 value.get("do2_single_width_s", base.do2_single_width_s)
             ),
             save_video=bool(value.get("save_video", base.save_video)),
+            video_encoder=str(value.get("video_encoder", base.video_encoder)),
             camera_codec=str(value.get("camera_codec", base.camera_codec)),
             pixel_format=str(value.get("pixel_format", base.pixel_format)),
             piezo=piezo,

@@ -7,6 +7,7 @@ import base64
 import dataclasses
 import json
 import logging
+import math
 import pathlib
 import sys
 import time
@@ -18,6 +19,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .controller import ControllerState, RecordingController
 from .behavior_gui import BehavioralEditor, BehavioralDashboard
+from .harp import HarpCameraController
 from .optical_gui import OpticalChannelControls
 from .taskdesigner import (
     ALL_REGISTERABLE_PORTS,
@@ -58,6 +60,7 @@ from .settings import (
     SOUND_DO3_SOUND,
     SOUND_DO3_MODES,
     SOUND_TRIAL_ORDERS,
+    VIDEO_ENCODERS,
     config_path,
     layout_path,
     led_voltage_to_current_ma,
@@ -70,7 +73,7 @@ _FAULT_LOG_HANDLE = None
 
 
 class AspectImage(QtWidgets.QLabel):
-    """Draw a pixmap centered and letterboxed without changing its aspect."""
+    """Draw a frame centered and letterboxed without changing its aspect."""
 
     def __init__(self, placeholder: str, parent=None) -> None:
         super().__init__(parent)
@@ -80,26 +83,38 @@ class AspectImage(QtWidgets.QLabel):
             "background:#111; color:#777; border:1px solid #333;"
         )
         self.setText(placeholder)
+        self._image: QtGui.QImage | None = None
         self._pixmap: QtGui.QPixmap | None = None
 
-    def set_frame(self, pixmap: QtGui.QPixmap) -> None:
-        self._pixmap = pixmap
+    def set_frame(self, frame: QtGui.QImage | QtGui.QPixmap) -> None:
+        if isinstance(frame, QtGui.QImage):
+            self._image = frame
+            self._pixmap = None
+        else:
+            self._pixmap = frame
+            self._image = None
         self.update()
 
     def paintEvent(self, event) -> None:
-        if self._pixmap is None:
+        if self._image is None and self._pixmap is None:
             super().paintEvent(event)
             return
         painter = QtGui.QPainter(self)
         painter.fillRect(self.rect(), QtGui.QColor("#111"))
-        scaled = self._pixmap.scaled(
+        src = self._image if self._image is not None else self._pixmap
+        target_size = src.size().scaled(
             self.size(),
             QtCore.Qt.KeepAspectRatio,
-            QtCore.Qt.SmoothTransformation,
         )
-        x = (self.width() - scaled.width()) // 2
-        y = (self.height() - scaled.height()) // 2
-        painter.drawPixmap(x, y, scaled)
+        x = (self.width() - target_size.width()) // 2
+        y = (self.height() - target_size.height()) // 2
+        target_rect = QtCore.QRect(
+            x, y, target_size.width(), target_size.height()
+        )
+        if self._image is not None:
+            painter.drawImage(target_rect, self._image)
+        else:
+            painter.drawPixmap(target_rect, self._pixmap)
 
 
 class CameraControls(QtWidgets.QWidget):
@@ -219,9 +234,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._metrics: dict[int, QtWidgets.QLabel] = {}
         self._last_output_folder = ""
         self._last_piezo_sample_count = -1
-        self._last_piezo_render_perf = 0.0
+        self._last_piezo_xrange: tuple[float, float] | None = None
+        self._text_refresh_interval_s = 0.10
+        self._last_text_refresh_perf = 0.0
+        self._label_cache: dict[int, str] = {}
+        self._piezo_visual_enabled: bool | None = None
         self._piezo_selected_for_run = self._initial.piezo.enabled
         self._custom_syncing = False
+        self._program_layouts: dict[str, dict[str, Any]] = {}
+        self._layout_ready = False
 
         self._build_ui()
         self._connect_controller()
@@ -230,7 +251,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._refresh_timer = QtCore.QTimer(self)
         self._refresh_timer.setTimerType(QtCore.Qt.PreciseTimer)
-        self._refresh_timer.timeout.connect(self._refresh)
+        self._refresh_timer.timeout.connect(self._on_refresh_timer)
         self._refresh_timer.start(20)
 
     def _build_ui(self) -> None:
@@ -621,7 +642,19 @@ class MainWindow(QtWidgets.QMainWindow):
         session_form.addRow(self._custom_task_box)
         self._session_form = session_form
         self._program.currentIndexChanged.connect(self._change_program)
-        session_form.addRow("Video format", QtWidgets.QLabel("Mono8 / FMP4 AVI"))
+        self._video_encoder = QtWidgets.QComboBox()
+        for key, label in VIDEO_ENCODERS.items():
+            self._video_encoder.addItem(label, key)
+        self._video_encoder.setCurrentIndex(
+            max(0, self._video_encoder.findData(self._initial.video_encoder))
+        )
+        self._video_encoder.setToolTip(
+            "GPU H.264 NVENC (.mp4) encodes Mono8 frames on the RTX GPU with -bf 0 "
+            "frame-accurate seeking and fragmented MP4 crash resilience for DeepLabCut; "
+            "falls back to CPU FMP4 (.avi) automatically if FFmpeg/NVENC is unavailable."
+        )
+        self._camera_mode.currentIndexChanged.connect(self._update_camera_mode)
+        session_form.addRow("Video format", self._video_encoder)
         self._update_output_controls()
         self._session_scroll = QtWidgets.QScrollArea()
         self._session_scroll.setWidgetResizable(True)
@@ -675,8 +708,14 @@ class MainWindow(QtWidgets.QMainWindow):
             padding=0,
         )
         self._piezo_plot.setXRange(
-            -self._initial.piezo.trace_window_s, 0.0, padding=0
+            0.0, self._initial.piezo.trace_window_s, padding=0
         )
+        self._last_piezo_xrange = (0.0, float(self._initial.piezo.trace_window_s))
+        self._piezo_plot.enableAutoRange(x=False, y=False)
+        for axis_name in ("left", "bottom"):
+            self._piezo_plot.getPlotItem().getAxis(axis_name).setCacheMode(
+                QtWidgets.QGraphicsItem.DeviceCoordinateCache
+            )
         self._piezo_zero_line = pg.InfiniteLine(
             pos=0.0, angle=0, pen=pg.mkPen("#888888", width=1)
         )
@@ -939,8 +978,11 @@ class MainWindow(QtWidgets.QMainWindow):
                     do3_pulse_width_ms=self._do3_width.value(), do3_interval_s=self._do3_interval.value())
 
     def _change_program(self, *_args) -> None:
-        self._remember_profile()
+        prev_program = self._shown_program
         program = self._program.currentData()
+        if self._layout_ready and prev_program and prev_program != program:
+            self._program_layouts[prev_program] = self._capture_program_layout()
+        self._remember_profile()
         was_behavioral = self._shown_program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
         was_custom = self._active_custom_task(self._shown_program)
         was_piezo_locked = was_behavioral or (was_custom is not None and was_custom.requires_piezo)
@@ -1013,8 +1055,20 @@ class MainWindow(QtWidgets.QMainWindow):
         for key, editor in self._behavior_editors.items():
             editor.setVisible(key == program)
         self._behavior_dashboard.setVisible(uses_dashboard)
-        self._docks["task_results"].setVisible(uses_dashboard)
-        self._docks["task_results" if uses_dashboard else "status"].raise_()
+        restored_layout = False
+        if (
+            self._layout_ready
+            and prev_program != program
+            and program in self._program_layouts
+        ):
+            restored_layout = self._apply_program_layout(
+                self._program_layouts[program]
+            )
+        if not restored_layout:
+            self._docks["task_results"].setVisible(uses_dashboard)
+            self._docks["task_results" if uses_dashboard else "status"].raise_()
+        elif not uses_dashboard:
+            self._docks["status"].raise_()
         self._behavior_controls.setVisible(behavioral or is_custom)
         self._reward_shortcut.setEnabled(behavioral or is_custom)
         if requires_piezo:
@@ -1057,6 +1111,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._finish_trial_button.setEnabled(False)
         self._manual_reward_button.setEnabled(False)
         self._update_behavior_threshold()
+        if self._layout_ready and prev_program and prev_program != program:
+            self._save_layout()
 
     def _update_behavior_threshold(self):
         program = self._program.currentData()
@@ -1419,6 +1475,9 @@ class MainWindow(QtWidgets.QMainWindow):
         program = self._program.currentData()
         uses_dashboard = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY) or self._is_custom_program(program)
         self._docks["task_results" if uses_dashboard else "status"].raise_()
+        if self._layout_ready and self._shown_program:
+            self._program_layouts[self._shown_program] = self._capture_program_layout()
+            self._save_layout()
 
     def _show_program_docks(self):
         program = self._program.currentData()
@@ -1474,6 +1533,7 @@ class MainWindow(QtWidgets.QMainWindow):
             sound_trial_order=self._sound_trial_order.currentData(),
             custom_tasks=dict(self._custom_tasks),
             save_video=bool(self._camera_mode.currentData()),
+            video_encoder=str(self._video_encoder.currentData()),
             camera_codec="FMP4",
             pixel_format="Mono8",
             piezo=dataclasses.replace(
@@ -1506,17 +1566,30 @@ class MainWindow(QtWidgets.QMainWindow):
             del blocker
             return
         self._set_piezo_visual_enabled(checked)
+        self._last_text_refresh_perf = 0.0
+
+    def _set_label_text(self, label: QtWidgets.QLabel, text: str) -> None:
+        key = id(label)
+        if self._label_cache.get(key) != text:
+            self._label_cache[key] = text
+            label.setText(text)
 
     def _set_piezo_visual_enabled(self, enabled: bool) -> None:
+        if self._piezo_visual_enabled is enabled:
+            return
+        self._piezo_visual_enabled = enabled
         color = (40, 120, 220) if enabled else "#777777"
         self._piezo_curve.setPen(pg.mkPen(color, width=1))
         if not enabled:
             self._piezo_curve.setData([], [])
-            self._piezo_metrics.setText("Not selected")
+            self._set_label_text(self._piezo_metrics, "Not selected")
 
     @QtCore.Slot()
     def _update_camera_mode(self, *_args) -> None:
-        self._camera_mode.setEnabled(any(card.isChecked() for card in self._camera_controls.values()))
+        any_camera = any(card.isChecked() for card in self._camera_controls.values())
+        self._camera_mode.setEnabled(any_camera)
+        if hasattr(self, "_video_encoder"):
+            self._video_encoder.setEnabled(any_camera and bool(self._camera_mode.currentData()))
 
     @QtCore.Slot()
     def _update_sound_controls(self, *_args) -> None:
@@ -1605,6 +1678,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings = self._collect_settings()
         self._piezo_selected_for_run = settings.piezo.enabled
         self._last_piezo_sample_count = -1
+        self._last_piezo_xrange = None
         self._error.clear()
         if self._controller.start_preview(settings):
             save_settings(settings, self._settings_path)
@@ -1613,6 +1687,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings = self._collect_settings()
         self._piezo_selected_for_run = settings.piezo.enabled
         self._last_piezo_sample_count = -1
+        self._last_piezo_xrange = None
         self._error.clear()
         if self._controller.start_recording(settings):
             save_settings(settings, self._settings_path)
@@ -1745,6 +1820,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._recording_indicator.setStyleSheet(
                 "background:#555; color:white; font-weight:bold; padding:6px;"
             )
+        self._last_text_refresh_perf = 0.0
 
     @QtCore.Slot(str)
     def _on_status(self, message: str) -> None:
@@ -1762,11 +1838,16 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.Slot(str)
     def _on_recording_started(self, folder: str) -> None:
         self._behavior_dashboard._last_key = None
+        self._behavior_dashboard._last_perf_key = None
         self._behavior_dashboard.show_result({})
         self._last_output_folder = folder
         self._output.setText(f"Output: {folder}")
         self._error.clear()
-        self._program_status.setText(self._program_display_label(self._program.currentData()))
+        self._set_label_text(
+            self._program_status,
+            self._program_display_label(self._program.currentData()),
+        )
+        self._last_text_refresh_perf = 0.0
 
     @QtCore.Slot(object)
     def _on_recording_stopped(self, summary: object) -> None:
@@ -1844,11 +1925,15 @@ class MainWindow(QtWidgets.QMainWindow):
                     f" (infusion: {trials.get('completed_infusion_trials', 0)}, "
                     f"no infusion: {trials.get('completed_control_trials', 0)})"
                 )
-            self._program_status.setText(f"{self._program_display_label(trials.get('program'))}: "
+            self._set_label_text(
+                self._program_status,
+                f"{self._program_display_label(trials.get('program'))}: "
                 f"{trials.get('completed_trials', 0)}/{trials.get('total_trials', 0)} trials completed{extra}; "
-                f"{trials.get('aborted_trials', 0)} aborted. {trials.get('state', '')}")
+                f"{trials.get('aborted_trials', 0)} aborted. {trials.get('state', '')}",
+            )
         else:
-            self._program_status.clear()
+            self._set_label_text(self._program_status, "")
+        self._last_text_refresh_perf = 0.0
         for key in ("p0", "p1", "sound", "trials", *OPTICAL_CHANNELS):
             if summary.get(key, {}).get("error"):
                 warnings.append(f"{key}: {summary[key]['error']}")
@@ -1887,182 +1972,205 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"Saved in: {self._last_output_folder}"
             )
 
-    def _refresh(self) -> None:
-        elapsed = int(self._controller.elapsed_recording_s)
-        hours, remainder = divmod(elapsed, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        self._elapsed.setText(f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+    @QtCore.Slot()
+    def _on_refresh_timer(self) -> None:
+        self._refresh(force_text=False)
+
+    def _refresh(self, *, force_text: bool = True) -> None:
+        now = time.perf_counter()
+        update_text = force_text or (
+            now - self._last_text_refresh_perf >= self._text_refresh_interval_s
+        )
+        if update_text:
+            self._last_text_refresh_perf = now
+            elapsed = int(self._controller.elapsed_recording_s)
+            hours, remainder = divmod(elapsed, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            self._set_label_text(
+                self._elapsed, f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+            )
 
         snapshot = self._controller.capture_snapshot()
-        harp = self._controller.harp_snapshot()
-        piezo = self._controller.piezo_snapshot()
-        self._refresh_piezo(piezo)
+        piezo = self._controller.piezo_snapshot(max_points=1000)
+        self._refresh_piezo(piezo, update_text=update_text)
         selected = {
             channel
             for channel, controls in self._camera_controls.items()
             if controls.isChecked()
         }
-        if self._controller.state == ControllerState.RECORDING:
-            trials = harp.get("trials", {})
-            if trials:
-                if trials.get("program") in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
-                    self._behavior_dashboard.show_result(trials)
-                    active = trials.get("state") not in ("waiting", "post_trial", "error", "cancelled", "completed")
-                    self._manual_reward_button.setEnabled(active and not trials.get("manual_busy") and not trials.get("finish_requested"))
-                    self._finish_trial_button.setEnabled(active and not trials.get("finish_requested"))
-                    activity = f"Rewarded Hits: {trials.get('rewarded_hits', 0)} | Manual rewards: {trials.get('manual_rewards', 0)}"
-                    if trials.get("requested", {}).get("session_stop_mode") == "hit_trials":
-                        activity += f" | Hit target: {trials['requested']['number_of_hit_trials']}"
-                    if trials.get("finish_requested"):
-                        activity += " | Finishing current trial"
-                elif trials.get("program") == PROGRAM_OPTICAL:
-                    activity = " | ".join(
-                        f"{label}: {harp.get(c, {}).get('state', 'idle')} "
-                        f"{harp.get(c, {}).get('pulse_index', 0)}/{harp.get(c, {}).get('pulses_per_trial', 0)}"
-                        for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1"))
-                        if harp.get(c, {}).get("enabled"))
-                elif trials.get("program") == PROGRAM_RANDOM_REWARD:
-                    selected_output = trials.get("requested", {}).get("output", "p0")
-                    activity = (f"{selected_output.upper()}: {harp.get(selected_output, {}).get('pulse_total', 0)} pulses | "
-                                f"DO3 alignment: {harp.get('do3', {}).get('pulse_total', 0)} pulses")
-                elif trials.get("program") == PROGRAM_SOUND:
-                    sound_state = harp.get("sound", {}).get("state", "off")
-                    current_id = trials.get("current_sound_id")
-                    sync_label = (
-                        "with infusion"
-                        if trials.get("current_trial_infusion")
-                        else "no infusion"
-                    )
-                    id_text = f" (ID {current_id}, {sync_label})" if current_id is not None else ""
-                    activity = (
-                        f"Sound: {sound_state}{id_text} | "
-                        f"Infusion: {trials.get('completed_infusion_trials', 0)} | "
-                        f"No infusion: {trials.get('completed_control_trials', 0)}"
-                    )
-                elif self._is_custom_program(trials.get("program")):
-                    self._behavior_dashboard.show_result(trials)
-                    active = trials.get("state") not in ("waiting", "post_trial", "error", "cancelled", "completed")
-                    self._manual_reward_button.setEnabled(active and not trials.get("manual_busy") and not trials.get("finish_requested"))
-                    self._finish_trial_button.setEnabled(active and not trials.get("finish_requested"))
-                    step_name = trials.get("current_step", "")
-                    counts = trials.get("counts", {})
-                    count_summary = ", ".join(f"{k}: {v}" for k, v in counts.items()) if counts else ""
-                    requested = trials.get("requested", {})
-                    req_steps = requested.get("steps", ()) if isinstance(requested, dict) else ()
-                    all_req_steps = list(req_steps)
-                    for tt in (requested.get("trial_types", ()) if isinstance(requested, dict) else ()):
-                        if isinstance(tt, dict):
-                            all_req_steps.extend(tt.get("steps", ()))
-                    optical_parts = []
-                    for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
-                        opt = harp.get(c, {})
-                        if not opt.get("enabled"):
-                            continue
-                        state_str = str(opt.get("state", "idle"))
-                        v_note = f" ({opt['voltage_v']:.2f} V)" if c in (LED0, LED1) and "voltage_v" in opt else ""
-                        req_count = next(
-                            (int(s.get("pulse_count", 0)) for s in all_req_steps if isinstance(s, dict) and s.get("output") == label),
-                            0,
+        if update_text:
+            harp = self._controller.harp_snapshot()
+            if self._controller.state == ControllerState.RECORDING:
+                trials = harp.get("trials", {})
+                if trials:
+                    if trials.get("program") in (PROGRAM_GONOGO, PROGRAM_AUDITORY):
+                        self._behavior_dashboard.show_result(trials)
+                        active = trials.get("state") not in ("waiting", "post_trial", "error", "cancelled", "completed")
+                        self._manual_reward_button.setEnabled(active and not trials.get("manual_busy") and not trials.get("finish_requested"))
+                        self._finish_trial_button.setEnabled(active and not trials.get("finish_requested"))
+                        activity = f"Rewarded Hits: {trials.get('rewarded_hits', 0)} | Manual rewards: {trials.get('manual_rewards', 0)}"
+                        if trials.get("requested", {}).get("session_stop_mode") == "hit_trials":
+                            activity += f" | Hit target: {trials['requested']['number_of_hit_trials']}"
+                        if trials.get("finish_requested"):
+                            activity += " | Finishing current trial"
+                    elif trials.get("program") == PROGRAM_OPTICAL:
+                        activity = " | ".join(
+                            f"{label}: {harp.get(c, {}).get('state', 'idle')} "
+                            f"{harp.get(c, {}).get('pulse_index', 0)}/{harp.get(c, {}).get('pulses_per_trial', 0)}"
+                            for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1"))
+                            if harp.get(c, {}).get("enabled"))
+                    elif trials.get("program") == PROGRAM_RANDOM_REWARD:
+                        selected_output = trials.get("requested", {}).get("output", "p0")
+                        activity = (f"{selected_output.upper()}: {harp.get(selected_output, {}).get('pulse_total', 0)} pulses | "
+                                    f"DO3 alignment: {harp.get('do3', {}).get('pulse_total', 0)} pulses")
+                    elif trials.get("program") == PROGRAM_SOUND:
+                        sound_state = harp.get("sound", {}).get("state", "off")
+                        current_id = trials.get("current_sound_id")
+                        sync_label = (
+                            "with infusion"
+                            if trials.get("current_trial_infusion")
+                            else "no infusion"
                         )
-                        total_pulses = int(opt.get("pulses_per_trial", 0))
-                        if state_str == "waiting" and req_count > total_pulses:
-                            total_pulses = req_count
-                        optical_parts.append(
-                            f"{label}{v_note}: {state_str} {int(opt.get('pulse_index', 0))}/{total_pulses}"
+                        id_text = f" (ID {current_id}, {sync_label})" if current_id is not None else ""
+                        activity = (
+                            f"Sound: {sound_state}{id_text} | "
+                            f"Infusion: {trials.get('completed_infusion_trials', 0)} | "
+                            f"No infusion: {trials.get('completed_control_trials', 0)}"
                         )
-                    p0_total = int(harp.get("p0", {}).get("pulse_total", 0) or 0)
-                    uses_p0 = any(
-                        isinstance(s, dict) and s.get("output") == "P0" and s.get("kind") in ("Reward", "TTL pulse")
-                        for s in all_req_steps
+                    elif self._is_custom_program(trials.get("program")):
+                        self._behavior_dashboard.show_result(trials)
+                        active = trials.get("state") not in ("waiting", "post_trial", "error", "cancelled", "completed")
+                        self._manual_reward_button.setEnabled(active and not trials.get("manual_busy") and not trials.get("finish_requested"))
+                        self._finish_trial_button.setEnabled(active and not trials.get("finish_requested"))
+                        step_name = trials.get("current_step", "")
+                        counts = trials.get("counts", {})
+                        count_summary = ", ".join(f"{k}: {v}" for k, v in counts.items()) if counts else ""
+                        requested = trials.get("requested", {})
+                        req_steps = requested.get("steps", ()) if isinstance(requested, dict) else ()
+                        all_req_steps = list(req_steps)
+                        for tt in (requested.get("trial_types", ()) if isinstance(requested, dict) else ()):
+                            if isinstance(tt, dict):
+                                all_req_steps.extend(tt.get("steps", ()))
+                        optical_parts = []
+                        for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
+                            opt = harp.get(c, {})
+                            if not opt.get("enabled"):
+                                continue
+                            state_str = str(opt.get("state", "idle"))
+                            v_note = f" ({opt['voltage_v']:.2f} V)" if c in (LED0, LED1) and "voltage_v" in opt else ""
+                            req_count = next(
+                                (int(s.get("pulse_count", 0)) for s in all_req_steps if isinstance(s, dict) and s.get("output") == label),
+                                0,
+                            )
+                            total_pulses = int(opt.get("pulses_per_trial", 0))
+                            if state_str == "waiting" and req_count > total_pulses:
+                                total_pulses = req_count
+                            optical_parts.append(
+                                f"{label}{v_note}: {state_str} {int(opt.get('pulse_index', 0))}/{total_pulses}"
+                            )
+                        p0_total = int(harp.get("p0", {}).get("pulse_total", 0) or 0)
+                        uses_p0 = any(
+                            isinstance(s, dict) and s.get("output") == "P0" and s.get("kind") in ("Reward", "TTL pulse")
+                            for s in all_req_steps
+                        )
+                        p0_text = f"P0: {p0_total} pulses" if (p0_total > 0 or uses_p0) else ""
+                        parts = [p for p in (step_name, *optical_parts, count_summary, p0_text) if p]
+                        if trials.get("finish_requested"):
+                            parts.append("Finishing current trial")
+                        activity = " | ".join(parts)
+                    else:
+                        activity = (f"P1: {harp.get('p1', {}).get('pulse_total', 0)} pulses | "
+                                    f"Sound: {harp.get('sound', {}).get('state', 'off')}")
+                    self._set_label_text(
+                        self._program_status,
+                        f"{self._program_display_label(trials.get('program'))} | Trial "
+                        f"{trials.get('current_trial', 0)}/{trials.get('total_trials', 0)} | "
+                        f"{trials.get('state', '').replace('_', ' ')} | "
+                        + activity,
                     )
-                    p0_text = f"P0: {p0_total} pulses" if (p0_total > 0 or uses_p0) else ""
-                    parts = [p for p in (step_name, *optical_parts, count_summary, p0_text) if p]
-                    if trials.get("finish_requested"):
-                        parts.append("Finishing current trial")
-                    activity = " | ".join(parts)
-                else:
-                    activity = (f"P1: {harp.get('p1', {}).get('pulse_total', 0)} pulses | "
-                                f"Sound: {harp.get('sound', {}).get('state', 'off')}")
-                self._program_status.setText(
-                    f"{self._program_display_label(trials.get('program'))} | Trial "
-                    f"{trials.get('current_trial', 0)}/{trials.get('total_trials', 0)} | "
-                    f"{trials.get('state', '').replace('_', ' ')} | "
-                    + activity)
-            pulse_counts = harp.get("pulse_counts", {})
-            count_text = ", ".join(
-                f"cam{channel}: "
-                f"{int(pulse_counts.get(channel, pulse_counts.get(str(channel), 0)))}"
-                for channel in sorted(selected)
-            )
-            piezo_diag = harp.get("piezo", {})
-            piezo_error = ""
-            if self._piezo_selected_for_run and isinstance(
-                piezo_diag, dict
-            ):
-                piezo_text = (
-                    f"Piezo: {int(piezo_diag.get('sample_count', 0))} "
-                    f"@ {float(piezo_diag.get('effective_rate_hz', 0.0)):.1f} Hz"
+                pulse_counts = harp.get("pulse_counts", {})
+                count_text = ", ".join(
+                    f"cam{channel}: "
+                    f"{int(pulse_counts.get(channel, pulse_counts.get(str(channel), 0)))}"
+                    for channel in sorted(selected)
                 )
-                count_text = " | ".join(
-                    part for part in (count_text, piezo_text) if part
-                )
-                piezo_error = str(piezo_diag.get("error", "")).strip()
-            output_errors = [f"{c.upper()}: {harp[c]['error']}" for c in OPTICAL_CHANNELS
-                             if harp.get(c, {}).get("error")]
-            for channel in (0, 2, 3):
-                key = "p0" if channel == 0 else f"do{channel}"
-                output = harp.get(key, {})
-                if not output.get("enabled"):
-                    continue
-                if channel == 0:
-                    label = f"P0 reward: {output.get('state', 'waiting').upper()}"
-                elif channel == 2:
-                    state = str(output.get("single_status", "waiting")).replace("_", " ").upper()
-                    label = f"DO2 syringe: {state}"
-                else:
-                    do3_kind = "markers" if output.get("marker_mode", True) else "sound TTL"
-                    label = f"DO3 {do3_kind}: {output.get('pulse_total', 0)}"
-                count_text = " | ".join(filter(None, (count_text, label)))
-                if output.get("error"):
-                    output_errors.append(f"{key.upper()}: {output['error']}")
-            missing = [
-                channel
-                for channel in selected
-                if int(
-                    pulse_counts.get(
-                        channel, pulse_counts.get(str(channel), 0)
+                piezo_diag = harp.get("piezo", {})
+                piezo_error = ""
+                if self._piezo_selected_for_run and isinstance(
+                    piezo_diag, dict
+                ):
+                    piezo_text = (
+                        f"Piezo: {int(piezo_diag.get('sample_count', 0))} "
+                        f"@ {float(piezo_diag.get('effective_rate_hz', 0.0)):.1f} Hz"
                     )
-                )
-                == 0
-            ]
-            if output_errors:
-                self._harp_status.setText(
-                    "<span style='color:#b00020'><b>HARP WARNING:</b> "
-                    f"{'; '.join(output_errors)}</span> | {count_text}"
-                )
-            elif piezo_error:
-                self._harp_status.setText(
-                    "<span style='color:#b00020'><b>PIEZO WARNING:</b> "
-                    f"{piezo_error}</span> | {count_text}"
-                )
-            elif self._controller.elapsed_recording_s > 2.0 and missing:
-                self._harp_status.setText(
-                    "<span style='color:#b00020'><b>HARP WARNING:</b> "
-                    "no camera pulse events received</span> | " + count_text
-                )
+                    count_text = " | ".join(
+                        part for part in (count_text, piezo_text) if part
+                    )
+                    piezo_error = str(piezo_diag.get("error", "")).strip()
+                output_errors = [f"{c.upper()}: {harp[c]['error']}" for c in OPTICAL_CHANNELS
+                                 if harp.get(c, {}).get("error")]
+                for channel in (0, 2, 3):
+                    key = "p0" if channel == 0 else f"do{channel}"
+                    output = harp.get(key, {})
+                    if not output.get("enabled"):
+                        continue
+                    if channel == 0:
+                        label = f"P0 reward: {output.get('state', 'waiting').upper()}"
+                    elif channel == 2:
+                        state = str(output.get("single_status", "waiting")).replace("_", " ").upper()
+                        label = f"DO2 syringe: {state}"
+                    else:
+                        do3_kind = "markers" if output.get("marker_mode", True) else "sound TTL"
+                        label = f"DO3 {do3_kind}: {output.get('pulse_total', 0)}"
+                    count_text = " | ".join(filter(None, (count_text, label)))
+                    if output.get("error"):
+                        output_errors.append(f"{key.upper()}: {output['error']}")
+                missing = [
+                    channel
+                    for channel in selected
+                    if int(
+                        pulse_counts.get(
+                            channel, pulse_counts.get(str(channel), 0)
+                        )
+                    )
+                    == 0
+                ]
+                if output_errors:
+                    self._set_label_text(
+                        self._harp_status,
+                        "<span style='color:#b00020'><b>HARP WARNING:</b> "
+                        f"{'; '.join(output_errors)}</span> | {count_text}",
+                    )
+                elif piezo_error:
+                    self._set_label_text(
+                        self._harp_status,
+                        "<span style='color:#b00020'><b>PIEZO WARNING:</b> "
+                        f"{piezo_error}</span> | {count_text}",
+                    )
+                elif self._controller.elapsed_recording_s > 2.0 and missing:
+                    self._set_label_text(
+                        self._harp_status,
+                        "<span style='color:#b00020'><b>HARP WARNING:</b> "
+                        "no camera pulse events received</span> | " + count_text,
+                    )
+                else:
+                    self._set_label_text(
+                        self._harp_status,
+                        "<span style='color:#208020'><b>Harp pulses</b></span> | "
+                        + count_text,
+                    )
             else:
-                self._harp_status.setText(
-                    "<span style='color:#208020'><b>Harp pulses</b></span> | "
-                    + count_text
+                self._set_label_text(
+                    self._harp_status, "Harp pulse logging: idle"
                 )
-        else:
-            self._harp_status.setText("Harp pulse logging: idle")
         for channel in (0, 1):
             values = snapshot.get(channel)
             if values is None:
-                self._metrics[channel].setText(
-                    "Not active" if channel not in selected else "Waiting..."
-                )
+                if update_text:
+                    self._set_label_text(
+                        self._metrics[channel],
+                        "Not active" if channel not in selected else "Waiting...",
+                    )
                 continue
             version = int(values.get("frame_version", 0))
             frame = values.get("frame")
@@ -2071,10 +2179,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 and version != self._last_frame_versions.get(channel)
             ):
                 self._last_frame_versions[channel] = version
-                pixmap = self._array_to_pixmap(frame)
-                if pixmap is not None:
-                    self._views[channel].set_frame(pixmap)
+                image = self._array_to_image(frame)
+                if image is not None:
+                    self._views[channel].set_frame(image)
 
+            if not update_text:
+                continue
             set_fps = float(values.get("set_fps", 0.0))
             camera_fps = float(values.get("fps_camera", 0.0))
             host_fps = float(values.get("fps_host", 0.0))
@@ -2100,15 +2210,18 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             saving_text = (f"saved {values.get('saved', 0)} | dropped {values.get('dropped', 0)}"
                            if save_video else "preview only; no video saved")
-            self._metrics[channel].setText(
+            self._set_label_text(
+                self._metrics[channel],
                 f"{rate_text} | set {set_fps:.0f} Hz | camera "
                 f"{camera_fps:.1f} Hz | PC {host_fps:.1f} Hz<br>"
                 f"captured {values.get('captured', 0)} | "
                 f"{saving_text}"
-                f"{error_text}"
+                f"{error_text}",
             )
 
-    def _refresh_piezo(self, snapshot: dict[str, Any]) -> None:
+    def _refresh_piezo(
+        self, snapshot: dict[str, Any], *, update_text: bool = True
+    ) -> None:
         selected = (
             self._piezo_selected_for_run
             if self._controller.state
@@ -2119,28 +2232,32 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_piezo_visual_enabled(False)
             return
         self._set_piezo_visual_enabled(True)
-        now = time.perf_counter()
         sample_count = int(snapshot.get("sample_count", 0))
-        if (
-            sample_count != self._last_piezo_sample_count
-            and now - self._last_piezo_render_perf >= 0.04
-        ):
+        if sample_count != self._last_piezo_sample_count:
             times = np.asarray(snapshot.get("times", ()), dtype=float)
             volts = np.asarray(snapshot.get("volts", ()), dtype=float)
             if times.size and times.size == volts.size:
+                if times.size > 1000:
+                    times, volts = HarpCameraController._downsample_minmax(
+                        times, volts, 1000
+                    )
                 latest = float(times[-1])
-                self._piezo_curve.setData(times, volts)
-                self._piezo_plot.setXRange(
-                    max(
-                        float(times[0]),
-                        latest - self._initial.piezo.trace_window_s,
-                    ),
-                    latest,
-                    padding=0,
-                )
+                self._piezo_curve.setData(times, volts, skipFiniteCheck=True)
+                window = float(self._initial.piezo.trace_window_s)
+                if latest <= window:
+                    x_range = (0.0, window)
+                else:
+                    right = math.ceil(latest * 10.0 - 1e-9) / 10.0
+                    x_range = (round(right - window, 6), right)
+                if x_range != self._last_piezo_xrange:
+                    self._piezo_plot.setXRange(
+                        x_range[0], x_range[1], padding=0
+                    )
+                    self._last_piezo_xrange = x_range
             self._last_piezo_sample_count = sample_count
-            self._last_piezo_render_perf = now
 
+        if not update_text:
+            return
         voltage = snapshot.get("last_voltage_v")
         rate = float(snapshot.get("effective_rate_hz", 0.0))
         error = str(snapshot.get("error", "")).strip()
@@ -2160,17 +2277,69 @@ class MainWindow(QtWidgets.QMainWindow):
         voltage_text = (
             f"{float(voltage):.4f} V" if voltage is not None else "-- V"
         )
-        self._piezo_metrics.setText(
+        self._set_label_text(
+            self._piezo_metrics,
             f"{status} | {voltage_text} | {rate:.1f} Hz | "
-            f"{sample_count} samples"
+            f"{sample_count} samples",
         )
+
+    def _capture_program_layout(self) -> dict[str, Any]:
+        return {
+            "dock_state": bytes(self.saveState(self.LAYOUT_VERSION).toBase64()).decode("ascii"),
+            "floating": {
+                key: {"x": dock.x(), "y": dock.y(), "width": dock.width(), "height": dock.height()}
+                for key, dock in self._docks.items() if dock.isFloating()
+            },
+        }
+
+    def _apply_program_layout(
+        self, entry: dict[str, Any], *, strict: bool = False
+    ) -> bool:
+        encoded = entry.get("dock_state", "") if isinstance(entry, dict) else ""
+        ok = False
+        try:
+            state = QtCore.QByteArray(base64.b64decode(encoded, validate=True))
+            ok = bool(self.restoreState(state, self.LAYOUT_VERSION))
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            self._reset_panel_layout()
+            return False
+        self._show_program_docks()
+        floating = entry.get("floating", {})
+        for key, dock in self._docks.items():
+            saved = floating.get(key, {}) if isinstance(floating, dict) else {}
+            if dock.isFloating():
+                try:
+                    rect = QtCore.QRect(
+                        int(saved.get("x", dock.x())),
+                        int(saved.get("y", dock.y())),
+                        int(saved.get("width", dock.width())),
+                        int(saved.get("height", dock.height())),
+                    )
+                except Exception:
+                    if strict:
+                        raise
+                    log.warning("Could not restore floating dock geometry for %s; using defaults.", key)
+                    self._reset_panel_layout()
+                    return False
+                dock.setGeometry(self._clamp_panel_rect(rect))
+        return True
 
     def _save_layout(self) -> None:
         window_rect = (
             self.normalGeometry() if self.isMaximized() else self.geometry()
         )
+        current_program = (
+            self._shown_program
+            or self._program.currentData()
+            or PROGRAM_ALIGNMENT
+        )
+        current_entry = self._capture_program_layout()
+        self._program_layouts[current_program] = current_entry
         payload = {
             "version": self.LAYOUT_VERSION,
+            "active_program": current_program,
             "window": {
                 "x": window_rect.x(),
                 "y": window_rect.y(),
@@ -2178,10 +2347,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 "height": window_rect.height(),
                 "maximized": self.isMaximized(),
             },
-            "dock_state": bytes(self.saveState(self.LAYOUT_VERSION).toBase64()).decode("ascii"),
-            "floating": {
-                key: {"x": dock.x(), "y": dock.y(), "width": dock.width(), "height": dock.height()}
-                for key, dock in self._docks.items() if dock.isFloating()
+            "dock_state": current_entry["dock_state"],
+            "floating": current_entry["floating"],
+            "programs": {
+                k: v for k, v in self._program_layouts.items()
+                if k != current_program
             },
         }
         try:
@@ -2205,21 +2375,42 @@ class MainWindow(QtWidgets.QMainWindow):
             if version not in (1, self.LAYOUT_VERSION):
                 return
             if version == self.LAYOUT_VERSION:
-                encoded = payload.get("dock_state", "")
-                try:
-                    state = QtCore.QByteArray(base64.b64decode(encoded, validate=True))
-                    if not self.restoreState(state, self.LAYOUT_VERSION):
-                        self._reset_panel_layout()
-                except (TypeError, ValueError):
-                    self._reset_panel_layout()
-                self._show_program_docks()
-                floating = payload.get("floating", {})
-                for key, dock in self._docks.items():
-                    saved = floating.get(key, {}) if isinstance(floating, dict) else {}
-                    if dock.isFloating():
-                        rect = QtCore.QRect(int(saved.get("x", dock.x())), int(saved.get("y", dock.y())),
-                            int(saved.get("width", dock.width())), int(saved.get("height", dock.height())))
-                        dock.setGeometry(self._clamp_panel_rect(rect))
+                programs = payload.get("programs", {})
+                if isinstance(programs, dict):
+                    for key, entry in programs.items():
+                        if (
+                            isinstance(key, str)
+                            and key
+                            and isinstance(entry, dict)
+                            and isinstance(entry.get("dock_state"), str)
+                        ):
+                            self._program_layouts[key] = entry
+                current_program = (
+                    self._shown_program
+                    or self._program.currentData()
+                    or PROGRAM_ALIGNMENT
+                )
+                active_program = payload.get("active_program")
+                top_entry = (
+                    {
+                        "dock_state": payload.get("dock_state", ""),
+                        "floating": payload.get("floating", {}),
+                    }
+                    if "dock_state" in payload
+                    else None
+                )
+                if top_entry is not None:
+                    if isinstance(active_program, str) and active_program:
+                        self._program_layouts[active_program] = top_entry
+                    else:
+                        self._program_layouts[current_program] = top_entry
+                if current_program in self._program_layouts:
+                    self._apply_program_layout(
+                        self._program_layouts[current_program],
+                        strict=True,
+                    )
+                else:
+                    self._show_program_docks()
 
             window = payload.get("window", {})
             if isinstance(window, dict):
@@ -2242,6 +2433,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._layout_path,
                 exc,
             )
+        finally:
+            self._layout_ready = True
 
     @staticmethod
     def _clamp_panel_rect(rect):
@@ -2279,7 +2472,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return QtCore.QRect(x, y, width, height)
 
     @staticmethod
-    def _array_to_pixmap(array: Any) -> QtGui.QPixmap | None:
+    def _array_to_image(array: Any) -> QtGui.QImage | None:
         try:
             contiguous = np.ascontiguousarray(array)
             if contiguous.ndim == 2:
@@ -2301,10 +2494,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 contiguous.strides[0],
                 image_format,
             )
-            return QtGui.QPixmap.fromImage(image)
+            return image.copy()
         except Exception:
             log.exception("Could not convert camera frame for Qt")
             return None
+
+    @classmethod
+    def _array_to_pixmap(cls, array: Any) -> QtGui.QPixmap | None:
+        image = cls._array_to_image(array)
+        return QtGui.QPixmap.fromImage(image) if image is not None else None
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._refresh_timer.stop()

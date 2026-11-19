@@ -154,7 +154,7 @@ class RecordingController(QtCore.QObject):
             },
         }
 
-    def piezo_snapshot(self) -> dict[str, Any]:
+    def piezo_snapshot(self, *, max_points: int | None = None) -> dict[str, Any]:
         """Return a bounded live Piezo trace without blocking the GUI."""
         with self._state_lock:
             harp = self._harp
@@ -173,6 +173,13 @@ class RecordingController(QtCore.QObject):
             diagnostics = self.harp_snapshot().get("piezo", {})
             return dict(diagnostics)
         try:
+            if max_points is not None:
+                params = inspect.signature(snapshot).parameters
+                if "max_points" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in params.values()
+                ):
+                    return dict(snapshot(max_points=max_points))
             return dict(snapshot())
         except Exception:
             log.exception("Could not read Piezo preview snapshot")
@@ -818,6 +825,16 @@ class RecordingController(QtCore.QObject):
                 self._recording_started_wall = dt.datetime.now()
             self._set_state(ControllerState.RECORDING)
             self.recording_started.emit(str(session.folder))
+            fallback_reason = next(
+                (
+                    str(item.get("encoder_fallback", "")).strip()
+                    for item in camera_status.values()
+                    if isinstance(item, dict) and item.get("encoder_fallback")
+                ),
+                "",
+            )
+            if fallback_reason:
+                self.warning_message.emit(fallback_reason)
             selected_sources = [
                 f"Camera {camera.channel}"
                 for camera in settings.selected_cameras
@@ -910,12 +927,18 @@ class RecordingController(QtCore.QObject):
             CameraSpec.from_settings(camera)
             for camera in settings.selected_cameras
         )
-        return self._camera_factory(
-            specs,
-            fourcc=settings.camera_codec,
-            pixel_format=settings.pixel_format,
-            save_video=save_video,
-        )
+        kwargs: dict[str, Any] = {
+            "fourcc": settings.camera_codec,
+            "pixel_format": settings.pixel_format,
+            "save_video": save_video,
+        }
+        parameters = inspect.signature(self._camera_factory).parameters
+        if "video_encoder" in parameters or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        ):
+            kwargs["video_encoder"] = settings.video_encoder
+        return self._camera_factory(specs, **kwargs)
 
     def _make_harp(
         self,
@@ -1046,6 +1069,18 @@ class RecordingController(QtCore.QObject):
             "ended_at": dt.datetime.now().isoformat(timespec="seconds"),
             "duration_s": round(duration, 6),
             "save_video": session.settings.save_video if session is not None else False,
+            "video_encoder": (
+                next(
+                    (
+                        item.get("video_encoder")
+                        for item in camera_summary.values()
+                        if isinstance(item, dict) and item.get("video_encoder")
+                    ),
+                    session.settings.video_encoder,
+                )
+                if session is not None
+                else None
+            ),
             "cameras": camera_summary,
             "harp_pulse_counts": pulse_counts,
             "harp_parsed_frames": harp_diagnostics.get(

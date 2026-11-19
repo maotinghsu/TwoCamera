@@ -97,6 +97,7 @@ def test_all_programs_keep_acquisition_and_output_logs_in_both_modes(tmp_path, s
             assert summary["cameras"][str(channel)]["triggered"] is True
         if not save_video:
             assert not list(folder.glob("*.avi"))
+            assert not list(folder.glob("*.mp4"))
         assert len(rows(folder / "PiezoTrace.csv")) == 1
         assert rows(folder / "DO3Pulses.csv")
         if program == PROGRAM_RANDOM_REWARD:

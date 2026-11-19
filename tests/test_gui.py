@@ -824,3 +824,322 @@ def test_task_camera_mode_persists_locks_and_distinguishes_triggered_preview(tmp
         window.close()
         app.processEvents()
     assert load_settings(tmp_path / "settings.json").save_video is False
+
+
+def test_gui_aspect_image_video_encoder_and_throttled_refresh(tmp_path, monkeypatch):
+    import numpy as np
+    from two_camera.gui import AspectImage
+    from two_camera.settings import VIDEO_ENCODER_FMP4_AVI, VIDEO_ENCODER_NVENC_MP4
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    view = AspectImage("placeholder")
+    view.resize(240, 120)
+    frame = np.full((60, 120), 180, dtype=np.uint8)
+    qimg = MainWindow._array_to_image(frame)
+    assert isinstance(qimg, QtGui.QImage)
+    view.set_frame(qimg)
+    rendered = view.grab()
+    assert rendered.size() == QtCore.QSize(240, 120)
+    view.close()
+
+    controller = RecordingController(camera_factory=FakeCapture, harp_factory=FakeHarp)
+    window = MainWindow(
+        controller=controller,
+        initial_settings=dataclasses.replace(RecorderSettings(), data_root=str(tmp_path)),
+        settings_path=tmp_path / "settings.json",
+        layout_path_override=tmp_path / "layout.json",
+    )
+    try:
+        window.show()
+        app.processEvents()
+        assert window._video_encoder.currentData() == VIDEO_ENCODER_NVENC_MP4
+        assert window._video_encoder.isEnabled()
+
+        # Preview-only disables encoder selector; Record videos re-enables it
+        window._camera_mode.setCurrentIndex(window._camera_mode.findData(False))
+        assert not window._video_encoder.isEnabled()
+        window._camera_mode.setCurrentIndex(window._camera_mode.findData(True))
+        assert window._video_encoder.isEnabled()
+        window._video_encoder.setCurrentIndex(
+            window._video_encoder.findData(VIDEO_ENCODER_FMP4_AVI)
+        )
+        assert window._collect_settings().video_encoder == VIDEO_ENCODER_FMP4_AVI
+
+        # Unchecking both cameras disables encoder selector too
+        for card in window._camera_controls.values():
+            card.enabled.setChecked(False)
+        assert not window._video_encoder.isEnabled()
+        window._camera_controls[0].enabled.setChecked(True)
+        assert window._video_encoder.isEnabled()
+
+        # Guarded _set_piezo_visual_enabled skips redundant setPen calls
+        pen_calls = []
+        orig_set_pen = window._piezo_curve.setPen
+        monkeypatch.setattr(
+            window._piezo_curve,
+            "setPen",
+            lambda *a, **kw: (pen_calls.append(a), orig_set_pen(*a, **kw))[1],
+        )
+        window._set_piezo_visual_enabled(True)
+        window._set_piezo_visual_enabled(False)
+        window._set_piezo_visual_enabled(False)
+        window._set_piezo_visual_enabled(True)
+        assert len(pen_calls) == 2
+
+        # 10 Hz label throttle skips immediate second _on_refresh_timer tick, while _refresh() forces update
+        snap_calls = []
+        monkeypatch.setattr(
+            controller,
+            "harp_snapshot",
+            lambda: (snap_calls.append(1), {})[1],
+        )
+        window._last_text_refresh_perf = 0.0
+        window._on_refresh_timer()
+        assert len(snap_calls) == 1
+        window._on_refresh_timer()  # < 0.10 s later: skipped
+        assert len(snap_calls) == 1
+        window._refresh()  # direct call forces text update
+        assert len(snap_calls) == 2
+
+        # Live Piezo plots continuous session-elapsed timestamps with 10 Hz (0.1 s) quantized XRange updates
+        window._piezo_box.setChecked(True)
+        window._last_piezo_sample_count = -1
+        xrange_calls = []
+        orig_set_xrange = window._piezo_plot.setXRange
+        monkeypatch.setattr(
+            window._piezo_plot,
+            "setXRange",
+            lambda *a, **kw: (xrange_calls.append((a, kw)), orig_set_xrange(*a, **kw))[1],
+        )
+        window._refresh_piezo({
+            "sample_count": 3,
+            "times": [0.5, 2.0, 3.5],
+            "volts": [0.1, 0.8, 0.2],
+            "last_voltage_v": 0.2,
+            "effective_rate_hz": 1000.0,
+        })
+        assert len(xrange_calls) == 0
+        x_data, y_data = window._piezo_curve.getData()
+        assert list(x_data) == pytest.approx([0.5, 2.0, 3.5])
+        assert list(y_data) == pytest.approx([0.1, 0.8, 0.2])
+        x_min, x_max = window._piezo_plot.viewRange()[0]
+        assert x_min == pytest.approx(0.0)
+        assert x_max == pytest.approx(window._initial.piezo.trace_window_s)
+
+        window._refresh_piezo({
+            "sample_count": 4,
+            "times": [10.0, 11.5, 12.02],
+            "volts": [0.1, 0.8, 0.25],
+            "last_voltage_v": 0.25,
+            "effective_rate_hz": 1000.0,
+        })
+        assert len(xrange_calls) == 1
+        assert xrange_calls[-1][0] == pytest.approx((2.1, 12.1))
+        assert xrange_calls[-1][1] == {"padding": 0}
+        assert list(window._piezo_curve.getData()[0]) == pytest.approx([10.0, 11.5, 12.02])
+
+        # Same 0.1 s bucket updates curve at 50 Hz without repeating setXRange
+        window._refresh_piezo({
+            "sample_count": 5,
+            "times": [10.0, 11.5, 12.08],
+            "volts": [0.1, 0.8, 0.3],
+            "last_voltage_v": 0.3,
+            "effective_rate_hz": 1000.0,
+        })
+        assert len(xrange_calls) == 1
+        assert list(window._piezo_curve.getData()[0]) == pytest.approx([10.0, 11.5, 12.08])
+
+        # Advancing to the next 0.1 s bucket advances the X-axis cleanly
+        window._refresh_piezo({
+            "sample_count": 6,
+            "times": [10.0, 11.5, 12.12],
+            "volts": [0.1, 0.8, 0.35],
+            "last_voltage_v": 0.35,
+            "effective_rate_hz": 1000.0,
+        })
+        assert len(xrange_calls) == 2
+        assert xrange_calls[-1][0] == pytest.approx((2.2, 12.2))
+
+        window._apply_state(ControllerState.RECORDING)
+        assert not window._video_encoder.isEnabled()
+        window._apply_state(ControllerState.IDLE)
+    finally:
+        window.close()
+        app.processEvents()
+    assert load_settings(tmp_path / "settings.json").video_encoder == VIDEO_ENCODER_FMP4_AVI
+
+
+def test_per_program_dock_layout_persists_across_switches_and_restarts(tmp_path):
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    layout_file = tmp_path / "layout.json"
+    settings_file = tmp_path / "settings.json"
+    gonogo_settings = dataclasses.replace(
+        RecorderSettings(), data_root=str(tmp_path), program="gonogo"
+    )
+    alignment_settings = dataclasses.replace(
+        RecorderSettings(), data_root=str(tmp_path), program="alignment"
+    )
+
+    def make_window(initial):
+        return MainWindow(
+            controller=RecordingController(
+                camera_factory=FakeCapture, harp_factory=FakeHarp
+            ),
+            initial_settings=initial,
+            settings_path=settings_file,
+            layout_path_override=layout_file,
+        )
+
+    window = make_window(gonogo_settings)
+    try:
+        window.resize(1200, 800)
+        window.show()
+        app.processEvents()
+
+        # Customize Go/NoGo layout
+        window.tabifyDockWidget(
+            window._docks["session"], window._docks["camera_settings"]
+        )
+        window.addDockWidget(QtCore.Qt.LeftDockWidgetArea, window._docks["piezo"])
+        window._docks["camera1"].setFloating(True)
+        window._docks["camera1"].setGeometry(120, 120, 420, 260)
+        app.processEvents()
+        gonogo_float_size = window._docks["camera1"].size()
+
+        # Switch to Alignment and give it a different layout (reset first, then dock Piezo Right)
+        window._program.setCurrentIndex(window._program.findData("alignment"))
+        app.processEvents()
+        window._reset_panel_layout()
+        window.addDockWidget(QtCore.Qt.RightDockWidgetArea, window._docks["piezo"])
+        app.processEvents()
+        assert not window._docks["camera1"].isFloating()
+        assert (
+            window.dockWidgetArea(window._docks["piezo"])
+            == QtCore.Qt.RightDockWidgetArea
+        )
+
+        # Switch back to Go/NoGo -> Go/NoGo custom layout returns
+        window._program.setCurrentIndex(window._program.findData("gonogo"))
+        app.processEvents()
+        assert window._docks["camera1"].isFloating()
+        assert (
+            abs(window._docks["camera1"].width() - gonogo_float_size.width()) < 10
+        )
+        assert (
+            abs(window._docks["camera1"].height() - gonogo_float_size.height()) < 10
+        )
+        assert (
+            window.dockWidgetArea(window._docks["piezo"])
+            == QtCore.Qt.LeftDockWidgetArea
+        )
+        assert (
+            window._docks["camera_settings"]
+            in window.tabifiedDockWidgets(window._docks["session"])
+        )
+        assert window._docks["task_results"].isVisible()
+
+        # Switch to Alignment -> Alignment layout returns
+        window._program.setCurrentIndex(window._program.findData("alignment"))
+        app.processEvents()
+        assert not window._docks["camera1"].isFloating()
+        assert (
+            window.dockWidgetArea(window._docks["piezo"])
+            == QtCore.Qt.RightDockWidgetArea
+        )
+        assert not window.tabifiedDockWidgets(window._docks["session"])
+        assert not window._docks["task_results"].isVisible()
+
+        # Resetting Alignment leaves Go/NoGo layout intact, then re-customize Alignment
+        window._reset_layout_action.trigger()
+        app.processEvents()
+        assert (
+            window.dockWidgetArea(window._docks["piezo"])
+            == QtCore.Qt.TopDockWidgetArea
+        )
+        window._program.setCurrentIndex(window._program.findData("gonogo"))
+        app.processEvents()
+        assert window._docks["camera1"].isFloating()
+        assert (
+            window.dockWidgetArea(window._docks["piezo"])
+            == QtCore.Qt.LeftDockWidgetArea
+        )
+        window._program.setCurrentIndex(window._program.findData("alignment"))
+        app.processEvents()
+        window.addDockWidget(QtCore.Qt.RightDockWidgetArea, window._docks["piezo"])
+        app.processEvents()
+    finally:
+        window.close()
+        app.processEvents()
+
+    saved_payload = json.loads(layout_file.read_text(encoding="utf-8"))
+    assert saved_payload["active_program"] == "alignment"
+    assert "gonogo" in saved_payload["programs"]
+
+    # Restart on Alignment -> restores Alignment; switching to Go/NoGo restores Go/NoGo
+    window2 = make_window(alignment_settings)
+    try:
+        window2.show()
+        app.processEvents()
+        assert not window2._docks["camera1"].isFloating()
+        assert (
+            window2.dockWidgetArea(window2._docks["piezo"])
+            == QtCore.Qt.RightDockWidgetArea
+        )
+        assert not window2._docks["task_results"].isVisible()
+
+        window2._program.setCurrentIndex(window2._program.findData("gonogo"))
+        app.processEvents()
+        assert window2._docks["camera1"].isFloating()
+        assert (
+            window2.dockWidgetArea(window2._docks["piezo"])
+            == QtCore.Qt.LeftDockWidgetArea
+        )
+        assert (
+            window2._docks["camera_settings"]
+            in window2.tabifiedDockWidgets(window2._docks["session"])
+        )
+        assert window2._docks["task_results"].isVisible()
+
+        # Switch back to Alignment before closing so active_program in layout.json is alignment
+        window2._program.setCurrentIndex(window2._program.findData("alignment"))
+        app.processEvents()
+    finally:
+        window2.close()
+        app.processEvents()
+
+    # Open directly on Go/NoGo even though active_program on disk was Alignment
+    window3 = make_window(gonogo_settings)
+    try:
+        window3.show()
+        app.processEvents()
+        assert window3._docks["camera1"].isFloating()
+        assert (
+            window3.dockWidgetArea(window3._docks["piezo"])
+            == QtCore.Qt.LeftDockWidgetArea
+        )
+        assert (
+            window3._docks["camera_settings"]
+            in window3.tabifiedDockWidgets(window3._docks["session"])
+        )
+        assert window3._docks["task_results"].isVisible()
+    finally:
+        window3.close()
+        app.processEvents()
+
+    # Legacy v2 layout.json (without active_program / programs) still restores cleanly
+    legacy_payload = json.loads(layout_file.read_text(encoding="utf-8"))
+    legacy_payload.pop("active_program", None)
+    legacy_payload.pop("programs", None)
+    layout_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    window4 = make_window(gonogo_settings)
+    try:
+        window4.show()
+        app.processEvents()
+        assert window4._docks["camera1"].isFloating()
+        assert (
+            window4.dockWidgetArea(window4._docks["piezo"])
+            == QtCore.Qt.LeftDockWidgetArea
+        )
+    finally:
+        window4.close()
+        app.processEvents()

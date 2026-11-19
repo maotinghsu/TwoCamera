@@ -59,7 +59,8 @@ python -m two_camera
 
 No new conda environment is needed. Do not install a second PySpin build or
 upgrade NumPy independently: the existing `rig` environment already contains
-Python 3.10, PySide6, NumPy, OpenCV, PySerial, PySpin, and pytest.
+Python 3.10, PySide6, NumPy, OpenCV, `imageio-ffmpeg` (for `h264_nvenc`),
+PySerial, PySpin, and pytest.
 
 ## Normal workflow
 
@@ -78,22 +79,24 @@ Python 3.10, PySide6, NumPy, OpenCV, PySerial, PySpin, and pytest.
    open Harp. Piezo Preview streams from COM5; if it fails during a mixed
    Preview, the camera previews remain active and the warning is shown inline.
 4. Adjust framing. Stop or restart preview after changing settings if desired.
-5. Set **Camera mode** to **Record videos** or **Preview only**, then click
-   **Start task**. Standalone preview is released and the selected cameras
-   restart with Harp hardware triggers in either mode.
+5. Set **Camera mode** to **Record videos** or **Preview only** (and choose
+   **Video format** — defaults to **GPU H.264 NVENC (.mp4)**, with
+   **CPU FMP4 (.avi)** selectable), then click **Start task**. Standalone
+   preview is released and the selected cameras restart with Harp hardware
+   triggers in either mode.
 6. Click **Stop task**, use an automatic `HH:MM:SS` duration in the alignment
    program, or let a trial program finish its trials and post-trial recording.
 
-Task settings, including Camera mode, are locked while running. After Stop, all hardware is
-released and the last displayed frames remain visible. Start Preview explicitly
-for another framing check.
+Task settings, including Camera mode and Video format, are locked while
+running. After Stop, all hardware is released and the last displayed frames
+remain visible. Start Preview explicitly for another framing check.
 
 ## Camera mode during a task
 
 **Camera mode** applies to all selected cameras and is saved between launches.
 It defaults to **Record videos**, including when loading older settings.
 
-| Mode | Live camera images | AVI + video frame timestamps | Other task data |
+| Mode | Live camera images | Video file + frame timestamps | Other task data |
 |---|---|---|---|
 | Record videos | Yes | Saved for each selected camera | Saved |
 | Preview only | Yes | Not created | Saved |
@@ -102,7 +105,7 @@ Both modes keep the configured Harp camera trigger rates, exposure and ROI,
 all seven programs' pulse/trial timing, and their normal stopping behavior.
 Preview-only tasks still create a session folder with `CameraPulses_cam*.csv`,
 selected Piezo data, output/trial logs, settings, and the final summary.
-They do not open AVI writers or create `VideoTimestamps_cam*.csv` files.
+They do not open video writers or create `VideoTimestamps_cam*.csv` files.
 
 The separate **Start Preview** button is a framing check: cameras free-run,
 no task program runs, and no session files are created. A **Preview only** task
@@ -110,9 +113,20 @@ instead uses hardware triggers and records the task data. The running indicator
 and camera metrics state whether videos are saved; trigger-rate checks remain
 active even when videos are not saved.
 
-Choose the mode before **Start task**; changing it mid-task is not supported.
-When neither camera is selected, the selector is disabled and retains its choice
-for the next camera task. Piezo-only sessions continue to work normally.
+When **Record videos** is active, **Video format** selects between
+**GPU H.264 NVENC (.mp4)** (default; out-of-process FFmpeg `h264_nvenc` with
+`-bf 0`, full-range `pc` luma, `constqp` QP 20, short GOP, and fragmented
+`.mp4` for DeepLabCut compatibility and crash tolerance) and
+**CPU FMP4 (.avi)** (OpenCV fallback). If FFmpeg/`h264_nvenc` is unavailable,
+fails to open, or a camera's ROI is smaller than `160 × 128` pixels (RTX 2060
+NVENC hardware minimum), TwoCamera falls back automatically to
+**CPU FMP4 (.avi)** and shows a warning in the status strip.
+
+Choose the mode and format before **Start task**; changing them mid-task is not
+supported. When neither camera is selected, both selectors are disabled and
+retain their choices for the next camera task (**Video format** is also
+disabled in **Preview only** mode). Piezo-only sessions continue to work
+normally.
 
 ## Go/NoGo and Auditory Response
 
@@ -545,7 +559,7 @@ Other defaults:
 
 - Harp Behavior port: `COM5`
 - Pixel format: Mono8
-- AVI codec: FMP4
+- Video format: GPU H.264 NVENC (.mp4) default (`-bf 0`, `-color_range pc`, QP 20, fragmented MP4; CPU FMP4 `.avi` fallback)
 - Trigger: Line0 / FrameStart / RisingEdge
 - Data root: `C:\Users\sippylab\Desktop\Data\Videos`
 - DO2 syringe: unchecked; delay 30 seconds, width 15 seconds
@@ -608,8 +622,8 @@ Each task creates a session folder with the applicable files:
 C:\Users\sippylab\Desktop\Data\Videos\
 └── <subject>\
     └── <subject>_<session>_<YYYY-MM-DDTHH-MM-SS>\
-        ├── <session-base>_cam0.avi (Record videos only)
-        ├── <session-base>_cam1.avi (Record videos only)
+        ├── <session-base>_cam0.mp4 (or .avi; Record videos only)
+        ├── <session-base>_cam1.mp4 (or .avi; Record videos only)
         ├── VideoTimestamps_cam0.csv (Record videos only)
         ├── VideoTimestamps_cam1.csv (Record videos only)
         ├── CameraPulses_cam0.csv
@@ -629,12 +643,13 @@ C:\Users\sippylab\Desktop\Data\Videos\
 Only selected camera channels produce camera-specific files. Selecting Camera
 1 alone still uses Harp CameraOutput1, frequency register 95, and `_cam1`
 filenames. `PiezoTrace.csv` is created only when Piezo is selected. A Piezo-only
-recording creates no AVI, frame timestamp, camera pulse, frequency, or camera
+recording creates no video, frame timestamp, camera pulse, frequency, or camera
 trigger activity; timed/manual stopping and the selected digital outputs still work.
 `recording_settings.json` and `recording_summary.json` include the selected
-`save_video` boolean. Each camera summary also reports `save_video` and
-`triggered`, independently of its captured/saved frame counts; zero saved frames
-are expected in Preview only mode.
+`save_video` boolean and `video_encoder` identifier. Each camera summary also
+reports `save_video`, `video_encoder`, `encoder_fallback`, and `triggered`,
+independently of its captured/saved frame counts; zero saved frames are expected
+in Preview only mode.
 
 Piezo samples are the complete hardware-timestamped 1 kHz AnalogInput0 stream:
 
@@ -643,8 +658,14 @@ harp_elapsed_s,voltage_v
 ```
 
 Voltage is calculated internally using the Go/NoGo calibration
-`voltage_v = (raw_counts - (-2.21)) / 795.95`. The live panel shows a scrolling
-10-second trace from -0.1 to 0.4 V, with zero and dashed 0.1 V reference lines.
+`voltage_v = (raw_counts - (-2.21)) / 795.95`. The live Piezo plot redraws at
+50 Hz on a continuously advancing 10-second session-elapsed X-axis (updated in
+10 Hz / 0.1 s quantized steps with cached axes; -0.1 to 0.4 V, with zero and
+dashed 0.1 V reference lines) using peak-preserving min/max downsampling
+(up to 1,000 plotted points), while full 1,000 Hz `PiezoTrace.csv`/`.bin`
+saving (`harp_elapsed_s`) and 1 kHz lick detection remain unchanged. Camera
+previews refresh via direct `QImage` painting at up to 50 Hz (Camera 0) and
+30 Hz (Camera 1), and status, metrics, and elapsed labels refresh at 10 Hz.
 The recording summary includes count, effective rate, voltage extrema, gaps
 over 2 ms, maximum gap, and any writer or stream error.
 
@@ -653,6 +674,9 @@ Frame timestamp columns are:
 ```text
 host_elapsed_s,camera_timestamp_ns
 ```
+
+`VideoTimestamps_cam*.csv` flushes at 1 Hz during recording and is flushed and
+closed on Stop.
 
 Harp pulse timestamp columns are:
 
@@ -739,14 +763,17 @@ camera preview, Task results, and Status) can be moved and resized:
   back into the main window to dock it again.
 - Drag dividers to resize docked panels, or window edges to resize floating ones.
   Settings scroll when the panel is too small to display all fields.
-- Use **Layout > Reset panel layout** to restore the default arrangement. Status
-  and Task results share a tab group by default. **Save panel layout** saves
-  immediately; closing the application also saves the layout.
+- Use **Layout > Reset panel layout** to restore the default arrangement for the
+  active program without altering other programs' saved layouts. Status and
+  Task results share a tab group by default. **Save panel layout** saves
+  immediately; switching programs and closing the application also save each
+  program's layout automatically.
 
 Panel movement remains available during tasks, while task settings stay locked.
 Stop, trial progress, elapsed time, and critical errors stay in the main window's
-fixed control strip. Window geometry, panel sizes, tab groups, and floating
-positions are restored from `%LOCALAPPDATA%\two_camera\layout.json`. Old layouts
+fixed control strip. Window geometry and each program's panel sizes, positions,
+tab groups, and floating windows (including Taskdesigner custom tasks) are
+restored automatically from `%LOCALAPPDATA%\two_camera\layout.json`. Old layouts
 receive the new default arrangement, malformed layouts reset safely, and panels
 from a disconnected monitor are brought back onto an available screen.
 
@@ -775,10 +802,13 @@ Before relying on a new installation for experiments:
 - Record Camera 0 only, Camera 1 only, both cameras, Piezo only, and mixed
   camera/Piezo selections.
 - Confirm measured camera-clock rates stay within 5% of 200 Hz and 60 Hz.
-- Confirm each AVI frame count agrees with its `VideoTimestamps` rows.
+- Confirm each video file (`.mp4` NVENC and `.avi` FMP4) frame count agrees
+  with its `VideoTimestamps_cam*.csv` rows, and open a recorded `.mp4` session
+  in DeepLabCut to confirm clean video loading and pose-estimation compatibility.
 - Run each program in **Preview only**: confirm live triggered frames, normal
-  pulse/trial timing, saved task/Piezo/camera-trigger logs, and no AVI or video
-  frame-timestamp files. Then switch back to **Record videos** for a new task.
+  pulse/trial timing, saved task/Piezo/camera-trigger logs, and no video files
+  or `VideoTimestamps_cam*.csv` files. Then switch back to **Record videos** for
+  a new task.
 - Confirm `CameraPulses_cam0.csv` and `CameraPulses_cam1.csv` contain the
   selected Harp outputs.
 - Confirm selected Piezo recordings save approximately 1,000 rows per second

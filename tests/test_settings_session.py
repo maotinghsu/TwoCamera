@@ -9,6 +9,8 @@ from two_camera.settings import (
     CameraSettings,
     PiezoSettings,
     RecorderSettings,
+    VIDEO_ENCODER_FMP4_AVI,
+    VIDEO_ENCODER_NVENC_MP4,
     load_settings,
     save_settings,
 )
@@ -90,15 +92,24 @@ def test_settings_round_trip(tmp_path):
     assert loaded == settings
 
 
-def test_video_mode_legacy_default_and_codec_validation():
+def test_video_mode_legacy_default_and_codec_validation(tmp_path):
     legacy = RecorderSettings.from_dict({})
     assert legacy.save_video is True
+    assert legacy.video_encoder == VIDEO_ENCODER_NVENC_MP4
     invalid_codec = dataclasses.replace(legacy, camera_codec="invalid")
     assert any("codec" in error for error in invalid_codec.validate())
     assert not invalid_codec.validate(for_recording=False)
     assert not dataclasses.replace(invalid_codec, save_video=False).validate()
-    restored = RecorderSettings.from_dict({"save_video": False})
+    invalid_encoder = dataclasses.replace(legacy, video_encoder="bad_enc")
+    assert any("encoder" in error for error in invalid_encoder.validate())
+    assert not invalid_encoder.validate(for_recording=False)
+    assert not dataclasses.replace(invalid_encoder, save_video=False).validate()
+    restored = RecorderSettings.from_dict({"save_video": False, "video_encoder": VIDEO_ENCODER_FMP4_AVI})
     assert restored.save_video is False
+    assert restored.video_encoder == VIDEO_ENCODER_FMP4_AVI
+    target = tmp_path / "enc_settings.json"
+    save_settings(restored, target)
+    assert load_settings(target).video_encoder == VIDEO_ENCODER_FMP4_AVI
 
 
 def test_legacy_settings_migrate_to_independent_outputs(tmp_path):
@@ -179,7 +190,13 @@ def test_session_paths_use_subject_and_logical_channel(tmp_path):
     )
     assert session.folder.parent.name == "Mouse_01"
     assert session.folder.name == "Mouse_01_Free_behavior_2026-07-27T14-30-05"
-    assert session.video_path(1).name.endswith("_cam1.avi")
+    assert session.video_path(1).name.endswith("_cam1.mp4")
+    assert session.video_path(1, encoder=VIDEO_ENCODER_FMP4_AVI).name.endswith("_cam1.avi")
+    avi_session = RecordingSession(
+        dataclasses.replace(settings, video_encoder=VIDEO_ENCODER_FMP4_AVI),
+        now=dt.datetime(2026, 7, 27, 14, 31, 5),
+    )
+    assert avi_session.video_path(1).name.endswith("_cam1.avi")
     assert session.video_timestamps_path(1).name == "VideoTimestamps_cam1.csv"
     assert session.camera_pulses_path(1).name == "CameraPulses_cam1.csv"
     assert session.do2_pulses_path().name == "DO2Pulses.csv"

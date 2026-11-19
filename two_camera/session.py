@@ -7,7 +7,7 @@ import json
 import pathlib
 from typing import Any
 
-from .settings import RecorderSettings, safe_component
+from .settings import RecorderSettings, VIDEO_ENCODER_NVENC_MP4, safe_component
 
 
 class RecordingSession:
@@ -45,8 +45,10 @@ class RecordingSession:
             },
         )
 
-    def video_path(self, channel: int) -> pathlib.Path:
-        return self.folder / f"{self.session_name}_cam{channel}.avi"
+    def video_path(self, channel: int, *, encoder: str | None = None) -> pathlib.Path:
+        resolved = encoder or self.settings.video_encoder
+        ext = ".mp4" if resolved == VIDEO_ENCODER_NVENC_MP4 else ".avi"
+        return self.folder / f"{self.session_name}_cam{channel}{ext}"
 
     def video_timestamps_path(self, channel: int) -> pathlib.Path:
         return self.folder / f"VideoTimestamps_cam{channel}.csv"
