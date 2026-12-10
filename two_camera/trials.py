@@ -11,6 +11,8 @@ from typing import Any
 
 from .outputs import PulseOutput
 from .settings import (
+    B2_PWM_CHANNELS,
+    B2_PWM_LABELS,
     OPTICAL_CHANNELS,
     P2_DIO,
     P2_DO,
@@ -129,10 +131,11 @@ def play_sound_with_optional_do3(
 
 class TrialCoordinator:
     def __init__(self, settings: RecorderSettings, harp, sound=None, *,
-                 on_tail, on_error, uniform=None, shuffle=None):
+                 secondary_harp=None, on_tail, on_error, uniform=None, shuffle=None):
         self.settings = settings
         self.profile = settings.trial_settings
         self.harp = harp
+        self.secondary_harp = secondary_harp
         self.sound = sound
         self._on_tail = on_tail
         self._on_error = on_error
@@ -205,12 +208,18 @@ class TrialCoordinator:
     def request_stop(self) -> None:
         self._cancel.set()
         self.harp.request_syringe_stop()
+        if self.secondary_harp is not None:
+            self.secondary_harp.request_syringe_stop()
 
     def _wait_until(self, deadline: float) -> bool:
         while not self._cancel.is_set():
             error = getattr(self.harp, "reader_error", "")
             if error:
                 raise IOError(f"Harp reader failed during trials: {error}")
+            if self.secondary_harp is not None:
+                sec_error = getattr(self.secondary_harp, "reader_error", "")
+                if sec_error:
+                    raise IOError(f"Secondary Harp reader failed during trials: {sec_error}")
             if time.perf_counter() >= deadline:
                 return True
             PulseOutput.wait_until(min(deadline, time.perf_counter() + 0.05), self._cancel)
@@ -260,6 +269,20 @@ class TrialCoordinator:
                             activities.append((channel, optical_due,
                                 lambda c=channel, d=optical_due, t=index + 1:
                                     self.harp.trial_optical_train(c, trial_index=t, scheduled_start=d)))
+                    for b2_ch in B2_PWM_CHANNELS:
+                        b2_profile = getattr(self.profile, b2_ch)
+                        if b2_profile.enabled:
+                            if self.secondary_harp is None:
+                                raise RuntimeError(
+                                    f"Secondary Harp Behavior controller is required for {B2_PWM_LABELS[b2_ch]} PWM"
+                                )
+                            b2_due = reference + b2_profile.delay_s
+                            activities.append((
+                                b2_ch,
+                                b2_due,
+                                lambda ch=b2_ch, d=b2_due, t=index + 1:
+                                    self.secondary_harp.trial_pwm_burst(ch, trial_index=t, scheduled_start=d),
+                            ))
                     if self.settings.task_do2_enabled:
                         activities.append(("syringe", reference + offset, lambda: self.harp.trial_pulse(2)))
                 elif self.settings.program == PROGRAM_P1:
@@ -318,8 +341,16 @@ class TrialCoordinator:
                             with result_lock:
                                 failures.append(IOError(f"Harp reader failed: {reader_error}"))
                             self.request_stop()
+                        if self.secondary_harp is not None:
+                            sec_error = getattr(self.secondary_harp, "reader_error", "")
+                            if sec_error and not self._cancel.is_set():
+                                with result_lock:
+                                    failures.append(IOError(f"Secondary Harp reader failed: {sec_error}"))
+                                self.request_stop()
                         if self._cancel.is_set():
                             self.harp.request_syringe_stop()
+                            if self.secondary_harp is not None:
+                                self.secondary_harp.request_syringe_stop()
                 edges = [result["edges"] for result in results.values() if result.get("edges")]
                 completed = not failures and not self._cancel.is_set() and len(results) == len(activities) and all(r["completed"] for r in results.values())
                 start = min(e[0] for e in edges) if edges else None

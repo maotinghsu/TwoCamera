@@ -7,28 +7,40 @@ import dataclasses
 import html
 import pathlib
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .settings import (
+    CameraSettings,
     LED_MAX_VOLTAGE_V,
     LED_MIN_VOLTAGE_V,
     PROGRAM_LABELS,
     RecorderSettings,
+    VIDEO_ENCODERS,
     led_voltage_to_current_ma,
 )
 from .taskdesigner import (
+    ALL_BOARD_PORTS,
+    ALL_OPTICAL_OUTPUT_CHANNELS,
     ALL_REGISTERABLE_PORTS,
+    ALL_REWARD_OUTPUT_CHANNELS,
+    ALL_TASK_OUTPUT_CHANNELS,
+    ANALOG_SENSOR_PORTS,
     CUSTOM_PROGRAM_PREFIX,
+    DEFAULT_CSV_FILENAMES,
     DO3_MODE_MARKERS,
     DO3_TASK_MODES,
     HARP_PORT_SPECIFICATIONS,
     LED_OUTPUT_CHANNELS,
+    NATIVE_CAMERA_TRIGGER_PORTS,
     OPTICAL_OUTPUT_CHANNELS,
     OVERRIDE_PARAMETERS,
     PORT_SECTION_GROUPS,
     REWARD_OUTPUT_CHANNELS,
+    SECONDARY_PORT_SECTION_GROUPS,
+    SECONDARY_REGISTERABLE_PORTS,
     STEP_KINDS,
     TASK_OUTPUT_CHANNELS,
     TRIAL_ORDERS,
@@ -41,11 +53,17 @@ from .taskdesigner import (
     allowed_channels_for_kind,
     allowed_step_kinds_for_ports,
     describe_task_port_mapping,
+    format_port_display,
+    get_port_capability,
+    is_led_port,
+    is_secondary_port,
     load_task_file,
+    normalize_csv_filename,
     save_task_file,
     scaffold_task_from_registered_ports,
     scan_connected_harp_boards,
     template_from_program,
+    validate_csv_filename,
 )
 
 STEP_COLORS = {
@@ -138,14 +156,26 @@ class TimelineWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self._steps: tuple[TaskStep, ...] = ()
         self._selected = -1
+        self._device_labels: dict[str, str] = {}
         self._rects: list[QtCore.QRectF] = []
         self.setMinimumHeight(136)
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
 
-    def set_steps(self, steps: tuple[TaskStep, ...] | list[TaskStep], selected: int = -1) -> None:
+    def set_steps(
+        self,
+        steps: tuple[TaskStep, ...] | list[TaskStep],
+        selected: int = -1,
+        *,
+        device_labels: Mapping[str, str] | None = None,
+    ) -> None:
         self._steps = tuple(steps)
         self._selected = selected
-        width = max(560, 28 + len(self._steps) * 172)
+        self._device_labels = {
+            str(k): str(v).strip()
+            for k, v in (device_labels or {}).items()
+            if str(v or "").strip()
+        }
+        width = max(560, 28 + len(self._steps) * 182)
         self.setMinimumWidth(width)
         self.updateGeometry()
         self.update()
@@ -174,7 +204,7 @@ class TimelineWidget(QtWidgets.QWidget):
         positions = {step.id: idx for idx, step in enumerate(self._steps)}
         x = 16.0
         y = 22.0
-        w = 152.0
+        w = 162.0
         h = 54.0
         gap = 18.0
 
@@ -219,27 +249,32 @@ class TimelineWidget(QtWidgets.QWidget):
         self._draw_jumps(painter, positions, y + h)
 
     def _step_subtitle(self, step: TaskStep) -> str:
+        dev = self._device_labels.get(step.output, "")
+        out_lbl = f"{step.output} [{dev}]" if dev else step.output
+        sensor = getattr(step, "sensor", "ADC0")
         if step.kind == "Wait":
             base = (
                 f"Wait {step.duration_ms:g}..{step.maximum_ms:g} ms"
                 if step.randomize
                 else f"Wait {step.duration_ms:g} ms"
             )
-            return f"{base} +ext" if step.prolong_on_lick else base
+            ext = (" +B2ext" if sensor == "B2:ADC0" else " +ext") if step.prolong_on_lick else ""
+            return f"{base}{ext}"
         if step.kind == "Play sound":
             return f"Sound slot {step.sound_slot}"
         if step.kind == "Await response":
-            return f"Piezo {step.duration_ms:g} ms"
+            piezo_lbl = "B2 Piezo" if sensor == "B2:ADC0" else "Piezo"
+            return f"{piezo_lbl} {step.duration_ms:g} ms"
         if step.kind == "Reward":
-            return f"{step.output} {step.duration_ms:g} ms"
+            return f"{out_lbl} {step.duration_ms:g} ms"
         if step.kind == "TTL pulse":
-            v_note = f" @ {step.voltage_v:g}V" if step.output in LED_OUTPUT_CHANNELS else ""
+            v_note = f" @ {step.voltage_v:g}V" if is_led_port(step.output) else ""
             d_note = f" +{step.delay_ms:g}ms" if step.delay_ms > 0 else ""
-            return f"{step.output} x{step.pulse_count}{v_note}{d_note}"
+            return f"{out_lbl} x{step.pulse_count}{v_note}{d_note}"
         if step.kind == "Optical train":
-            v_note = f" @ {step.voltage_v:g}V" if step.output in LED_OUTPUT_CHANNELS else ""
+            v_note = f" @ {step.voltage_v:g}V" if is_led_port(step.output) else ""
             d_note = f" +{step.delay_ms:g}ms" if step.delay_ms > 0 else ""
-            return f"{step.output} {step.frequency_hz:g}Hz {step.duty_cycle_pct:g}% x{step.pulse_count}{v_note}{d_note}"
+            return f"{out_lbl} {step.frequency_hz:g}Hz {step.duty_cycle_pct:g}% x{step.pulse_count}{v_note}{d_note}"
         if step.kind == "Repeat":
             return f"Loop x{step.repeat_count}"
         return step.kind
@@ -298,8 +333,8 @@ class _PortCardButton(QtWidgets.QPushButton):
             QtWidgets.QSizePolicy.Expanding,
             QtWidgets.QSizePolicy.MinimumExpanding,
         )
-        self.setMinimumWidth(130)
-        self.setMinimumHeight(94)
+        self.setMinimumWidth(140)
+        self.setMinimumHeight(102)
         self.setText(text)
 
     def text(self) -> str:
@@ -317,10 +352,10 @@ class _PortCardButton(QtWidgets.QPushButton):
         self._label.setText(formatted)
 
     def sizeHint(self) -> QtCore.QSize:
-        return QtCore.QSize(200, 96)
+        return QtCore.QSize(220, 106)
 
     def minimumSizeHint(self) -> QtCore.QSize:
-        return QtCore.QSize(130, 88)
+        return QtCore.QSize(140, 96)
 
 
 class TaskdesignerDialog(QtWidgets.QDialog):
@@ -335,8 +370,15 @@ class TaskdesignerDialog(QtWidgets.QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("TwoCamera Taskdesigner")
-        self.resize(1160, 820)
-        self.setMinimumSize(780, 520)
+        self.setWindowFlags(
+            self.windowFlags()
+            | QtCore.Qt.WindowMaximizeButtonHint
+            | QtCore.Qt.WindowMinimizeButtonHint
+            | QtCore.Qt.WindowCloseButtonHint
+        )
+        self.setSizeGripEnabled(True)
+        self.resize(1240, 860)
+        self.setMinimumSize(820, 560)
 
         self._base_settings = settings
         self._tasks: dict[str, CustomTaskDefinition] = dict(settings.custom_tasks)
@@ -346,7 +388,19 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         self._editing_scope: str = "__default__"
         self._discovered_boards: list[dict[str, Any]] = []
         self._camera_ports_touched = False
+        self._port_card_disabled_camera: set[int] = set()
         self._port_cards: dict[str, QtWidgets.QPushButton] = {}
+        self._secondary_port_cards: dict[str, QtWidgets.QPushButton] = {}
+        self._selected_port_key: str = "DO0"
+        self._cam_enabled: dict[int, QtWidgets.QCheckBox] = {}
+        self._cam_mode_combo: dict[int, QtWidgets.QComboBox] = {}
+        self._cam_trigger_combo: dict[int, QtWidgets.QComboBox] = {}
+        self._cam_serial: dict[int, QtWidgets.QLineEdit] = {}
+        self._cam_fps: dict[int, QtWidgets.QSpinBox] = {}
+        self._cam_exp: dict[int, QtWidgets.QDoubleSpinBox] = {}
+        self._cam_roi: dict[int, tuple[QtWidgets.QSpinBox, QtWidgets.QSpinBox, QtWidgets.QSpinBox, QtWidgets.QSpinBox]] = {}
+        self._cam_pulses_csv_edit: dict[int, QtWidgets.QLineEdit] = {}
+        self._cam_ts_csv_edit: dict[int, QtWidgets.QLineEdit] = {}
         self._undo_stack: list[CustomTaskDefinition] = []
         self._redo_stack: list[CustomTaskDefinition] = []
         self._syncing = False
@@ -388,34 +442,102 @@ class TaskdesignerDialog(QtWidgets.QDialog):
     def current_task(self) -> CustomTaskDefinition:
         return self._tasks[self._selected_task_id]
 
+    def _enabled_cameras_set(self) -> set[int]:
+        return {ch for ch in (0, 1) if ch in self._cam_enabled and self._cam_enabled[ch].isChecked()}
+
+    def _active_camera_trigger_ports(self, task: CustomTaskDefinition | None = None) -> set[str]:
+        active: set[str] = set()
+        for ch in (0, 1):
+            if ch in self._cam_enabled and self._cam_enabled[ch].isChecked():
+                port = str(self._cam_trigger_combo[ch].currentData() or ("DO0" if ch == 0 else "DO1"))
+                if port:
+                    active.add(port)
+        if not active and task is not None and not self._cam_enabled:
+            active.update(p for p in task.camera_trigger_ports.values() if p)
+        return active
+
     def updated_settings(self, *, select_current: bool = True) -> RecorderSettings:
-        """Return RecorderSettings updated with edited custom tasks, cameras, and COM ports."""
-        program = self.current_task().program_key if select_current else self._base_settings.program
+        """Return RecorderSettings updated with edited custom tasks, cameras, Piezo, and COM ports."""
+        task = self.current_task()
+        program = task.program_key if select_current else self._base_settings.program
         if not select_current and self._base_settings.is_custom_task:
             if self._base_settings.program[len(CUSTOM_PROGRAM_PREFIX) :] not in self._tasks:
                 program = next(iter(PROGRAM_LABELS))
         behavior_port = self._behavior_port_edit.text().strip() or self._base_settings.behavior_port
+        sec_enabled = self._secondary_enabled_check.isChecked()
+        secondary_behavior_port = (
+            self._secondary_port_edit.text().strip()
+            if sec_enabled
+            else ""
+        )
         sound_port = self._sound_port_edit.text().strip() or self._base_settings.sound_port
-        cameras = self._base_settings.cameras
-        if self._camera_ports_touched:
-            registered = set(self.current_task().registered_ports or ())
-            cameras = tuple(
-                dataclasses.replace(
-                    cam,
-                    enabled=(
-                        ("DO0" if idx == 0 else "DO1") in registered
-                        if idx in (0, 1)
-                        else cam.enabled
-                    ),
+
+        cameras_list: list[CameraSettings] = []
+        for idx, cam in enumerate(self._base_settings.cameras):
+            if idx in self._cam_enabled:
+                roi_w, roi_h, roi_x, roi_y = self._cam_roi[idx]
+                w_val = roi_w.value()
+                h_val = roi_h.value()
+                roi = (
+                    (w_val, h_val, roi_x.value(), roi_y.value())
+                    if w_val > 0 and h_val > 0
+                    else None
                 )
-                for idx, cam in enumerate(cameras)
-            )
+                trig = str(
+                    self._cam_trigger_combo[idx].currentData()
+                    or cam.trigger_port
+                    or ("DO0" if idx == 0 else "DO1")
+                )
+                save_cam = bool(self._cam_mode_combo[idx].currentData())
+                cameras_list.append(
+                    dataclasses.replace(
+                        cam,
+                        enabled=bool(self._cam_enabled[idx].isChecked()),
+                        serial=self._cam_serial[idx].text().strip(),
+                        frame_rate_hz=int(self._cam_fps[idx].value()),
+                        exposure_us=float(self._cam_exp[idx].value()),
+                        roi=roi,
+                        trigger_port=trig,
+                        save_video=save_cam,
+                    )
+                )
+            else:
+                cameras_list.append(cam)
+        cameras = tuple(cameras_list)
+
+        selected_cams = [c for c in cameras if c.enabled]
+        if selected_cams:
+            save_video = any(bool(c.save_video) for c in selected_cams)
+        else:
+            save_video = self._base_settings.save_video
+
+        registered = set(task.registered_ports or ())
+        primary_piezo_enabled = ("ADC0" in registered) or task.requires_primary_piezo
+        secondary_piezo_enabled = (
+            (sec_enabled and ("B2:ADC0" in registered))
+            or task.requires_secondary_piezo
+        )
+        video_encoder = str(
+            self._video_encoder_combo.currentData() or self._base_settings.video_encoder
+        )
+
         return dataclasses.replace(
             self._base_settings,
             program=program,
             behavior_port=behavior_port,
+            secondary_behavior_port=secondary_behavior_port,
             sound_port=sound_port,
             cameras=cameras,
+            save_video=save_video,
+            video_encoder=video_encoder,
+            piezo=dataclasses.replace(
+                self._base_settings.piezo,
+                enabled=primary_piezo_enabled,
+            ),
+            secondary_piezo=dataclasses.replace(
+                self._base_settings.secondary_piezo,
+                enabled=secondary_piezo_enabled,
+            ),
             custom_tasks=dict(self._tasks),
         )
 
@@ -429,9 +551,9 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         toolbar.setSpacing(4)
         toolbar.addWidget(QtWidgets.QLabel("Task:"))
         self._task_combo = QtWidgets.QComboBox()
-        self._task_combo.setMinimumWidth(100)
+        self._task_combo.setMinimumWidth(80)
         self._task_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self._task_combo.setMinimumContentsLength(10)
+        self._task_combo.setMinimumContentsLength(8)
         self._task_combo.currentIndexChanged.connect(self._on_task_selected)
         toolbar.addWidget(self._task_combo, 1)
 
@@ -447,7 +569,6 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         self._del_btn.clicked.connect(self._delete_task)
         toolbar.addWidget(self._del_btn)
 
-        toolbar.addSpacing(4)
         self._template_btn = QtWidgets.QToolButton()
         self._template_btn.setText("Templates…")
         self._template_btn.setToolTip("Load Starter or TwoCamera Program Template")
@@ -462,37 +583,47 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         self._template_btn.setMenu(template_menu)
         toolbar.addWidget(self._template_btn)
 
-        self._import_btn = QtWidgets.QPushButton("Import JSON…")
+        self._import_btn = QtWidgets.QPushButton("Import…")
         self._import_btn.clicked.connect(self._prompt_import)
         toolbar.addWidget(self._import_btn)
 
-        self._export_btn = QtWidgets.QPushButton("Export JSON…")
+        self._export_btn = QtWidgets.QPushButton("Export…")
         self._export_btn.clicked.connect(self._prompt_export)
         toolbar.addWidget(self._export_btn)
 
         self._port_map_btn = QtWidgets.QPushButton("Harp Ports…")
-        self._port_map_btn.setToolTip("Jump to Step 1: Register Harp Ports & Board Map")
+        self._port_map_btn.setToolTip("Jump to Step 1: Hardware, Devices & Port Setup")
         self._port_map_btn.clicked.connect(lambda: self._main_tabs.setCurrentIndex(0))
         toolbar.addWidget(self._port_map_btn)
 
-        toolbar.addStretch(1)
         self._undo_btn = QtWidgets.QPushButton("Undo")
         self._undo_btn.clicked.connect(self.undo)
         self._redo_btn = QtWidgets.QPushButton("Redo")
         self._redo_btn.clicked.connect(self.redo)
         toolbar.addWidget(self._undo_btn)
         toolbar.addWidget(self._redo_btn)
+        for tb_btn in (
+            self._new_btn,
+            self._dup_btn,
+            self._del_btn,
+            self._import_btn,
+            self._export_btn,
+            self._port_map_btn,
+            self._undo_btn,
+            self._redo_btn,
+        ):
+            tb_btn.setStyleSheet("padding: 3px 6px;")
         outer.addLayout(toolbar)
 
         self._main_tabs = QtWidgets.QTabWidget()
         outer.addWidget(self._main_tabs, 1)
 
-        # Tab 1 widget: Scrollable main task workspace ("2. Design Experiment Protocol")
+        # Tab 1 widget ("2. Design Experiment Protocol")
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         workspace = QtWidgets.QWidget()
         ws_layout = QtWidgets.QVBoxLayout(workspace)
-        ws_layout.setContentsMargins(4, 4, 4, 4)
+        ws_layout.setContentsMargins(6, 6, 6, 6)
         ws_layout.setSpacing(8)
         scroll.setWidget(workspace)
 
@@ -504,17 +635,24 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         reg_bar_layout = QtWidgets.QHBoxLayout(reg_bar)
         reg_bar_layout.setContentsMargins(10, 6, 10, 6)
         reg_bar_layout.setSpacing(8)
-        self._back_to_ports_btn = QtWidgets.QPushButton("← Step 1: Register Ports")
+        self._back_to_ports_btn = QtWidgets.QPushButton("← Step 1: Hardware && Ports")
         self._back_to_ports_btn.clicked.connect(lambda: self._main_tabs.setCurrentIndex(0))
+        banners_col = QtWidgets.QVBoxLayout()
+        banners_col.setSpacing(2)
         self._step2_ports_label = QtWidgets.QLabel("Step 2 — Enabled Ports:")
         self._step2_ports_label.setWordWrap(True)
         self._step2_ports_label.setStyleSheet("border: none; font-weight: 600; color: #0f172a;")
+        self._step2_devices_label = QtWidgets.QLabel("")
+        self._step2_devices_label.setWordWrap(True)
+        self._step2_devices_label.setStyleSheet("border: none; color: #334155; font-size: 11px;")
+        banners_col.addWidget(self._step2_ports_label)
+        banners_col.addWidget(self._step2_devices_label)
         self._scaffold_from_ports_btn = QtWidgets.QPushButton(
             "Build Starter Flow from Registered Ports"
         )
         self._scaffold_from_ports_btn.clicked.connect(self._scaffold_from_registered_ports)
         reg_bar_layout.addWidget(self._back_to_ports_btn)
-        reg_bar_layout.addWidget(self._step2_ports_label, 1)
+        reg_bar_layout.addLayout(banners_col, 1)
         reg_bar_layout.addWidget(self._scaffold_from_ports_btn)
         ws_layout.addWidget(reg_bar)
 
@@ -524,6 +662,7 @@ class TaskdesignerDialog(QtWidgets.QDialog):
 
         # Left column: Task & hardware defaults
         left_panel = QtWidgets.QWidget()
+        left_panel.setMaximumWidth(355)
         left_layout = QtWidgets.QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 4, 0)
         task_box = QtWidgets.QGroupBox("Task && Hardware Settings")
@@ -560,6 +699,8 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         self._do3_interval_spin.setRange(0.05, 3600.0)
         self._do3_interval_spin.setDecimals(2)
         self._do3_interval_spin.setSuffix(" s")
+        self._do3_hardware_pwm_check = QtWidgets.QCheckBox("DO3 Hardware PWM when eligible (1–500 Hz)")
+        self._do3_hardware_pwm_check.setChecked(True)
 
         self._lick_thresh_spin = QtWidgets.QDoubleSpinBox()
         self._lick_thresh_spin.setRange(0.001, 5.0)
@@ -571,7 +712,7 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         self._lick_debounce_spin.setDecimals(1)
         self._lick_debounce_spin.setSuffix(" ms")
         self._sound_atten_spin = QtWidgets.QDoubleSpinBox()
-        self._sound_atten_spin.setRange(0.0, 100.0)
+        self._sound_atten_spin.setRange(0.0, 130.0)
         self._sound_atten_spin.setDecimals(1)
         self._sound_atten_spin.setSuffix(" dB")
         self._one_reward_check = QtWidgets.QCheckBox("Max 1 automatic reward per trial")
@@ -589,6 +730,7 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         task_form.addRow("DO3 mode", self._do3_mode_combo)
         task_form.addRow("DO3 pulse width", self._do3_width_spin)
         task_form.addRow("DO3 marker interval", self._do3_interval_spin)
+        task_form.addRow("DO3 timing", self._do3_hardware_pwm_check)
         task_form.addRow("Piezo threshold", self._lick_thresh_spin)
         task_form.addRow("Piezo debounce", self._lick_debounce_spin)
         task_form.addRow("Sound attenuation", self._sound_atten_spin)
@@ -618,6 +760,7 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         self._trial_order_combo.currentIndexChanged.connect(self._commit_task_fields)
         self._do3_mode_combo.currentIndexChanged.connect(self._commit_task_fields)
         self._do3_enabled_check.toggled.connect(self._commit_task_fields)
+        self._do3_hardware_pwm_check.toggled.connect(self._commit_task_fields)
         self._one_reward_check.toggled.connect(self._commit_task_fields)
         self._random_seed_check.toggled.connect(self._commit_task_fields)
 
@@ -695,8 +838,17 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         for kind in STEP_KINDS:
             self._step_kind_combo.addItem(kind)
         self._step_output_combo = QtWidgets.QComboBox()
-        for ch in TASK_OUTPUT_CHANNELS:
-            self._step_output_combo.addItem(ch)
+        for ch in ALL_TASK_OUTPUT_CHANNELS:
+            self._step_output_combo.addItem(ch, ch)
+        self._step_sensor_combo = QtWidgets.QComboBox()
+        for sensor in ANALOG_SENSOR_PORTS:
+            self._step_sensor_combo.addItem(sensor, sensor)
+        self._step_port_limit_label = QtWidgets.QLabel("")
+        self._step_port_limit_label.setWordWrap(True)
+        self._step_port_limit_label.setStyleSheet(
+            "color: #334155; background: #f1f5f9; border: 1px solid #cbd5e1; "
+            "border-radius: 4px; padding: 4px 6px; font-size: 11px;"
+        )
         self._step_voltage_spin = QtWidgets.QDoubleSpinBox()
         self._step_voltage_spin.setRange(LED_MIN_VOLTAGE_V, LED_MAX_VOLTAGE_V)
         self._step_voltage_spin.setSingleStep(0.05)
@@ -764,6 +916,8 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         self._step_form.addRow("Step name", self._step_name_edit)
         self._step_form.addRow("Kind", self._step_kind_combo)
         self._step_form.addRow("Channel", self._step_output_combo)
+        self._step_form.addRow("Sensor", self._step_sensor_combo)
+        self._step_form.addRow("Port limits", self._step_port_limit_label)
         self._step_form.addRow("Laser voltage (50 Ω)", self._step_voltage_spin)
         self._step_form.addRow("Onset delay", self._step_delay_spin)
         self._step_form.addRow("Frequency", self._step_freq_spin)
@@ -791,6 +945,7 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         for combo in (
             self._step_kind_combo,
             self._step_output_combo,
+            self._step_sensor_combo,
             self._step_true_combo,
             self._step_false_combo,
             self._step_repeat_target_combo,
@@ -891,8 +1046,9 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         splitter.addWidget(right_panel)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
+        splitter.setSizes([330, 880])
 
-        # Tab 0: Harp Board & Port Registration Map ("1. Register Harp Ports (Board Map)")
+        # Tab 0: Device-first Step 1 ("1. Hardware, Devices & Port Setup")
         map_scroll = QtWidgets.QScrollArea()
         map_scroll.setWidgetResizable(True)
         map_page = QtWidgets.QWidget()
@@ -900,36 +1056,286 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         map_layout.setContentsMargins(8, 8, 8, 8)
         map_layout.setSpacing(10)
 
-        assign_box = QtWidgets.QGroupBox("Assigned Harp COM Ports (This Experiment)")
-        assign_row = QtWidgets.QHBoxLayout(assign_box)
+        self._build_boards_box(map_layout)
+        self._build_cameras_box(map_layout)
+        self._build_port_map_box(map_layout)
+        self._build_port_reference_box(map_layout)
+
+        map_scroll.setWidget(map_page)
+        self._main_tabs.addTab(map_scroll, "1. Hardware, Devices && Port Setup")
+        self._main_tabs.addTab(scroll, "2. Design Experiment Protocol")
+
+        # Validation + bottom actions
+        self._validation_label = QtWidgets.QLabel("")
+        self._validation_label.setWordWrap(True)
+        outer.addWidget(self._validation_label)
+
+        footer = QtWidgets.QHBoxLayout()
+        self._validate_btn = QtWidgets.QPushButton("Validate Task")
+        self._validate_btn.clicked.connect(self._show_validation_summary)
+        self._save_only_btn = QtWidgets.QPushButton("Save to TwoCamera Programs")
+        self._save_only_btn.clicked.connect(self._save_to_programs)
+        self._save_use_btn = QtWidgets.QPushButton("Save && Use in Recorder →")
+        self._save_use_btn.setDefault(True)
+        self._save_use_btn.clicked.connect(self._save_and_use)
+        self._close_btn = QtWidgets.QPushButton("Close")
+        self._close_btn.clicked.connect(self._close_dialog)
+
+        footer.addWidget(self._validate_btn)
+        footer.addStretch(1)
+        footer.addWidget(self._close_btn)
+        footer.addWidget(self._save_only_btn)
+        footer.addWidget(self._save_use_btn)
+        outer.addLayout(footer)
+
+    def _build_boards_box(self, parent_layout: QtWidgets.QVBoxLayout) -> None:
+        assign_box = QtWidgets.QGroupBox(
+            "Assigned Harp Boards && Sound Card (Primary B1, Optional Secondary B2, Sound Card)"
+        )
+        assign_v = QtWidgets.QVBoxLayout(assign_box)
+        assign_v.setSpacing(6)
+
+        assign_row = QtWidgets.QHBoxLayout()
         self._behavior_port_edit = QtWidgets.QLineEdit(self._base_settings.behavior_port)
-        self._behavior_port_edit.setMaximumWidth(120)
+        self._behavior_port_edit.setMaximumWidth(100)
+        self._secondary_enabled_check = QtWidgets.QCheckBox("Secondary Behavior (B2):")
+        self._secondary_enabled_check.setChecked(bool(self._base_settings.secondary_behavior_port))
+        self._secondary_port_edit = QtWidgets.QLineEdit(self._base_settings.secondary_behavior_port)
+        self._secondary_port_edit.setMaximumWidth(100)
+        self._secondary_port_edit.setPlaceholderText("COMx")
+        self._secondary_port_edit.setEnabled(self._secondary_enabled_check.isChecked())
         self._sound_port_edit = QtWidgets.QLineEdit(self._base_settings.sound_port)
-        self._sound_port_edit.setMaximumWidth(120)
-        self._secondary_port_edit = QtWidgets.QLineEdit()
-        self._secondary_port_edit.setMaximumWidth(120)
-        self._secondary_port_edit.setPlaceholderText("(optional)")
+        self._sound_port_edit.setMaximumWidth(100)
         self._scan_boards_btn = QtWidgets.QPushButton("Scan Connected Harp Boards")
         self._scan_boards_btn.clicked.connect(lambda: self.scan_harp_boards())
 
-        assign_row.addWidget(QtWidgets.QLabel("Primary Behavior:"))
+        assign_row.addWidget(QtWidgets.QLabel("Primary Behavior (B1):"))
         assign_row.addWidget(self._behavior_port_edit)
+        assign_row.addSpacing(8)
+        assign_row.addWidget(self._secondary_enabled_check)
+        assign_row.addWidget(self._secondary_port_edit)
         assign_row.addSpacing(8)
         assign_row.addWidget(QtWidgets.QLabel("Sound Card:"))
         assign_row.addWidget(self._sound_port_edit)
-        assign_row.addSpacing(8)
-        assign_row.addWidget(QtWidgets.QLabel("Secondary Behavior:"))
-        assign_row.addWidget(self._secondary_port_edit)
         assign_row.addStretch(1)
         assign_row.addWidget(self._scan_boards_btn)
-        map_layout.addWidget(assign_box)
+        assign_v.addLayout(assign_row)
 
-        self._behavior_port_edit.editingFinished.connect(self._refresh_port_map_table)
-        self._sound_port_edit.editingFinished.connect(self._refresh_port_map_table)
+        self._com_warning_label = QtWidgets.QLabel("")
+        self._com_warning_label.setWordWrap(True)
+        self._com_warning_label.setStyleSheet("color: #b91c1c; font-weight: bold;")
+        self._com_warning_label.setVisible(False)
+        assign_v.addWidget(self._com_warning_label)
+
+        self._scan_status_label = QtWidgets.QLabel(
+            "Click 'Scan Connected Harp Boards' to probe COM ports (WHO_AM_I, firmware, serial)."
+        )
+        self._scan_status_label.setWordWrap(True)
+        assign_v.addWidget(self._scan_status_label)
+
+        self._boards_table = QtWidgets.QTableWidget(0, 7)
+        self._boards_table.setHorizontalHeaderLabels(
+            ["COM Port", "Status", "WHO_AM_I", "Board Type", "Firmware", "Serial / USB", "Notes"]
+        )
+        self._boards_table.horizontalHeader().setStretchLastSection(True)
+        self._boards_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self._boards_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self._boards_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self._boards_table.verticalHeader().setVisible(False)
+        self._boards_table.setMinimumHeight(76)
+        self._boards_table.setMaximumHeight(112)
+        assign_v.addWidget(self._boards_table)
+
+        assign_btns = QtWidgets.QHBoxLayout()
+        self._assign_primary_btn = QtWidgets.QPushButton("Use Selected as Primary (B1)")
+        self._assign_secondary_btn = QtWidgets.QPushButton("Use Selected as Secondary (B2)")
+        self._assign_sound_btn = QtWidgets.QPushButton("Use Selected as Sound Card")
+        self._assign_primary_btn.clicked.connect(lambda: self._assign_selected_board_port("primary"))
+        self._assign_secondary_btn.clicked.connect(lambda: self._assign_selected_board_port("secondary"))
+        self._assign_sound_btn.clicked.connect(lambda: self._assign_selected_board_port("sound"))
+        assign_btns.addWidget(self._assign_primary_btn)
+        assign_btns.addWidget(self._assign_secondary_btn)
+        assign_btns.addWidget(self._assign_sound_btn)
+        assign_btns.addStretch(1)
+        assign_v.addLayout(assign_btns)
+        parent_layout.addWidget(assign_box)
+
+        self._behavior_port_edit.editingFinished.connect(self._on_com_ports_edited)
+        self._sound_port_edit.editingFinished.connect(self._on_com_ports_edited)
         self._secondary_port_edit.editingFinished.connect(self._commit_task_fields)
+        self._secondary_enabled_check.toggled.connect(self._on_secondary_board_toggled)
 
+    def _build_cameras_box(self, parent_layout: QtWidgets.QVBoxLayout) -> None:
+        cam_box = QtWidgets.QGroupBox(
+            "Cameras, Frame Trigger Routing (Native DO0 / DO1 on B1 or B2) && Record vs. Preview Mode"
+        )
+        cam_v = QtWidgets.QVBoxLayout(cam_box)
+        cam_v.setSpacing(6)
+
+        top_bar = QtWidgets.QHBoxLayout()
+        self._cam_mode_all_record_btn = QtWidgets.QPushButton("Record Both Cameras")
+        self._cam_mode_all_preview_btn = QtWidgets.QPushButton("Preview-Only Both Cameras")
+        self._cam_mode_all_record_btn.clicked.connect(lambda: self._set_all_cameras_mode(True))
+        self._cam_mode_all_preview_btn.clicked.connect(lambda: self._set_all_cameras_mode(False))
+        self._video_encoder_combo = QtWidgets.QComboBox()
+        for key, label in VIDEO_ENCODERS.items():
+            self._video_encoder_combo.addItem(label, key)
+        enc_idx = self._video_encoder_combo.findData(self._base_settings.video_encoder)
+        self._video_encoder_combo.setCurrentIndex(max(0, enc_idx))
+        self._video_encoder_combo.currentIndexChanged.connect(lambda _i=0: self._update_camera_ui_state())
+
+        top_bar.addWidget(self._cam_mode_all_record_btn)
+        top_bar.addWidget(self._cam_mode_all_preview_btn)
+        top_bar.addSpacing(12)
+        top_bar.addWidget(QtWidgets.QLabel("Video encoder:"))
+        top_bar.addWidget(self._video_encoder_combo)
+        top_bar.addStretch(1)
+        cam_v.addLayout(top_bar)
+
+        cards_row = QtWidgets.QHBoxLayout()
+        cards_row.setSpacing(10)
+        cam_by_ch = {cam.channel: cam for cam in self._base_settings.cameras}
+        for ch in (0, 1):
+            cam = cam_by_ch.get(ch) or CameraSettings(
+                channel=ch,
+                enabled=False,
+                serial="",
+                frame_rate_hz=200 if ch == 0 else 60,
+                exposure_us=0.0,
+                roi=None,
+            )
+            card = QtWidgets.QGroupBox(f"Camera {ch}")
+            form = QtWidgets.QFormLayout(card)
+            form.setContentsMargins(8, 8, 8, 8)
+            form.setVerticalSpacing(4)
+
+            enabled_cb = QtWidgets.QCheckBox(f"Enable Camera {ch} acquisition")
+            enabled_cb.setChecked(cam.enabled)
+
+            mode_combo = QtWidgets.QComboBox()
+            mode_combo.addItem("Record video + timestamps CSV", True)
+            mode_combo.addItem("Preview only (live view + CameraPulses CSV)", False)
+            mode_combo.setCurrentIndex(mode_combo.findData(self._base_settings.camera_saves_video(cam)))
+
+            trig_combo = QtWidgets.QComboBox()
+            for trig_port in NATIVE_CAMERA_TRIGGER_PORTS:
+                trig_combo.addItem(trig_port, trig_port)
+            trig_val = cam.resolved_trigger_port
+            trig_idx = trig_combo.findData(trig_val)
+            trig_combo.setCurrentIndex(max(0, trig_idx))
+            trig_combo.setToolTip(
+                "Only native hardware-timestamped DO0/DO1 outputs on Primary (B1) or Secondary (B2) can drive cameras."
+            )
+
+            serial_edit = QtWidgets.QLineEdit(cam.serial)
+            fps_spin = QtWidgets.QSpinBox()
+            fps_spin.setRange(1, 600)
+            fps_spin.setSuffix(" Hz")
+            fps_spin.setValue(int(cam.frame_rate_hz))
+
+            exp_spin = QtWidgets.QDoubleSpinBox()
+            exp_spin.setRange(0.0, 1_000_000.0)
+            exp_spin.setDecimals(1)
+            exp_spin.setSingleStep(100.0)
+            exp_spin.setSuffix(" us")
+            exp_spin.setSpecialValueText("Auto (80% period)")
+            exp_spin.setValue(float(cam.exposure_us))
+
+            roi_vals = cam.roi or (0, 0, 0, 0)
+            roi_w_widget = QtWidgets.QWidget()
+            roi_grid = QtWidgets.QHBoxLayout(roi_w_widget)
+            roi_grid.setContentsMargins(0, 0, 0, 0)
+            roi_grid.setSpacing(4)
+            roi_spins = []
+            for lbl, rval in zip(("W", "H", "X", "Y"), roi_vals):
+                sp = QtWidgets.QSpinBox()
+                sp.setRange(0, 10000)
+                sp.setMaximumWidth(64)
+                sp.setValue(int(rval))
+                roi_grid.addWidget(QtWidgets.QLabel(lbl))
+                roi_grid.addWidget(sp)
+                roi_spins.append(sp)
+            roi_tuple = (roi_spins[0], roi_spins[1], roi_spins[2], roi_spins[3])
+
+            pulses_csv = QtWidgets.QLineEdit()
+            pulses_csv.setPlaceholderText(DEFAULT_CSV_FILENAMES[f"cam{ch}_pulses"])
+            ts_csv = QtWidgets.QLineEdit()
+            ts_csv.setPlaceholderText(DEFAULT_CSV_FILENAMES[f"cam{ch}_timestamps"])
+
+            self._cam_enabled[ch] = enabled_cb
+            self._cam_mode_combo[ch] = mode_combo
+            self._cam_trigger_combo[ch] = trig_combo
+            self._cam_serial[ch] = serial_edit
+            self._cam_fps[ch] = fps_spin
+            self._cam_exp[ch] = exp_spin
+            self._cam_roi[ch] = roi_tuple
+            self._cam_pulses_csv_edit[ch] = pulses_csv
+            self._cam_ts_csv_edit[ch] = ts_csv
+
+            form.addRow(enabled_cb)
+            form.addRow("Save mode", mode_combo)
+            form.addRow("Trigger pin", trig_combo)
+            form.addRow("Serial", serial_edit)
+            form.addRow("Trigger FPS", fps_spin)
+            form.addRow("Exposure", exp_spin)
+            form.addRow("ROI", roi_w_widget)
+            form.addRow("Trigger CSV", pulses_csv)
+            form.addRow("Video timestamps CSV", ts_csv)
+
+            enabled_cb.toggled.connect(lambda checked, c=ch: self._on_camera_enabled_toggled(c, checked))
+            mode_combo.currentIndexChanged.connect(lambda _i=0, c=ch: self._on_camera_mode_or_settings_changed())
+            trig_combo.currentIndexChanged.connect(lambda _i=0, c=ch: self._on_camera_trigger_changed(c))
+            fps_spin.valueChanged.connect(lambda _v=0: self._on_camera_mode_or_settings_changed())
+            serial_edit.editingFinished.connect(self._on_camera_mode_or_settings_changed)
+            pulses_csv.editingFinished.connect(self._commit_device_and_csv_fields)
+            ts_csv.editingFinished.connect(self._commit_device_and_csv_fields)
+
+            cards_row.addWidget(card, 1)
+        cam_v.addLayout(cards_row)
+        parent_layout.addWidget(cam_box)
+
+    def _populate_port_grid(
+        self,
+        groups: tuple[tuple[str, tuple[str, ...]], ...],
+        card_store: dict[str, QtWidgets.QPushButton],
+        spec_by_port: dict[str, dict[str, str]],
+    ) -> QtWidgets.QWidget:
+        container = QtWidgets.QWidget()
+        board_grid = QtWidgets.QGridLayout(container)
+        board_grid.setContentsMargins(6, 6, 6, 6)
+        board_grid.setSpacing(8)
+        board_grid.setColumnStretch(0, 1)
+        board_grid.setColumnStretch(1, 1)
+        for idx, (section_title, port_keys) in enumerate(groups):
+            sec_box = QtWidgets.QGroupBox(section_title.replace("&", "&&"))
+            sec_layout = QtWidgets.QHBoxLayout(sec_box)
+            sec_layout.setContentsMargins(8, 8, 8, 8)
+            sec_layout.setSpacing(8)
+            for port_key in port_keys:
+                _, base = port_key.split(":", 1) if ":" in port_key else ("", port_key)
+                spec = spec_by_port.get(base, {})
+                btn = _PortCardButton(port_key)
+                btn.setCheckable(True)
+                btn.setCursor(QtCore.Qt.PointingHandCursor)
+                btn.setProperty("port_key", port_key)
+                btn.setToolTip(
+                    f"{spec.get('hardware_signal', '')} ({spec.get('register_or_mask', '')})\n"
+                    f"Electrical: {spec.get('electrical_spec', '')}\n"
+                    f"Limits: {spec.get('safety_warning', '')}"
+                )
+                btn.clicked.connect(
+                    lambda checked=False, pk=port_key: self._toggle_port_registered(pk, checked)
+                )
+                card_store[port_key] = btn
+                sec_layout.addWidget(btn, 1)
+            row = idx // 2
+            col = idx % 2
+            board_grid.addWidget(sec_box, row, col)
+        return container
+
+    def _build_port_map_box(self, parent_layout: QtWidgets.QVBoxLayout) -> None:
         visual_box = QtWidgets.QGroupBox(
-            "Step 1: Visual Harp Behavior Board && Sound Card Map (Click Port Cards to Register)"
+            "Step 1: Visual Harp Boards && Sound Card Port Map (Click Cards to Register && Configure Device / CSV)"
         )
         visual_layout = QtWidgets.QVBoxLayout(visual_box)
         visual_layout.setSpacing(8)
@@ -958,76 +1364,104 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         reg_hdr.addWidget(self._go_step2_btn)
         visual_layout.addLayout(reg_hdr)
 
-        board_grid = QtWidgets.QGridLayout()
-        board_grid.setSpacing(8)
-        board_grid.setColumnStretch(0, 1)
-        board_grid.setColumnStretch(1, 1)
         spec_by_port = {entry["port"]: entry for entry in HARP_PORT_SPECIFICATIONS}
         self._port_cards.clear()
-        for idx, (section_title, port_keys) in enumerate(PORT_SECTION_GROUPS):
-            sec_box = QtWidgets.QGroupBox(section_title.replace("&", "&&"))
-            sec_layout = QtWidgets.QHBoxLayout(sec_box)
-            sec_layout.setContentsMargins(8, 8, 8, 8)
-            sec_layout.setSpacing(8)
-            for port_key in port_keys:
-                spec = spec_by_port.get(port_key, {})
-                btn = _PortCardButton(port_key)
-                btn.setCheckable(True)
-                btn.setCursor(QtCore.Qt.PointingHandCursor)
-                btn.setProperty("port_key", port_key)
-                btn.setToolTip(
-                    f"{spec.get('hardware_signal', '')} ({spec.get('register_or_mask', '')})\n"
-                    f"{spec.get('notes', '')}"
-                )
-                btn.clicked.connect(
-                    lambda checked=False, pk=port_key: self._toggle_port_registered(pk, checked)
-                )
-                self._port_cards[port_key] = btn
-                sec_layout.addWidget(btn, 1)
-            row = idx // 2
-            col = idx % 2
-            board_grid.addWidget(sec_box, row, col)
-        visual_layout.addLayout(board_grid)
-        map_layout.addWidget(visual_box)
+        self._secondary_port_cards.clear()
 
-        boards_box = QtWidgets.QGroupBox("Connected COM && Harp Boards (Read-Only Probe)")
-        boards_layout = QtWidgets.QVBoxLayout(boards_box)
-        self._scan_status_label = QtWidgets.QLabel(
-            "Click 'Scan Connected Harp Boards' to probe COM ports (WHO_AM_I, firmware, serial)."
+        self._board_map_tabs = QtWidgets.QTabWidget()
+        primary_grid = self._populate_port_grid(PORT_SECTION_GROUPS, self._port_cards, spec_by_port)
+        self._board_map_tabs.addTab(primary_grid, "Primary Behavior (B1) && Sound Card")
+
+        self._secondary_tab_widget = QtWidgets.QWidget()
+        sec_tab_layout = QtWidgets.QVBoxLayout(self._secondary_tab_widget)
+        sec_tab_layout.setContentsMargins(4, 4, 4, 4)
+        self._secondary_tab_note = QtWidgets.QLabel(
+            "Enable 'Secondary Behavior (B2)' in Assigned Harp Boards above to configure secondary outputs, triggers, and B2:ADC0."
         )
-        self._scan_status_label.setWordWrap(True)
-        boards_layout.addWidget(self._scan_status_label)
-
-        self._boards_table = QtWidgets.QTableWidget(0, 7)
-        self._boards_table.setHorizontalHeaderLabels(
-            ["COM Port", "Status", "WHO_AM_I", "Board Type", "Firmware", "Serial / USB", "Notes"]
+        self._secondary_tab_note.setWordWrap(True)
+        self._secondary_tab_note.setStyleSheet("color: #b45309; font-weight: 600; padding: 4px;")
+        sec_tab_layout.addWidget(self._secondary_tab_note)
+        self._secondary_grid_widget = self._populate_port_grid(
+            SECONDARY_PORT_SECTION_GROUPS,
+            self._secondary_port_cards,
+            spec_by_port,
         )
-        self._boards_table.horizontalHeader().setStretchLastSection(True)
-        self._boards_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self._boards_table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
-        self._boards_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self._boards_table.verticalHeader().setVisible(False)
-        self._boards_table.setMinimumHeight(130)
-        self._boards_table.setMaximumHeight(165)
-        boards_layout.addWidget(self._boards_table)
+        sec_tab_layout.addWidget(self._secondary_grid_widget)
+        self._board_map_tabs.addTab(self._secondary_tab_widget, "Secondary Behavior (B2)")
+        visual_layout.addWidget(self._board_map_tabs)
 
-        assign_btns = QtWidgets.QHBoxLayout()
-        self._assign_primary_btn = QtWidgets.QPushButton("Use Selected as Primary Behavior")
-        self._assign_sound_btn = QtWidgets.QPushButton("Use Selected as Sound Card")
-        self._assign_secondary_btn = QtWidgets.QPushButton("Use Selected as Secondary Behavior")
-        self._assign_primary_btn.clicked.connect(lambda: self._assign_selected_board_port("primary"))
-        self._assign_sound_btn.clicked.connect(lambda: self._assign_selected_board_port("sound"))
-        self._assign_secondary_btn.clicked.connect(lambda: self._assign_selected_board_port("secondary"))
-        assign_btns.addWidget(self._assign_primary_btn)
-        assign_btns.addWidget(self._assign_sound_btn)
-        assign_btns.addWidget(self._assign_secondary_btn)
-        assign_btns.addStretch(1)
-        boards_layout.addLayout(assign_btns)
-        map_layout.addWidget(boards_box)
+        # Assigned Device & CSV Editor Strip
+        dev_frame = QtWidgets.QFrame()
+        dev_frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        dev_frame.setStyleSheet(
+            "QFrame { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; }"
+        )
+        dev_v = QtWidgets.QVBoxLayout(dev_frame)
+        dev_v.setContentsMargins(10, 8, 10, 8)
+        dev_v.setSpacing(6)
 
-        port_box = QtWidgets.QGroupBox("Harp Behavior Board Port && Pin Function Map (Detailed Reference)")
+        row1 = QtWidgets.QHBoxLayout()
+        self._device_port_combo = QtWidgets.QComboBox()
+        for pk in ALL_BOARD_PORTS:
+            self._device_port_combo.addItem(pk, pk)
+        self._port_device_edit = QtWidgets.QLineEdit()
+        self._port_device_edit.setPlaceholderText("e.g., 473 nm Laser, Sucrose Pump, Whisker Puff")
+        self._port_csv_edit = QtWidgets.QLineEdit()
+        self._port_csv_edit.setPlaceholderText("Default CSV filename")
+        self._reset_csvs_btn = QtWidgets.QPushButton("Reset CSV Names")
+        self._reset_csvs_btn.clicked.connect(self._reset_csv_filenames)
+
+        row1.addWidget(QtWidgets.QLabel("Configure Port:"))
+        row1.addWidget(self._device_port_combo)
+        row1.addSpacing(8)
+        row1.addWidget(QtWidgets.QLabel("Assigned Device:"))
+        row1.addWidget(self._port_device_edit, 1)
+        row1.addSpacing(8)
+        row1.addWidget(QtWidgets.QLabel("Output CSV:"))
+        row1.addWidget(self._port_csv_edit, 1)
+        row1.addWidget(self._reset_csvs_btn)
+        dev_v.addLayout(row1)
+
+        self._port_cap_label = QtWidgets.QLabel("")
+        self._port_cap_label.setWordWrap(True)
+        self._port_cap_label.setStyleSheet("border: none; color: #334155; font-size: 11px;")
+        dev_v.addWidget(self._port_cap_label)
+
+        row2 = QtWidgets.QHBoxLayout()
+        self._trials_csv_edit = QtWidgets.QLineEdit()
+        self._trials_csv_edit.setPlaceholderText(DEFAULT_CSV_FILENAMES["trials"])
+        self._events_csv_edit = QtWidgets.QLineEdit()
+        self._events_csv_edit.setPlaceholderText(DEFAULT_CSV_FILENAMES["task_events"])
+        self._states_csv_edit = QtWidgets.QLineEdit()
+        self._states_csv_edit.setPlaceholderText(DEFAULT_CSV_FILENAMES["state_transitions"])
+        row2.addWidget(QtWidgets.QLabel("Task Log CSVs — Trials:"))
+        row2.addWidget(self._trials_csv_edit, 1)
+        row2.addWidget(QtWidgets.QLabel("Events:"))
+        row2.addWidget(self._events_csv_edit, 1)
+        row2.addWidget(QtWidgets.QLabel("States:"))
+        row2.addWidget(self._states_csv_edit, 1)
+        dev_v.addLayout(row2)
+
+        self._csv_warning_label = QtWidgets.QLabel("")
+        self._csv_warning_label.setWordWrap(True)
+        self._csv_warning_label.setStyleSheet("border: none; color: #b91c1c; font-weight: bold;")
+        self._csv_warning_label.setVisible(False)
+        dev_v.addWidget(self._csv_warning_label)
+        visual_layout.addWidget(dev_frame)
+
+        self._device_port_combo.currentIndexChanged.connect(self._on_selected_device_port_changed)
+        self._port_device_edit.editingFinished.connect(self._commit_device_and_csv_fields)
+        self._port_csv_edit.editingFinished.connect(self._commit_device_and_csv_fields)
+        self._trials_csv_edit.editingFinished.connect(self._commit_device_and_csv_fields)
+        self._events_csv_edit.editingFinished.connect(self._commit_device_and_csv_fields)
+        self._states_csv_edit.editingFinished.connect(self._commit_device_and_csv_fields)
+
+        parent_layout.addWidget(visual_box)
+
+    def _build_port_reference_box(self, parent_layout: QtWidgets.QVBoxLayout) -> None:
+        port_box = QtWidgets.QGroupBox("Harp Behavior Board Port && Pin Function Map (Limits, Devices && CSVs)")
         port_layout = QtWidgets.QVBoxLayout(port_box)
-        self._port_map_table = QtWidgets.QTableWidget(0, 7)
+        self._port_map_table = QtWidgets.QTableWidget(0, 8)
         self._port_map_table.setHorizontalHeaderLabels(
             [
                 "Port / Pin",
@@ -1037,44 +1471,18 @@ class TaskdesignerDialog(QtWidgets.QDialog):
                 "Standard Experiment Function",
                 "Assigned Board",
                 "Current Task Usage & Status",
+                "Assigned Device & Output CSV",
             ]
         )
         self._port_map_table.horizontalHeader().setStretchLastSection(True)
         self._port_map_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self._port_map_table.verticalHeader().setVisible(False)
         self._port_map_table.setWordWrap(True)
-        self._port_map_table.setMinimumHeight(340)
-        for col, width in ((0, 82), (1, 46), (2, 175), (3, 165), (4, 220), (5, 155)):
+        self._port_map_table.setMinimumHeight(300)
+        for col, width in ((0, 82), (1, 46), (2, 165), (3, 155), (4, 210), (5, 145), (6, 230)):
             self._port_map_table.setColumnWidth(col, width)
         port_layout.addWidget(self._port_map_table, 1)
-        map_layout.addWidget(port_box, 1)
-
-        map_scroll.setWidget(map_page)
-        self._main_tabs.addTab(map_scroll, "1. Register Harp Ports (Board Map)")
-        self._main_tabs.addTab(scroll, "2. Design Experiment Protocol")
-
-        # Validation + bottom actions
-        self._validation_label = QtWidgets.QLabel("")
-        self._validation_label.setWordWrap(True)
-        outer.addWidget(self._validation_label)
-
-        footer = QtWidgets.QHBoxLayout()
-        self._validate_btn = QtWidgets.QPushButton("Validate Task")
-        self._validate_btn.clicked.connect(self._show_validation_summary)
-        self._save_only_btn = QtWidgets.QPushButton("Save to TwoCamera Programs")
-        self._save_only_btn.clicked.connect(self._save_to_programs)
-        self._save_use_btn = QtWidgets.QPushButton("Save && Use in Recorder →")
-        self._save_use_btn.setDefault(True)
-        self._save_use_btn.clicked.connect(self._save_and_use)
-        self._close_btn = QtWidgets.QPushButton("Close")
-        self._close_btn.clicked.connect(self._close_dialog)
-
-        footer.addWidget(self._validate_btn)
-        footer.addStretch(1)
-        footer.addWidget(self._close_btn)
-        footer.addWidget(self._save_only_btn)
-        footer.addWidget(self._save_use_btn)
-        outer.addLayout(footer)
+        parent_layout.addWidget(port_box, 1)
 
     def _push_undo(self) -> None:
         self._undo_stack.append(self.current_task())
@@ -1195,8 +1603,43 @@ class TaskdesignerDialog(QtWidgets.QDialog):
                 self._trial_order_combo.setCurrentIndex(order_idx)
 
             registered = set(task.registered_ports or ())
+            sec_enabled = bool(
+                task.secondary_behavior_enabled
+                or bool(task.secondary_behavior_port)
+                or any(is_secondary_port(p) for p in registered)
+                or any(
+                    is_secondary_port(self._cam_trigger_combo[ch].currentData())
+                    for ch in (0, 1)
+                    if ch in self._cam_enabled and self._cam_enabled[ch].isChecked()
+                )
+            )
+            self._secondary_enabled_check.setChecked(sec_enabled)
+            if task.secondary_behavior_port:
+                self._secondary_port_edit.setText(task.secondary_behavior_port)
+            self._secondary_port_edit.setEnabled(sec_enabled)
+            self._secondary_grid_widget.setEnabled(sec_enabled)
+            self._secondary_tab_note.setVisible(not sec_enabled)
+            self._refresh_camera_trigger_options(sec_enabled)
+            for ch in (0, 1):
+                if ch in self._cam_trigger_combo:
+                    trig = str(
+                        task.camera_trigger_ports.get(ch)
+                        or self._cam_trigger_combo[ch].currentData()
+                        or ("DO0" if ch == 0 else "DO1")
+                    )
+                    t_idx = self._cam_trigger_combo[ch].findData(trig)
+                    if t_idx >= 0:
+                        self._cam_trigger_combo[ch].setCurrentIndex(t_idx)
+                if ch in self._cam_pulses_csv_edit:
+                    self._cam_pulses_csv_edit[ch].setText(task.csv_filenames.get(f"cam{ch}_pulses", ""))
+                    self._cam_ts_csv_edit[ch].setText(task.csv_filenames.get(f"cam{ch}_timestamps", ""))
+            self._trials_csv_edit.setText(task.csv_filenames.get("trials", ""))
+            self._events_csv_edit.setText(task.csv_filenames.get("task_events", ""))
+            self._states_csv_edit.setText(task.csv_filenames.get("state_transitions", ""))
+            self._refresh_device_csv_editor(task)
+
             has_do3 = "DO3" in registered
-            has_adc0 = "ADC0" in registered
+            has_adc0 = bool(registered & set(ANALOG_SENSOR_PORTS))
             has_sound = "Sound Card" in registered
 
             self._do3_enabled_check.setChecked(task.do3_enabled)
@@ -1206,9 +1649,13 @@ class TaskdesignerDialog(QtWidgets.QDialog):
                 self._do3_mode_combo.setCurrentIndex(mode_idx)
             self._do3_width_spin.setValue(task.do3_pulse_width_ms)
             self._do3_interval_spin.setValue(task.do3_interval_s)
+            self._do3_hardware_pwm_check.setChecked(bool(getattr(task, "do3_hardware_pwm", True)))
             self._do3_mode_combo.setEnabled(has_do3 and task.do3_enabled)
             self._do3_width_spin.setEnabled(has_do3 and task.do3_enabled)
             self._do3_interval_spin.setEnabled(
+                has_do3 and task.do3_enabled and task.do3_mode == DO3_MODE_MARKERS
+            )
+            self._do3_hardware_pwm_check.setEnabled(
                 has_do3 and task.do3_enabled and task.do3_mode == DO3_MODE_MARKERS
             )
 
@@ -1220,9 +1667,12 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             self._sound_atten_spin.setEnabled(has_sound)
             self._one_reward_check.setChecked(task.one_reward_per_trial)
             self._notes_edit.setText(task.notes)
-            self._secondary_port_edit.setText(task.secondary_behavior_port)
 
-            allowed_kinds = allowed_step_kinds_for_ports(task.registered_ports)
+            triggers = self._active_camera_trigger_ports(task)
+            allowed_kinds = allowed_step_kinds_for_ports(
+                task.registered_ports,
+                camera_trigger_ports=triggers,
+            )
             prev_add_kind = self._add_kind_combo.currentText()
             self._add_kind_combo.clear()
             for kind in allowed_kinds:
@@ -1263,10 +1713,12 @@ class TaskdesignerDialog(QtWidgets.QDialog):
                 self._step_list.setCurrentRow(self._selected_step_idx)
             else:
                 self._selected_step_idx = -1
-            self._timeline.set_steps(steps, self._selected_step_idx)
+            self._timeline.set_steps(steps, self._selected_step_idx, device_labels=task.port_devices)
 
             self._load_selected_step_fields(task)
             self._load_trial_types(task)
+            self._update_camera_ui_state()
+            self._update_com_warning(task)
             self._update_validation_banner(task)
             self._refresh_port_map_table()
             self._update_undo_redo_buttons()
@@ -1291,6 +1743,53 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             ):
                 combo.addItem(label, step.id)
 
+    def _apply_step_port_limits(self, kind: str, output: str, sensor: str) -> None:
+        blockers = [
+            QtCore.QSignalBlocker(w)
+            for w in (
+                self._step_duration_spin,
+                self._step_interval_spin,
+                self._step_freq_spin,
+                self._step_voltage_spin,
+            )
+        ]
+        try:
+            if kind in ("Reward", "TTL pulse", "Optical train"):
+                cap = get_port_capability(output)
+                is_pwm_pin = output.endswith(("DO0", "DO1", "DO2", "DO3"))
+                min_w = 1.0 if (is_pwm_pin or kind != "Optical train") else (2.0 if cap.min_pulse_ms >= 2.0 else float(cap.min_pulse_ms))
+                if kind == "Optical train" and not is_pwm_pin:
+                    min_w = 2.0
+                max_w = float(cap.max_pulse_ms)
+                self._step_duration_spin.setRange(min_w, max_w)
+                self._step_interval_spin.setRange(min_w + float(cap.min_low_ms), 86_400_000.0)
+                self._step_freq_spin.setRange(0.01, float(cap.max_software_hz))
+                self._step_voltage_spin.setRange(LED_MIN_VOLTAGE_V, LED_MAX_VOLTAGE_V)
+                warn = f" | {cap.safety_warning}" if cap.safety_warning else ""
+                timing_tag = (
+                    "Hardware PWM burst / MCU width (<=65s)"
+                    if (kind == "Optical train" and is_pwm_pin)
+                    else "MCU single-pulse width (<=65s int ms)"
+                )
+                self._step_port_limit_label.setText(
+                    f"{output}: {cap.electrical_spec} | {timing_tag} | Width {min_w:g}–{max_w:,.0f} ms{warn}"
+                )
+            elif kind == "Await response" or (kind == "Wait" and self._step_prolong_check.isChecked()):
+                cap = get_port_capability(sensor)
+                self._step_duration_spin.setRange(1.0 if kind == "Await response" else 0.0, 3_600_000.0)
+                self._step_interval_spin.setRange(1.0, 3_600_000.0)
+                self._step_freq_spin.setRange(0.01, 250.0)
+                self._step_port_limit_label.setText(
+                    f"{sensor}: {cap.electrical_spec} | {cap.safety_warning}"
+                )
+            else:
+                self._step_duration_spin.setRange(0.0, 3_600_000.0)
+                self._step_interval_spin.setRange(1.0, 3_600_000.0)
+                self._step_freq_spin.setRange(0.01, 250.0)
+                self._step_port_limit_label.setText("")
+        finally:
+            del blockers
+
     def _load_selected_step_fields(self, task: CustomTaskDefinition) -> None:
         self._populate_step_target_combos(task)
         steps = self._active_steps(task)
@@ -1304,8 +1803,11 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             return
 
         step = steps[self._selected_step_idx]
+        triggers = self._active_camera_trigger_ports(task)
         self._step_name_edit.setText(step.name)
-        allowed_kinds = list(allowed_step_kinds_for_ports(task.registered_ports))
+        allowed_kinds = list(
+            allowed_step_kinds_for_ports(task.registered_ports, camera_trigger_ports=triggers)
+        )
         self._step_kind_combo.clear()
         for kind in allowed_kinds:
             self._step_kind_combo.addItem(kind)
@@ -1315,36 +1817,69 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         if kind_idx >= 0:
             self._step_kind_combo.setCurrentIndex(kind_idx)
 
-        # Populate allowed output channels filtered by step kind and registered ports
-        channels = list(allowed_channels_for_kind(step.kind, task.registered_ports))
+        # Populate allowed output channels filtered by step kind, registered ports, and active triggers
+        channels = list(
+            allowed_channels_for_kind(
+                step.kind,
+                task.registered_ports,
+                camera_trigger_ports=triggers,
+            )
+        )
         self._step_output_combo.clear()
         for ch in channels:
-            self._step_output_combo.addItem(ch)
+            self._step_output_combo.addItem(format_port_display(ch, task.port_devices), ch)
         if step.output and step.output not in channels and step.kind in ("Reward", "TTL pulse", "Optical train"):
-            self._step_output_combo.addItem(step.output)
-        out_idx = self._step_output_combo.findText(step.output)
+            self._step_output_combo.addItem(
+                format_port_display(step.output, task.port_devices), step.output
+            )
+        out_idx = self._step_output_combo.findData(step.output)
         self._step_output_combo.setCurrentIndex(out_idx if out_idx >= 0 else 0)
 
-        self._step_voltage_spin.setValue(float(step.voltage_v))
-        self._update_step_voltage_suffix(self._step_voltage_spin.value())
-        b_del = QtCore.QSignalBlocker(self._step_delay_spin)
-        b_freq = QtCore.QSignalBlocker(self._step_freq_spin)
-        b_duty = QtCore.QSignalBlocker(self._step_duty_spin)
-        self._step_delay_spin.setValue(float(step.delay_ms))
-        self._step_freq_spin.setValue(step.frequency_hz)
-        self._step_duty_spin.setValue(step.duty_cycle_pct)
-        del b_del, b_freq, b_duty
-        self._step_duration_spin.setValue(step.duration_ms)
+        registered = set(task.registered_ports or ())
+        sensors = [s for s in ANALOG_SENSOR_PORTS if s in registered]
+        cur_sensor = getattr(step, "sensor", "ADC0") or "ADC0"
+        if cur_sensor not in sensors:
+            sensors.append(cur_sensor)
+        self._step_sensor_combo.clear()
+        for s in sensors:
+            self._step_sensor_combo.addItem(format_port_display(s, task.port_devices), s)
+        s_idx = self._step_sensor_combo.findData(cur_sensor)
+        self._step_sensor_combo.setCurrentIndex(s_idx if s_idx >= 0 else 0)
+
+        resolved_out = str(self._step_output_combo.currentData() or step.output)
+        self._step_prolong_check.setChecked(step.prolong_on_lick)
+        self._apply_step_port_limits(step.kind, resolved_out, cur_sensor)
+
+        b_spins = [
+            QtCore.QSignalBlocker(w)
+            for w in (
+                self._step_voltage_spin,
+                self._step_delay_spin,
+                self._step_freq_spin,
+                self._step_duty_spin,
+                self._step_duration_spin,
+                self._step_interval_spin,
+            )
+        ]
+        try:
+            self._step_voltage_spin.setValue(float(step.voltage_v))
+            self._update_step_voltage_suffix(self._step_voltage_spin.value())
+            self._step_delay_spin.setValue(float(step.delay_ms))
+            self._step_freq_spin.setValue(step.frequency_hz)
+            self._step_duty_spin.setValue(step.duty_cycle_pct)
+            self._step_duration_spin.setValue(step.duration_ms)
+            self._step_interval_spin.setValue(max(1.0, step.interval_ms))
+        finally:
+            del b_spins
+
         self._step_random_check.setChecked(step.randomize)
         self._step_max_spin.setValue(step.maximum_ms)
-        self._step_prolong_check.setChecked(step.prolong_on_lick)
         self._step_prolong_min_spin.setValue(step.prolong_min_ms)
         self._step_prolong_max_spin.setValue(step.prolong_max_ms)
         self._step_prolong_win_spin.setValue(step.prolong_window_ms)
         self._step_sound_slot_spin.setValue(max(0, min(31, step.sound_slot)))
         self._step_sound_id_edit.setText(step.sound_id)
         self._step_pulse_count_spin.setValue(max(1, step.pulse_count))
-        self._step_interval_spin.setValue(max(1.0, step.interval_ms))
 
         for combo, val in (
             (self._step_true_combo, step.true_target),
@@ -1359,13 +1894,14 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             step.kind,
             step.randomize,
             step.prolong_on_lick,
-            output=self._step_output_combo.currentText(),
+            output=resolved_out,
         )
-        has_adc0 = "ADC0" in set(task.registered_ports or ())
+        has_adc0 = bool(registered & set(ANALOG_SENSOR_PORTS))
         self._step_prolong_check.setEnabled(has_adc0)
         self._step_prolong_min_spin.setEnabled(has_adc0)
         self._step_prolong_max_spin.setEnabled(has_adc0)
         self._step_prolong_win_spin.setEnabled(has_adc0)
+        self._step_sensor_combo.setEnabled(has_adc0)
 
     def _update_step_voltage_suffix(self, val: float) -> None:
         self._step_voltage_spin.setSuffix(f" V ({led_voltage_to_current_ma(val)} mA @ 50 Ω)")
@@ -1376,7 +1912,9 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         freq = max(0.01, float(self._step_freq_spin.value()))
         duty = min(99.9, max(0.1, float(self._step_duty_spin.value())))
         interval_ms = max(4.0, round(1000.0 / freq, 1))
-        width_ms = min(max(2.0, interval_ms - 2.0), max(2.0, round(interval_ms * (duty / 100.0), 1)))
+        out = str(self._step_output_combo.currentData() or "")
+        min_w = 2.0 if (self._step_kind_combo.currentText() == "Optical train" or get_port_capability(out).min_pulse_ms >= 2.0) else 1.0
+        width_ms = min(max(min_w, interval_ms - 2.0), max(min_w, round(interval_ms * (duty / 100.0), 1)))
         b1 = QtCore.QSignalBlocker(self._step_interval_spin)
         b2 = QtCore.QSignalBlocker(self._step_duration_spin)
         self._step_interval_spin.setValue(interval_ms)
@@ -1394,8 +1932,13 @@ class TaskdesignerDialog(QtWidgets.QDialog):
     ) -> None:
         show_map = {
             self._step_output_combo: kind in ("Reward", "TTL pulse", "Optical train"),
+            self._step_sensor_combo: kind == "Await response" or (kind == "Wait" and prolong),
+            self._step_port_limit_label: (
+                kind in ("Reward", "TTL pulse", "Optical train", "Await response")
+                or (kind == "Wait" and prolong)
+            ),
             self._step_voltage_spin: (
-                kind in ("TTL pulse", "Optical train") and output in LED_OUTPUT_CHANNELS
+                kind in ("TTL pulse", "Optical train") and is_led_port(output)
             ),
             self._step_delay_spin: kind in ("Reward", "TTL pulse", "Optical train"),
             self._step_freq_spin: kind in ("TTL pulse", "Optical train"),
@@ -1473,8 +2016,55 @@ class TaskdesignerDialog(QtWidgets.QDialog):
                 self._overrides_table.setItem(row, 1, param_item)
                 self._overrides_table.setItem(row, 2, val_item)
 
+    def _collect_com_warnings(self, task: CustomTaskDefinition | None = None) -> list[str]:
+        t = task or self.current_task()
+        b1 = self._behavior_port_edit.text().strip()
+        sound = self._sound_port_edit.text().strip()
+        sec_en = self._secondary_enabled_check.isChecked()
+        b2 = self._secondary_port_edit.text().strip()
+        reg = set(t.registered_ports or ())
+        uses_sound = ("Sound Card" in reg) or t.uses_sound
+        uses_b2 = sec_en and (
+            t.uses_secondary_board
+            or any(
+                is_secondary_port(self._cam_trigger_combo[ch].currentData())
+                for ch in (0, 1)
+                if ch in self._cam_enabled and self._cam_enabled[ch].isChecked()
+            )
+            or any(is_secondary_port(p) for p in reg)
+        )
+        warnings: list[str] = []
+        if not b1:
+            warnings.append("Primary Behavior (B1) COM port is required.")
+        if uses_sound and sound and b1 and sound.casefold() == b1.casefold():
+            warnings.append("Sound Card COM port must differ from Primary Behavior (B1).")
+        if sec_en and b2:
+            if b1 and b2.casefold() == b1.casefold():
+                warnings.append("Secondary Behavior (B2) COM port must differ from Primary Behavior (B1).")
+            if uses_sound and sound and b2.casefold() == sound.casefold():
+                warnings.append("Secondary Behavior (B2) COM port must differ from Sound Card.")
+        elif uses_b2 and not b2:
+            warnings.append("Enter or scan a COM port for Secondary Behavior (B2).")
+        return warnings
+
+    def _collect_dialog_errors(self, task: CustomTaskDefinition) -> list[str]:
+        errors = list(task.validate(enabled_cameras=self._enabled_cameras_set()))
+        for msg in self._collect_com_warnings(task):
+            if msg not in errors:
+                errors.append(msg)
+        return errors
+
+    def _update_com_warning(self, task: CustomTaskDefinition | None = None) -> None:
+        warnings = self._collect_com_warnings(task)
+        if warnings:
+            self._com_warning_label.setText(" | ".join(warnings))
+            self._com_warning_label.setVisible(True)
+        else:
+            self._com_warning_label.setText("")
+            self._com_warning_label.setVisible(False)
+
     def _update_validation_banner(self, task: CustomTaskDefinition) -> list[str]:
-        errors = task.validate()
+        errors = self._collect_dialog_errors(task)
         if errors:
             self._validation_label.setText("Validation issues: " + " | ".join(errors))
             self._validation_label.setStyleSheet("color: #b91c1c; font-weight: bold;")
@@ -1485,7 +2075,7 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             )
             self._validation_label.setText(
                 f"Valid task — {len(active_steps)} step(s) shown{cond_summary}, {task.trials} trial(s), "
-                f"channels: {', '.join(str(c) for c in sorted(task.used_channels, key=str)) or 'none'}"
+                f"ports used: {', '.join(task.all_used_ports) or 'none'}"
             )
             self._validation_label.setStyleSheet("color: #15803d;")
         return errors
@@ -1623,6 +2213,8 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             return
         task = self.current_task()
         name = self._name_edit.text().strip() or task.name
+        sec_enabled = self._secondary_enabled_check.isChecked()
+        sec_port = self._secondary_port_edit.text().strip() if sec_enabled else ""
         updated = dataclasses.replace(
             task,
             name=name,
@@ -1636,11 +2228,13 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             do3_mode=str(self._do3_mode_combo.currentData() or DO3_MODE_MARKERS),
             do3_pulse_width_ms=int(self._do3_width_spin.value()),
             do3_interval_s=float(self._do3_interval_spin.value()),
+            do3_hardware_pwm=self._do3_hardware_pwm_check.isChecked(),
             lick_threshold_v=float(self._lick_thresh_spin.value()),
             lick_debounce_ms=float(self._lick_debounce_spin.value()),
             sound_attenuation_db=float(self._sound_atten_spin.value()),
             one_reward_per_trial=self._one_reward_check.isChecked(),
-            secondary_behavior_port=self._secondary_port_edit.text().strip(),
+            secondary_behavior_enabled=sec_enabled,
+            secondary_behavior_port=sec_port,
             notes=self._notes_edit.text(),
         )
         self._apply_task(updated)
@@ -1657,26 +2251,54 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         working_steps = list(active_steps)
         old = working_steps[self._selected_step_idx]
         new_kind = self._step_kind_combo.currentText()
-        output = self._step_output_combo.currentText() or old.output
+        output = str(
+            self._step_output_combo.currentData()
+            or self._step_output_combo.currentText()
+            or old.output
+        )
+        sensor = str(
+            self._step_sensor_combo.currentData()
+            or getattr(old, "sensor", "ADC0")
+            or "ADC0"
+        )
+        triggers = self._active_camera_trigger_ports(task)
         if new_kind != old.kind:
-            allowed_ch = allowed_channels_for_kind(new_kind, task.registered_ports)
+            allowed_ch = allowed_channels_for_kind(
+                new_kind,
+                task.registered_ports,
+                camera_trigger_ports=triggers,
+            )
             if allowed_ch:
                 if output not in allowed_ch:
                     output = allowed_ch[0]
-            elif new_kind == "Reward" and output not in REWARD_OUTPUT_CHANNELS:
+            elif new_kind == "Reward" and output not in ALL_REWARD_OUTPUT_CHANNELS:
                 output = "P0"
-            elif new_kind == "Optical train" and output not in OPTICAL_OUTPUT_CHANNELS:
+            elif new_kind == "Optical train" and output not in ALL_OPTICAL_OUTPUT_CHANNELS:
                 output = "P2 DO"
-            elif new_kind == "TTL pulse" and output not in TASK_OUTPUT_CHANNELS:
+            elif new_kind == "TTL pulse" and output not in ALL_TASK_OUTPUT_CHANNELS:
                 output = "P1"
+
+        duration_ms = float(self._step_duration_spin.value())
+        interval_ms = float(self._step_interval_spin.value())
+        if new_kind in ("Reward", "TTL pulse", "Optical train") and (
+            new_kind != old.kind or output != old.output
+        ):
+            cap = get_port_capability(output)
+            min_w = 2.0 if (new_kind == "Optical train" or cap.min_pulse_ms >= 2.0) else float(cap.min_pulse_ms)
+            max_w = float(cap.max_pulse_ms)
+            duration_ms = min(max_w, max(min_w, duration_ms))
+            if interval_ms < min_w + float(cap.min_low_ms):
+                interval_ms = min_w + float(cap.min_low_ms)
+
         updated_step = dataclasses.replace(
             old,
             name=self._step_name_edit.text().strip() or new_kind,
             kind=new_kind,
             output=output,
+            sensor=sensor,
             delay_ms=float(self._step_delay_spin.value()),
             voltage_v=float(self._step_voltage_spin.value()),
-            duration_ms=float(self._step_duration_spin.value()),
+            duration_ms=duration_ms,
             randomize=self._step_random_check.isChecked(),
             maximum_ms=float(self._step_max_spin.value()),
             prolong_on_lick=self._step_prolong_check.isChecked(),
@@ -1686,7 +2308,7 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             sound_slot=int(self._step_sound_slot_spin.value()),
             sound_id=self._step_sound_id_edit.text().strip() or f"slot_{self._step_sound_slot_spin.value()}",
             pulse_count=int(self._step_pulse_count_spin.value()),
-            interval_ms=float(self._step_interval_spin.value()),
+            interval_ms=interval_ms,
             true_target=str(self._step_true_combo.currentData() or ""),
             false_target=str(self._step_false_combo.currentData() or ""),
             repeat_target=str(self._step_repeat_target_combo.currentData() or ""),
@@ -1704,17 +2326,25 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         task = self.current_task()
         active_steps = self._active_steps(task)
         kind = self._add_kind_combo.currentText() or "Wait"
-        allowed_ch = allowed_channels_for_kind(kind, task.registered_ports)
+        triggers = self._active_camera_trigger_ports(task)
+        allowed_ch = allowed_channels_for_kind(
+            kind,
+            task.registered_ports,
+            camera_trigger_ports=triggers,
+        )
         if allowed_ch:
             default_output = allowed_ch[0]
         else:
             default_output = "P2 DO" if kind == "Optical train" else ("P1" if kind == "TTL pulse" else "P0")
         default_duration = 5.0 if kind == "Optical train" else (40.0 if kind == "Reward" else 500.0)
+        reg = set(task.registered_ports or ())
+        default_sensor = "ADC0" if "ADC0" in reg else ("B2:ADC0" if "B2:ADC0" in reg else "ADC0")
         new_step = TaskStep(
             id=f"step_{uuid.uuid4().hex[:8]}",
             name=kind,
             kind=kind,
             output=default_output,
+            sensor=default_sensor,
             duration_ms=default_duration,
             pulse_count=10 if kind == "Optical train" else 1,
             interval_ms=50.0 if kind == "Optical train" else 1000.0,
@@ -1957,32 +2587,291 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             return
         if role == "primary":
             self._behavior_port_edit.setText(port)
-            self._refresh_port_map_table()
+            self._on_com_ports_edited()
         elif role == "sound":
             self._sound_port_edit.setText(port)
-            self._refresh_port_map_table()
+            self._on_com_ports_edited()
         elif role == "secondary":
+            b = QtCore.QSignalBlocker(self._secondary_enabled_check)
+            self._secondary_enabled_check.setChecked(True)
+            del b
+            self._secondary_port_edit.setEnabled(True)
             self._secondary_port_edit.setText(port)
             self._commit_task_fields()
+
+    def _on_com_ports_edited(self) -> None:
+        if self._syncing:
+            return
+        task = self.current_task()
+        self._update_com_warning(task)
+        self._refresh_port_map_table()
+        self._update_validation_banner(task)
+
+    def _refresh_camera_trigger_options(self, sec_enabled: bool) -> None:
+        for ch, combo in self._cam_trigger_combo.items():
+            model = combo.model()
+            for i in range(combo.count()):
+                pk = str(combo.itemData(i) or combo.itemText(i))
+                item = model.item(i) if hasattr(model, "item") else None
+                if item is not None:
+                    item.setEnabled((not is_secondary_port(pk)) or sec_enabled)
+            cur = str(combo.currentData() or "")
+            if is_secondary_port(cur) and not sec_enabled:
+                fallback = "DO0" if ch == 0 else "DO1"
+                idx = combo.findData(fallback)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+
+    def _on_secondary_board_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        task = self.current_task()
+        self._secondary_port_edit.setEnabled(checked)
+        self._secondary_grid_widget.setEnabled(checked)
+        self._secondary_tab_note.setVisible(not checked)
+        self._refresh_camera_trigger_options(checked)
+        triggers = dict(task.camera_trigger_ports)
+        if not checked:
+            for ch in (0, 1):
+                if is_secondary_port(triggers.get(ch, "")):
+                    triggers[ch] = "DO0" if ch == 0 else "DO1"
+        sec_port = self._secondary_port_edit.text().strip() if checked else ""
+        updated = dataclasses.replace(
+            task,
+            secondary_behavior_enabled=checked,
+            secondary_behavior_port=sec_port,
+            camera_trigger_ports=triggers,
+        )
+        if updated != task:
+            self._apply_task(updated)
+        else:
+            self._load_active_into_ui()
+
+    def _on_camera_enabled_toggled(self, ch: int, checked: bool) -> None:
+        if self._syncing:
+            return
+        self._port_card_disabled_camera.discard(ch)
+        self._camera_ports_touched = True
+        task = self.current_task()
+        trig = str(self._cam_trigger_combo[ch].currentData() or ("DO0" if ch == 0 else "DO1"))
+        triggers = dict(task.camera_trigger_ports)
+        triggers[ch] = trig
+        reg = set(task.registered_ports or ())
+        if checked:
+            reg.add(trig)
+        sec_en = task.secondary_behavior_enabled or (checked and is_secondary_port(trig))
+        ordered = tuple(p for p in ALL_BOARD_PORTS if p in reg)
+        updated = dataclasses.replace(
+            task,
+            registered_ports=ordered,
+            camera_trigger_ports=triggers,
+            secondary_behavior_enabled=sec_en,
+        )
+        if updated != task:
+            self._apply_task(updated)
+        else:
+            self._load_active_into_ui()
+
+    def _on_camera_trigger_changed(self, ch: int) -> None:
+        if self._syncing:
+            return
+        self._camera_ports_touched = True
+        task = self.current_task()
+        trig = str(self._cam_trigger_combo[ch].currentData() or ("DO0" if ch == 0 else "DO1"))
+        triggers = dict(task.camera_trigger_ports)
+        triggers[ch] = trig
+        reg = set(task.registered_ports or ())
+        if ch in self._cam_enabled and self._cam_enabled[ch].isChecked():
+            reg.add(trig)
+        sec_en = task.secondary_behavior_enabled or is_secondary_port(trig)
+        ordered = tuple(p for p in ALL_BOARD_PORTS if p in reg)
+        updated = dataclasses.replace(
+            task,
+            registered_ports=ordered,
+            camera_trigger_ports=triggers,
+            secondary_behavior_enabled=sec_en,
+        )
+        if updated != task:
+            self._apply_task(updated)
+        else:
+            self._load_active_into_ui()
+
+    def _set_all_cameras_mode(self, save_video: bool) -> None:
+        self._syncing = True
+        try:
+            for combo in self._cam_mode_combo.values():
+                idx = combo.findData(bool(save_video))
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+        finally:
+            self._syncing = False
+        self._on_camera_mode_or_settings_changed()
+
+    def _on_camera_mode_or_settings_changed(self) -> None:
+        if self._syncing:
+            return
+        self._camera_ports_touched = True
+        self._update_camera_ui_state()
+        self._refresh_port_map_table()
+        self._update_validation_banner(self.current_task())
+
+    def _update_camera_ui_state(self) -> None:
+        any_recording = False
+        for ch in (0, 1):
+            if ch not in self._cam_enabled:
+                continue
+            enabled = self._cam_enabled[ch].isChecked()
+            saving = bool(self._cam_mode_combo[ch].currentData())
+            if enabled and saving:
+                any_recording = True
+            for w in (
+                self._cam_mode_combo[ch],
+                self._cam_trigger_combo[ch],
+                self._cam_serial[ch],
+                self._cam_fps[ch],
+                self._cam_exp[ch],
+                *self._cam_roi[ch],
+                self._cam_pulses_csv_edit[ch],
+            ):
+                w.setEnabled(enabled)
+            self._cam_ts_csv_edit[ch].setEnabled(enabled and saving)
+        if hasattr(self, "_video_encoder_combo"):
+            self._video_encoder_combo.setEnabled(any_recording)
+
+    def _refresh_device_csv_editor(self, task: CustomTaskDefinition) -> None:
+        idx = self._device_port_combo.findData(self._selected_port_key)
+        if idx < 0:
+            self._selected_port_key = "DO0"
+            idx = 0
+        self._device_port_combo.setCurrentIndex(idx)
+        pk = self._selected_port_key
+        cap = get_port_capability(pk)
+        self._port_device_edit.setText(task.port_devices.get(pk, ""))
+        default_csv = DEFAULT_CSV_FILENAMES.get(pk, "")
+        self._port_csv_edit.setPlaceholderText(default_csv or "(none)")
+        self._port_csv_edit.setText(task.csv_filenames.get(pk, ""))
+        self._port_csv_edit.setEnabled(pk in DEFAULT_CSV_FILENAMES)
+        warn = f" | Limit: {cap.safety_warning}" if cap.safety_warning else ""
+        self._port_cap_label.setText(
+            f"{pk}: {cap.hardware_signal} ({cap.register_or_mask}) — {cap.electrical_spec}{warn}"
+        )
+        csv_errs = [
+            msg
+            for msg in task.validate(enabled_cameras=self._enabled_cameras_set())
+            if "CSV" in msg
+        ]
+        if csv_errs:
+            self._csv_warning_label.setText(" | ".join(csv_errs))
+            self._csv_warning_label.setVisible(True)
+        else:
+            self._csv_warning_label.setText("")
+            self._csv_warning_label.setVisible(False)
+
+    def _on_selected_device_port_changed(self) -> None:
+        if self._syncing:
+            return
+        self._selected_port_key = str(self._device_port_combo.currentData() or "DO0")
+        self._syncing = True
+        try:
+            self._refresh_device_csv_editor(self.current_task())
+        finally:
+            self._syncing = False
+
+    def _commit_device_and_csv_fields(self, *_args) -> None:
+        if self._syncing:
+            return
+        task = self.current_task()
+        pk = str(self._device_port_combo.currentData() or self._selected_port_key)
+        self._selected_port_key = pk
+        devices = dict(task.port_devices)
+        dev_name = self._port_device_edit.text().strip()
+        if dev_name:
+            devices[pk] = dev_name
+        else:
+            devices.pop(pk, None)
+
+        csvs = dict(task.csv_filenames)
+        field_pairs: list[tuple[str, QtWidgets.QLineEdit]] = [
+            (pk, self._port_csv_edit),
+            ("trials", self._trials_csv_edit),
+            ("task_events", self._events_csv_edit),
+            ("state_transitions", self._states_csv_edit),
+        ]
+        for ch in (0, 1):
+            if ch in self._cam_pulses_csv_edit:
+                field_pairs.append((f"cam{ch}_pulses", self._cam_pulses_csv_edit[ch]))
+                field_pairs.append((f"cam{ch}_timestamps", self._cam_ts_csv_edit[ch]))
+        for csv_key, edit in field_pairs:
+            if csv_key not in DEFAULT_CSV_FILENAMES:
+                continue
+            raw_val = edit.text().strip()
+            if not raw_val:
+                csvs.pop(csv_key, None)
+            elif validate_csv_filename(raw_val) is None:
+                csvs[csv_key] = normalize_csv_filename(raw_val)
+            else:
+                csvs[csv_key] = raw_val
+
+        updated = dataclasses.replace(task, port_devices=devices, csv_filenames=csvs)
+        self._apply_task(updated)
+
+    def _reset_csv_filenames(self) -> None:
+        task = self.current_task()
+        if not task.csv_filenames:
+            return
+        self._apply_task(dataclasses.replace(task, csv_filenames={}))
 
     def _toggle_port_registered(self, port_key: str, checked: bool) -> None:
         if self._syncing:
             return
+        self._selected_port_key = port_key
         task = self.current_task()
         current = set(task.registered_ports or ())
         if checked:
             current.add(port_key)
         else:
             current.discard(port_key)
-        ordered = tuple(port for port in ALL_REGISTERABLE_PORTS if port in current)
-        if port_key in ("DO0", "DO1"):
-            self._camera_ports_touched = True
-        self._apply_task(dataclasses.replace(task, registered_ports=ordered))
+        ordered = tuple(port for port in ALL_BOARD_PORTS if port in current)
+
+        if port_key in NATIVE_CAMERA_TRIGGER_PORTS:
+            b = [QtCore.QSignalBlocker(w) for w in self._cam_enabled.values()]
+            try:
+                if not checked:
+                    for ch in (0, 1):
+                        if (
+                            ch in self._cam_enabled
+                            and self._cam_enabled[ch].isChecked()
+                            and self._cam_trigger_combo[ch].currentData() == port_key
+                        ):
+                            self._cam_enabled[ch].setChecked(False)
+                            self._port_card_disabled_camera.add(ch)
+                            self._camera_ports_touched = True
+                else:
+                    for ch in list(self._port_card_disabled_camera):
+                        if (
+                            ch in self._cam_enabled
+                            and self._cam_trigger_combo[ch].currentData() == port_key
+                        ):
+                            self._cam_enabled[ch].setChecked(True)
+                            self._port_card_disabled_camera.discard(ch)
+                            self._camera_ports_touched = True
+            finally:
+                del b
+
+        sec_en = task.secondary_behavior_enabled or (checked and is_secondary_port(port_key))
+        self._apply_task(
+            dataclasses.replace(
+                task,
+                registered_ports=ordered,
+                secondary_behavior_enabled=sec_en,
+            )
+        )
 
     def _register_all_ports(self) -> None:
         task = self.current_task()
         prev_reg = set(task.registered_ports or ())
-        next_reg = tuple(ALL_REGISTERABLE_PORTS)
+        pool = ALL_BOARD_PORTS if self._secondary_enabled_check.isChecked() else ALL_REGISTERABLE_PORTS
+        next_reg = tuple(pool)
         if ("DO0" in prev_reg) != ("DO0" in next_reg) or ("DO1" in prev_reg) != ("DO1" in next_reg):
             self._camera_ports_touched = True
         self._apply_task(dataclasses.replace(task, registered_ports=next_reg))
@@ -1991,13 +2880,17 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         task = self.current_task()
         prev_reg = set(task.registered_ports or ())
         req_set = set(task.required_ports())
-        ordered = tuple(port for port in ALL_REGISTERABLE_PORTS if port in req_set)
+        ordered = tuple(port for port in ALL_BOARD_PORTS if port in req_set)
         if ("DO0" in prev_reg) != ("DO0" in ordered) or ("DO1" in prev_reg) != ("DO1" in ordered):
             self._camera_ports_touched = True
         self._apply_task(dataclasses.replace(task, registered_ports=ordered))
 
     def _scaffold_from_registered_ports(self) -> None:
-        updated = scaffold_task_from_registered_ports(self.current_task())
+        task = self.current_task()
+        updated = scaffold_task_from_registered_ports(
+            task,
+            camera_trigger_ports=self._active_camera_trigger_ports(task),
+        )
         self._selected_step_idx = 0
         if updated.trial_types and updated.trial_types[0].steps:
             self._editing_scope = "cond:0"
@@ -2008,23 +2901,40 @@ class TaskdesignerDialog(QtWidgets.QDialog):
     def _refresh_port_map_table(self) -> None:
         task = self.current_task()
         registered_list = list(task.registered_ports or ())
-        preview_settings = dataclasses.replace(
-            self._base_settings,
-            behavior_port=self._behavior_port_edit.text().strip() or self._base_settings.behavior_port,
-            sound_port=self._sound_port_edit.text().strip() or self._base_settings.sound_port,
-        )
+        preview_settings = self.updated_settings(select_current=False)
         mapping_rows = describe_task_port_mapping(
             task,
             preview_settings,
             discovered_boards=self._discovered_boards,
         )
+        total_pool = (
+            len(ALL_BOARD_PORTS)
+            if self._secondary_enabled_check.isChecked()
+            else len(ALL_REGISTERABLE_PORTS)
+        )
         self._reg_summary_label.setText(
-            f"Registered ({len(registered_list)}/{len(ALL_REGISTERABLE_PORTS)}): "
+            f"Registered ({len(registered_list)}/{total_pool}): "
             f"{', '.join(registered_list) if registered_list else '(none)'}"
         )
         self._step2_ports_label.setText(
             f"Step 2 — Enabled Ports: "
             f"{', '.join(registered_list) if registered_list else '(none — return to Step 1 to register ports)'}"
+        )
+        cam_summaries = []
+        for cam in preview_settings.cameras:
+            if cam.enabled:
+                mode_str = "Record" if preview_settings.camera_saves_video(cam) else "Preview"
+                cam_summaries.append(f"Cam {cam.channel}: {mode_str} @ {cam.frame_rate_hz} Hz ({cam.resolved_trigger_port})")
+        dev_summaries = [f"{k}={v}" for k, v in task.port_devices.items()]
+        b2_note = (
+            f" | B2={preview_settings.secondary_behavior_port or 'unassigned'}"
+            if self._secondary_enabled_check.isChecked()
+            else ""
+        )
+        self._step2_devices_label.setText(
+            f"Hardware: B1={preview_settings.behavior_port}{b2_note} | Sound={preview_settings.sound_port}"
+            + (f" | {' | '.join(cam_summaries)}" if cam_summaries else " | No cameras enabled")
+            + (f" | Devices: {', '.join(dev_summaries)}" if dev_summaries else "")
         )
 
         self._port_map_table.setRowCount(0)
@@ -2035,11 +2945,15 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             "Not Registered": "#94a3b8",
             "Unused": "#64748b",
         }
+        all_cards = {**self._port_cards, **self._secondary_port_cards}
         for entry in mapping_rows:
             port_key = str(entry["port"])
             status = str(entry["status"])
             is_reg = bool(entry.get("registered", port_key in registered_list))
-            card = self._port_cards.get(port_key)
+            assigned_dev = str(entry.get("assigned_device", "") or "").strip()
+            csv_name = str(entry.get("csv_filename", "") or "").strip()
+            elec = str(entry.get("electrical_spec", "") or "")
+            card = all_cards.get(port_key)
             if card is not None:
                 card.blockSignals(True)
                 card.setChecked(is_reg)
@@ -2068,16 +2982,19 @@ class TaskdesignerDialog(QtWidgets.QDialog):
                         "QPushButton QLabel { background: transparent; border: none; "
                         "color: #475569; font-size: 11px; }"
                     )
+                role_or_dev = f"Device: {assigned_dev}" if assigned_dev else entry["standard_role"]
+                csv_part = f" · CSV: {csv_name}" if csv_name else ""
                 card.setText(
-                    f"{port_key}  ({entry['direction']})   {badge}\n"
-                    f"{entry['standard_role']}\n"
-                    f"{entry['assigned_board']} · {entry['task_usage']}"
+                    f"{port_key}  ({entry['direction']} · {elec})   {badge}\n"
+                    f"{role_or_dev}\n"
+                    f"{entry['assigned_board']} · {entry['task_usage']}{csv_part}"
                 )
 
             row = self._port_map_table.rowCount()
             self._port_map_table.insertRow(row)
             reg_prefix = "Registered | " if is_reg else "Not Registered | "
             usage_text = f"[{status}] {reg_prefix}{entry['task_usage']} ({entry['notes']})"
+            dev_csv_text = " | ".join(part for part in (assigned_dev, csv_name) if part) or "-"
             values = [
                 entry["port"],
                 entry["direction"],
@@ -2086,6 +3003,7 @@ class TaskdesignerDialog(QtWidgets.QDialog):
                 entry["standard_role"],
                 entry["assigned_board"],
                 usage_text,
+                dev_csv_text,
             ]
             for col, text in enumerate(values):
                 item = QtWidgets.QTableWidgetItem(text)

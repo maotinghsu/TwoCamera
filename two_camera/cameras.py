@@ -35,9 +35,21 @@ class CameraSpec:
     frame_rate_hz: int
     exposure_us: float | None
     roi: tuple[int, int, int, int] | None
+    trigger_port: str = ""
+    save_video: bool | None = None
 
     @classmethod
-    def from_settings(cls, settings: CameraSettings) -> "CameraSpec":
+    def from_settings(
+        cls,
+        settings: CameraSettings,
+        *,
+        save_video_override: bool | None = None,
+    ) -> "CameraSpec":
+        save_flag = (
+            save_video_override
+            if save_video_override is not None
+            else getattr(settings, "save_video", None)
+        )
         return cls(
             channel=settings.channel,
             serial=settings.serial,
@@ -48,6 +60,8 @@ class CameraSpec:
                 else None
             ),
             roi=settings.roi,
+            trigger_port=str(getattr(settings, "resolved_trigger_port", "") or ""),
+            save_video=save_flag,
         )
 
 
@@ -102,6 +116,7 @@ class SpinnakerRecorder:
         self._stop_flag = threading.Event()
         self._t0 = 0.0
         self._started = False
+        self._force_preview = False
         self.mode = "idle"
         self.triggered = False
 
@@ -130,9 +145,33 @@ class SpinnakerRecorder:
         }
         self._measured_fps_host: dict[int, float] = {}
         self._measured_fps_camera: dict[int, float] = {}
+        self._last_frame_id: dict[int, int | None] = {
+            spec.channel: None for spec in ordered
+        }
+        self._frame_id_gaps: dict[int, int] = {
+            spec.channel: 0 for spec in ordered
+        }
+        self._missed_hardware_frames: dict[int, int] = {
+            spec.channel: 0 for spec in ordered
+        }
+
+    def _spec_saves_video(self, spec: CameraSpec) -> bool:
+        if self._force_preview:
+            return False
+        if spec.save_video is not None:
+            return bool(spec.save_video)
+        return self.save_video
+
+    def _any_saving(self) -> bool:
+        return any(self._spec_saves_video(spec) for spec in self.specs)
 
     def start_preview(self) -> None:
-        self.start(session=None, t0=time.perf_counter(), triggered=False)
+        self._force_preview = True
+        try:
+            self.start(session=None, t0=time.perf_counter(), triggered=False)
+        except Exception:
+            self._force_preview = False
+            raise
 
     def start(
         self,
@@ -143,13 +182,16 @@ class SpinnakerRecorder:
     ) -> None:
         if self._started:
             raise RuntimeError("Camera recorder is already started")
-        if self.save_video and session is None:
+        if not triggered and session is None:
+            self._force_preview = True
+        any_saving = self._any_saving()
+        if any_saving and session is None:
             raise ValueError("A recording session is required when saving video")
         self._load_dependencies()
         self._stop_flag.clear()
         self._t0 = float(t0)
         self.triggered = bool(triggered)
-        self.mode = "recording" if self.save_video else "preview"
+        self.mode = "recording" if any_saving else "preview"
         try:
             self._system = self._PySpin.System.GetInstance()
             self._camera_list = self._system.GetCameras()
@@ -170,14 +212,15 @@ class SpinnakerRecorder:
                 self._initialize_with_retry(camera, spec, triggered)
                 self._cameras[spec.channel] = camera
 
-            if self.save_video:
+            saving_specs = [s for s in self.specs if self._spec_saves_video(s)]
+            if saving_specs:
                 if (
                     self._resolved_encoder == VIDEO_ENCODER_NVENC_MP4
                     and self._nvenc_writer_factory is None
                     and any(
                         int(self._cameras[s.channel].Width.GetValue()) < MIN_NVENC_WIDTH
                         or int(self._cameras[s.channel].Height.GetValue()) < MIN_NVENC_HEIGHT
-                        for s in self.specs
+                        for s in saving_specs
                     )
                 ):
                     self._resolved_encoder = VIDEO_ENCODER_FMP4_AVI
@@ -187,7 +230,7 @@ class SpinnakerRecorder:
                     )
                     log.warning("%s", self._encoder_fallback_reason)
                     self._ensure_cv2()
-                for spec in self.specs:
+                for spec in saving_specs:
                     self._open_outputs(spec, session)
 
             for spec in self.specs:
@@ -203,7 +246,7 @@ class SpinnakerRecorder:
                     daemon=True,
                 )
                 self._grab_threads[channel] = grabber
-                if self.save_video:
+                if frame_queue is not None:
                     saver = threading.Thread(
                         target=self._save_loop,
                         args=(channel, frame_queue),
@@ -323,6 +366,7 @@ class SpinnakerRecorder:
         self._grab_threads.clear()
         self._save_threads.clear()
         self._started = False
+        self._force_preview = False
         self.mode = "idle"
 
     def preview_snapshot(self) -> dict[int, dict[str, Any]]:
@@ -337,6 +381,15 @@ class SpinnakerRecorder:
                     "saved": self._saved_frames.get(spec.channel, 0),
                     "dropped": self._dropped_frames.get(spec.channel, 0),
                     "timeouts": self._timeouts.get(spec.channel, 0),
+                    "frame_id_gaps": self._frame_id_gaps.get(spec.channel, 0),
+                    "missed_hardware_frames": self._missed_hardware_frames.get(
+                        spec.channel, 0
+                    ),
+                    "buffer_handling_mode": (
+                        "OldestFirst"
+                        if self._spec_saves_video(spec)
+                        else "NewestOnly"
+                    ),
                     "fps_host": self._measured_fps_host.get(spec.channel, 0.0),
                     "fps_camera": self._measured_fps_camera.get(
                         spec.channel, 0.0
@@ -345,9 +398,17 @@ class SpinnakerRecorder:
                     "set_fps": spec.frame_rate_hz,
                     "mode": self.mode,
                     "triggered": self.triggered,
-                    "save_video": self.save_video,
-                    "video_encoder": self._resolved_encoder,
-                    "encoder_fallback": self._encoder_fallback_reason,
+                    "save_video": self._spec_saves_video(spec),
+                    "video_encoder": (
+                        self._resolved_encoder
+                        if self._spec_saves_video(spec)
+                        else "preview"
+                    ),
+                    "encoder_fallback": (
+                        self._encoder_fallback_reason
+                        if self._spec_saves_video(spec)
+                        else ""
+                    ),
                 }
                 for spec in self.specs
             }
@@ -378,7 +439,7 @@ class SpinnakerRecorder:
                     "rig conda environment and installed Spinnaker SDK."
                 ) from exc
             self._PySpin = PySpin
-        if not self.save_video:
+        if not self._any_saving():
             return
         self._encoder_fallback_reason = ""
         use_nvenc = self.video_encoder == VIDEO_ENCODER_NVENC_MP4 and (
@@ -599,22 +660,47 @@ class SpinnakerRecorder:
                 )
             camera.TriggerMode.SetValue(PySpin.TriggerMode_On)
 
-        self._set_newest_only(camera, spec.channel)
+        self._configure_stream_buffers(
+            camera,
+            spec.channel,
+            oldest_first=self._spec_saves_video(spec),
+        )
 
-    def _set_newest_only(self, camera: Any, channel: int) -> None:
+    def _configure_stream_buffers(
+        self, camera: Any, channel: int, *, oldest_first: bool
+    ) -> None:
+        mode_name = "OldestFirst" if oldest_first else "NewestOnly"
         try:
             stream_map = camera.GetTLStreamNodeMap()
             handling = self._PySpin.CEnumerationPtr(
                 stream_map.GetNode("StreamBufferHandlingMode")
             )
-            entry = handling.GetEntryByName("NewestOnly")
+            entry = handling.GetEntryByName(mode_name)
             handling.SetIntValue(entry.GetValue())
         except Exception as exc:
             log.warning(
-                "Camera %d StreamBufferHandlingMode failed: %s",
+                "Camera %d StreamBufferHandlingMode (%s) failed: %s",
                 channel,
+                mode_name,
                 exc,
             )
+        if oldest_first:
+            try:
+                stream_map = camera.GetTLStreamNodeMap()
+                count_mode = self._PySpin.CEnumerationPtr(
+                    stream_map.GetNode("StreamBufferCountMode")
+                )
+                manual_entry = count_mode.GetEntryByName("Manual")
+                count_mode.SetIntValue(manual_entry.GetValue())
+                buf_count = self._PySpin.CIntegerPtr(
+                    stream_map.GetNode("StreamBufferCountManual")
+                )
+                target = max(
+                    int(buf_count.GetMin()), min(64, int(buf_count.GetMax()))
+                )
+                buf_count.SetValue(target)
+            except Exception:
+                pass
 
     def _update_fps(
         self, channel: int, host_elapsed: float, camera_timestamp: int
@@ -695,6 +781,10 @@ class SpinnakerRecorder:
                 camera_timestamp = int(image.GetTimeStamp())
             except Exception:
                 camera_timestamp = 0
+            try:
+                frame_id: int | None = int(image.GetFrameID())
+            except Exception:
+                frame_id = None
             want_preview = (frame_index % stride == 0)
             want_save = (frame_queue is not None)
             array = image.GetNDArray().copy() if (want_preview or want_save) else None
@@ -704,6 +794,20 @@ class SpinnakerRecorder:
                 self._update_fps_locked(channel, host_elapsed, camera_timestamp)
                 self._captured_frames[channel] = frame_index + 1
                 self._errors[channel] = ""
+                if frame_id is not None:
+                    prev_id = self._last_frame_id.get(channel)
+                    if prev_id is not None and frame_id > prev_id + 1:
+                        missed = frame_id - prev_id - 1
+                        self._frame_id_gaps[channel] += 1
+                        self._missed_hardware_frames[channel] += missed
+                        log.warning(
+                            "Camera %d hardware FrameID gap: %d -> %d (%d missed frame(s))",
+                            channel,
+                            prev_id,
+                            frame_id,
+                            missed,
+                        )
+                    self._last_frame_id[channel] = frame_id
                 if want_preview and array is not None:
                     self._latest_frames[channel] = array
                     self._latest_frame_counts[channel] += 1

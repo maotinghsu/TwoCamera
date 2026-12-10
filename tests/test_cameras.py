@@ -369,3 +369,121 @@ def test_preview_acquires_without_video_dependencies_or_files(tmp_path, triggere
         recorder.stop()
     assert recorder.summary()[1]["triggered"] is triggered
     assert camera.deinitialized and pyspin.system.released
+
+
+def test_stream_buffer_mode_and_frame_id_gap_tracking(tmp_path):
+    """Recording selects OldestFirst + 64 manual buffers; FrameID gaps update diagnostics only."""
+    import csv
+
+    class RecordingStreamMap:
+        def __init__(self):
+            self.nodes = {
+                "StreamBufferHandlingMode": FakeNode(0),
+                "StreamBufferCountMode": FakeNode(0),
+                "StreamBufferCountManual": FakeNode(10, low=4, high=128, increment=1),
+            }
+            self.entries = {"OldestFirst": 11, "NewestOnly": 22, "Manual": 33}
+
+        def GetNode(self, name):
+            return self._Node(self, name)
+
+        class _Node:
+            def __init__(self, parent, name):
+                self._parent = parent
+                self._node = parent.nodes[name]
+
+            def GetEntryByName(self, entry_name):
+                val = self._parent.entries[entry_name]
+                return FakeNode(val)
+
+            def SetIntValue(self, value):
+                self._node.SetValue(value)
+
+            def GetValue(self):
+                return self._node.GetValue()
+
+            def SetValue(self, value):
+                self._node.SetValue(value)
+
+            def GetMin(self):
+                return self._node.GetMin()
+
+            def GetMax(self):
+                return self._node.GetMax()
+
+    class GapImage(FakeImage):
+        def __init__(self, timestamp, frame_id):
+            super().__init__(timestamp)
+            self._frame_id = frame_id
+
+        def GetFrameID(self):
+            return self._frame_id
+
+    class StreamCamera(FakeCamera):
+        def __init__(self, serial, images=()):
+            super().__init__(serial, images=images)
+            self.stream_map = RecordingStreamMap()
+
+        def GetTLStreamNodeMap(self):
+            return self.stream_map
+
+    class ExtendedPySpin(FakePySpin):
+        @staticmethod
+        def CIntegerPtr(value):
+            return value
+
+    # 1. Recording mode: OldestFirst + 64 buffers + FrameID gap detection (1 -> 2 -> 5 -> 6 misses 2 frames).
+    settings, session = make_session(tmp_path, enabled=(0,))
+    cam_rec = StreamCamera(
+        "20276339",
+        images=(
+            GapImage(1_000_000_000, 1),
+            GapImage(1_005_000_000, 2),
+            GapImage(1_020_000_000, 5),
+            GapImage(1_025_000_000, 6),
+        ),
+    )
+    cv2_mod = FakeCv2()
+    recorder = SpinnakerRecorder(
+        (CameraSpec.from_settings(settings.selected_cameras[0]),),
+        save_video=True,
+        pyspin=ExtendedPySpin({"20276339": cam_rec}),
+        cv2_module=cv2_mod,
+        video_encoder="fmp4_avi",
+    )
+    try:
+        recorder.start(session, t0=time.perf_counter(), triggered=True)
+        wait_until(lambda: recorder.preview_snapshot()[0]["saved"] == 4)
+        snap = recorder.preview_snapshot()[0]
+        assert snap["buffer_handling_mode"] == "OldestFirst"
+        assert snap["frame_id_gaps"] == 1
+        assert snap["missed_hardware_frames"] == 2
+    finally:
+        recorder.stop()
+    summary = recorder.summary()[0]
+    assert summary["buffer_handling_mode"] == "OldestFirst"
+    assert summary["frame_id_gaps"] == 1
+    assert summary["missed_hardware_frames"] == 2
+    assert cam_rec.stream_map.nodes["StreamBufferHandlingMode"].GetValue() == 11
+    assert cam_rec.stream_map.nodes["StreamBufferCountMode"].GetValue() == 33
+    assert cam_rec.stream_map.nodes["StreamBufferCountManual"].GetValue() == 64
+    with session.video_timestamps_path(0).open(newline="") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == ["host_elapsed_s", "camera_timestamp_ns"]
+        assert len(list(reader)) == 4
+
+    # 2. Preview-only mode: NewestOnly without forcing manual buffer count.
+    cam_prev = StreamCamera("20276339", images=(GapImage(1_000_000_000, 1),))
+    previewer = SpinnakerRecorder(
+        (CameraSpec.from_settings(settings.selected_cameras[0]),),
+        save_video=False,
+        pyspin=ExtendedPySpin({"20276339": cam_prev}),
+    )
+    try:
+        previewer.start_preview()
+        wait_until(lambda: previewer.preview_snapshot()[0]["captured"] == 1)
+        assert previewer.preview_snapshot()[0]["buffer_handling_mode"] == "NewestOnly"
+    finally:
+        previewer.stop()
+    assert cam_prev.stream_map.nodes["StreamBufferHandlingMode"].GetValue() == 22
+

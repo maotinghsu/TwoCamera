@@ -150,7 +150,7 @@ def test_sound_program_with_control_sound_and_do3_sound_ttl_in_both_video_modes(
         trial_rows = rows(folder / "Trials.csv", SOUND_TRIAL_COLUMNS)
         assert [r["sound_id"] for r in trial_rows] == ["29", "30"]
         assert [r["status"] for r in trial_rows] == ["completed_with_infusion", "completed_no_infusion"]
-        assert wire.pulse_mask == 0x3018
+        assert wire.pulse_mask == wire.original_mask
         assert wire.closed and not any(wire.levels.values())
     finally:
         controller.shutdown()
@@ -228,12 +228,12 @@ def test_task_waits_for_a_complete_frame_from_each_camera(tmp_path, save_video):
         capture._cameras[0].images.put(incomplete)
         wait_until(lambda: incomplete.released and capture.summary()[1]["captured"] > 0)
         assert controller.state == ControllerState.STARTING_RECORDING
-        assert all(f[2] != Reg.OUTPUT_SET for f in wires[-1].writes)
+        assert all(f[2] not in (Reg.OUTPUT_SET, Reg.PWM_START) for f in wires[-1].writes)
 
         capture._cameras[0].images.put(FakeImage(1_005_000_000))
         wait_state(controller, ControllerState.RECORDING)
         assert capture.summary()[0]["captured"] == 1
-        assert any(f[2] == Reg.OUTPUT_SET for f in wires[-1].writes)
+        assert any(f[2] in (Reg.OUTPUT_SET, Reg.PWM_START) for f in wires[-1].writes)
         assert controller.stop_recording()
         wait_state(controller, ControllerState.IDLE)
     finally:

@@ -21,10 +21,58 @@ P2_DO = "p2_do"
 P2_DIO = "p2_dio"
 LED0 = "led0"
 LED1 = "led1"
+B2_DO0 = "b2_do0"
+B2_DO1 = "b2_do1"
+B2_DO2 = "b2_do2"
+B2_DO3 = "b2_do3"
+B2_PWM_CHANNELS = (B2_DO0, B2_DO1, B2_DO2, B2_DO3)
+B2_PWM_LABELS = {
+    B2_DO0: "B2 DO0",
+    B2_DO1: "B2 DO1",
+    B2_DO2: "B2 DO2",
+    B2_DO3: "B2 DO3",
+}
 OPTICAL_CHANNELS = (P2_DO, P2_DIO, LED0, LED1)
 LED_SHUNT_OHMS = 50.0
 LED_MIN_VOLTAGE_V = 0.10
 LED_MAX_VOLTAGE_V = 5.00
+
+
+def hw_pulse_width_ms(width_s: float) -> int | None:
+    """Return integer milliseconds in [1, 65000] if width_s can use Harp OutputPulseEnable."""
+    try:
+        val = float(width_s)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    ms_float = val * 1000.0
+    rounded = int(round(ms_float))
+    if not 1 <= rounded <= 65_000:
+        return None
+    if abs(ms_float - rounded) > 1e-6:
+        return None
+    return rounded
+
+
+def do3_pwm_params(interval_s: float, width_ms: int | float) -> tuple[int, int] | None:
+    """Return (frequency_hz, duty_cycle_pct) if DO3 timing matches Harp PWM (1-500 Hz, 1-99%)."""
+    try:
+        interval = float(interval_s)
+        width = float(width_ms)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(interval) or not math.isfinite(width) or interval <= 0 or width <= 0:
+        return None
+    freq_f = 1.0 / interval
+    freq = int(round(freq_f))
+    if not 1 <= freq <= 500 or abs(freq_f - freq) > 1e-6:
+        return None
+    duty_f = (width / 1000.0) / interval * 100.0
+    duty = int(round(duty_f))
+    if not 1 <= duty <= 99 or abs(duty_f - duty) > 1e-6:
+        return None
+    return freq, duty
 
 
 def led_voltage_to_current_ma(voltage_v: float) -> int:
@@ -43,6 +91,7 @@ from .taskdesigner import (
     CUSTOM_PROGRAM_PREFIX,
     CustomTaskDefinition,
     DO3_MODE_MIRROR_SOUND,
+    NATIVE_CAMERA_TRIGGER_PORTS,
 )
 
 log = logging.getLogger(__name__)
@@ -100,12 +149,23 @@ class CameraSettings:
     frame_rate_hz: int
     exposure_us: float
     roi: tuple[int, int, int, int] | None
+    trigger_port: str = ""
+    save_video: bool | None = None
+
+    @property
+    def resolved_trigger_port(self) -> str:
+        port = str(self.trigger_port or "").strip()
+        return port or ("DO0" if self.channel == 0 else "DO1")
 
     def validate(self) -> list[str]:
         errors: list[str] = []
         label = f"Camera {self.channel}"
         if self.channel not in (0, 1):
             errors.append(f"{label}: channel must be 0 or 1.")
+        if self.trigger_port and self.trigger_port not in NATIVE_CAMERA_TRIGGER_PORTS:
+            errors.append(
+                f"{label}: trigger port '{self.trigger_port}' must be native DO0, DO1, B2:DO0, or B2:DO1."
+            )
         if not self.enabled:
             return errors
         if not self.serial.strip():
@@ -299,15 +359,22 @@ class PulseTrainSettings:
         return cls(**{f.name: raw.get(f.name, getattr(base, f.name))
                       for f in dataclasses.fields(cls)})
 
-    def validate(self, label: str) -> list[str]:
+    def validate(self, label: str, *, hardware_pulse: bool = False) -> list[str]:
         if not self.enabled:
             return []
         errors = []
-        for name, low, high in (("delay_s", 0, 86_400), ("width_ms", 2, 60_000),
-                                ("interval_s", 0.004, 86_400)):
+        min_width = 1 if hardware_pulse else 2
+        min_interval = 0.003 if hardware_pulse else 0.004
+        for name, low, high in (("delay_s", 0, 86_400), ("width_ms", min_width, 60_000),
+                                ("interval_s", min_interval, 86_400)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
-                errors.append(f"{label}: {name} must be between {low:g} and {high:g}.")
+                if hardware_pulse and name == "width_ms":
+                    errors.append(f"{label}: hardware pulse width_ms must be an integer from 1 to 60,000.")
+                else:
+                    errors.append(f"{label}: {name} must be between {low:g} and {high:g}.")
+            elif hardware_pulse and name == "width_ms" and abs(float(value) - round(float(value))) > 1e-6:
+                errors.append(f"{label}: hardware pulse width_ms must be an integer from 1 to 60,000.")
         if (
             isinstance(self.voltage_v, bool)
             or not isinstance(self.voltage_v, (int, float))
@@ -325,34 +392,178 @@ class PulseTrainSettings:
 
 
 @dataclasses.dataclass(frozen=True)
+class PwmBurstSettings:
+    """Hardware-timed finite PWM burst on secondary Harp Behavior DO2 (e.g. COM6)."""
+
+    enabled: bool = False
+    port: str = "COM6"
+    delay_s: float = 0.0
+    frequency_hz: int = 10
+    duty_cycle_pct: int = 5
+    pulse_count: int = 5
+
+    @property
+    def period_ms(self) -> float:
+        freq = max(1, int(self.frequency_hz)) if not isinstance(self.frequency_hz, bool) else 1
+        return 1000.0 / freq
+
+    @property
+    def interval_s(self) -> float:
+        return self.period_ms / 1000.0
+
+    @property
+    def width_ms(self) -> float:
+        duty = max(1, min(99, int(self.duty_cycle_pct))) if not isinstance(self.duty_cycle_pct, bool) else 1
+        return self.period_ms * (duty / 100.0)
+
+    @property
+    def low_ms(self) -> float:
+        return self.period_ms - self.width_ms
+
+    @property
+    def last_fall_ms(self) -> float:
+        count = max(1, int(self.pulse_count)) if not isinstance(self.pulse_count, bool) else 1
+        return (count - 1) * self.period_ms + self.width_ms
+
+    @property
+    def next_rise_ms(self) -> float:
+        count = max(1, int(self.pulse_count)) if not isinstance(self.pulse_count, bool) else 1
+        return count * self.period_ms
+
+    @property
+    def burst_ms(self) -> int:
+        last_fall = self.last_fall_ms
+        next_rise = self.next_rise_ms
+        midpoint = int(round((last_fall + next_rise) / 2.0))
+        capped = int(math.ceil(last_fall)) + 25
+        lower = max(1, int(math.ceil(last_fall)) + 1)
+        upper = max(1, int(math.floor(next_rise)) - 1)
+        return max(lower, min(upper, min(midpoint, capped)))
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "PwmBurstSettings":
+        base = cls()
+        raw = value if isinstance(value, dict) else {}
+        return cls(
+            enabled=bool(raw.get("enabled", base.enabled)),
+            port=str(raw.get("port", base.port) or "").strip(),
+            delay_s=raw.get("delay_s", base.delay_s),
+            frequency_hz=raw.get("frequency_hz", base.frequency_hz),
+            duty_cycle_pct=raw.get("duty_cycle_pct", base.duty_cycle_pct),
+            pulse_count=raw.get("pulse_count", base.pulse_count),
+        )
+
+    def validate(self, label: str = "B2 DO2 (Hardware PWM)") -> list[str]:
+        if not self.enabled:
+            return []
+        errors: list[str] = []
+        if not str(self.port or "").strip():
+            errors.append(f"{label}: COM port is required.")
+        if (
+            isinstance(self.delay_s, bool)
+            or not isinstance(self.delay_s, (int, float))
+            or not math.isfinite(self.delay_s)
+            or not 0 <= float(self.delay_s) <= 86_400
+        ):
+            errors.append(f"{label}: delay_s must be between 0 and 86,400.")
+        if isinstance(self.frequency_hz, bool) or not isinstance(self.frequency_hz, int) or not 1 <= self.frequency_hz <= 500:
+            errors.append(f"{label}: frequency_hz must be an integer from 1 to 500.")
+        if isinstance(self.duty_cycle_pct, bool) or not isinstance(self.duty_cycle_pct, int) or not 1 <= self.duty_cycle_pct <= 99:
+            errors.append(f"{label}: duty_cycle_pct must be an integer from 1 to 99.")
+        if isinstance(self.pulse_count, bool) or not isinstance(self.pulse_count, int) or not 1 <= self.pulse_count <= 1_000_000:
+            errors.append(f"{label}: pulse count must be an integer from 1 to 1,000,000.")
+        if not errors:
+            if (
+                self.low_ms < 2.0 - 1e-9
+                or int(math.ceil(self.last_fall_ms)) + 1 > int(math.floor(self.next_rise_ms)) - 1
+            ):
+                errors.append(
+                    f"{label}: frequency/duty cycle must leave at least 2 ms LOW between pulses for clean burst stopping."
+                )
+            elif not 1 <= self.burst_ms <= 65_000:
+                errors.append(
+                    f"{label}: total burst duration ({self.burst_ms} ms) must be between 1 and 65,000 ms."
+                )
+        return errors
+
+
+@dataclasses.dataclass(frozen=True)
 class OpticalSettings(TrialSettings):
     """The optical program owns all its output settings, including alignment."""
 
     do2_enabled: bool = True
     do3_enabled: bool = True
     do3_pulse_width_ms: int = 100
-    do3_interval_s: float = 10.0
+    do3_interval_s: float = 1.0
+    do3_hardware_pwm: bool = True
+    p2_do_hardware_pulse: bool = True
+    p2_dio_hardware_pulse: bool = True
+    led0_hardware_pulse: bool = True
+    led1_hardware_pulse: bool = True
     p2_do: PulseTrainSettings = dataclasses.field(default_factory=PulseTrainSettings)
     p2_dio: PulseTrainSettings = dataclasses.field(default_factory=lambda: PulseTrainSettings(enabled=False))
     led0: PulseTrainSettings = dataclasses.field(default_factory=lambda: PulseTrainSettings(enabled=False))
     led1: PulseTrainSettings = dataclasses.field(default_factory=lambda: PulseTrainSettings(enabled=False))
+    b2_do0: PwmBurstSettings = dataclasses.field(default_factory=PwmBurstSettings)
+    b2_do1: PwmBurstSettings = dataclasses.field(default_factory=PwmBurstSettings)
+    b2_do2: PwmBurstSettings = dataclasses.field(default_factory=PwmBurstSettings)
+    b2_do3: PwmBurstSettings = dataclasses.field(default_factory=PwmBurstSettings)
+
+    def hardware_pulse_enabled(self, channel: str) -> bool:
+        return bool(getattr(self, f"{channel}_hardware_pulse", False))
+
+    @property
+    def b2_pwm_channels_enabled(self) -> tuple[str, ...]:
+        return tuple(ch for ch in B2_PWM_CHANNELS if getattr(self, ch).enabled)
 
     @classmethod
     def from_dict(cls, value: Any) -> "OpticalSettings":
         base = cls()
         raw = value if isinstance(value, dict) else {}
         values = {f.name: raw.get(f.name, getattr(base, f.name)) for f in dataclasses.fields(cls)}
+        values["do3_hardware_pwm"] = bool(raw.get("do3_hardware_pwm", base.do3_hardware_pwm))
         for channel in OPTICAL_CHANNELS:
-            values[channel] = PulseTrainSettings.from_dict(raw.get(channel), enabled=channel == P2_DO)
+            flag_name = f"{channel}_hardware_pulse"
+            values[flag_name] = bool(raw.get(flag_name, getattr(base, flag_name)))
+            parsed = PulseTrainSettings.from_dict(raw.get(channel), enabled=channel == P2_DO)
+            if values[flag_name]:
+                w = parsed.width_ms
+                if (
+                    not isinstance(w, bool)
+                    and isinstance(w, (int, float))
+                    and math.isfinite(w)
+                    and 1 <= w <= 60_000
+                    and abs(float(w) - round(float(w))) > 1e-6
+                ):
+                    parsed = dataclasses.replace(parsed, width_ms=float(int(round(w))))
+            values[channel] = parsed
+        b2_default_port = str(
+            (raw.get("b2_do2") or {}).get("port", "")
+            if isinstance(raw.get("b2_do2"), dict)
+            else ""
+        ).strip() or "COM6"
+        for ch in B2_PWM_CHANNELS:
+            item_raw = raw.get(ch)
+            parsed_pwm = PwmBurstSettings.from_dict(item_raw)
+            if ch != B2_DO2 and not isinstance(item_raw, dict):
+                parsed_pwm = dataclasses.replace(parsed_pwm, port=b2_default_port)
+            values[ch] = parsed_pwm
         return cls(**values)
 
     def validate(self, **_kwargs) -> list[str]:
         errors = super().validate(syringe=self.do2_enabled,
                                  marker_width_s=self.do3_pulse_width_ms / 1000 if self.do3_enabled else 0)
         for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
-            errors.extend(getattr(self, channel).validate(label))
-        if not any(getattr(self, channel).enabled for channel in OPTICAL_CHANNELS):
-            errors.append("Enable P2 DO, P2 DIO, LED0, or LED1 for the optical program.")
+            errors.extend(
+                getattr(self, channel).validate(
+                    label,
+                    hardware_pulse=self.hardware_pulse_enabled(channel),
+                )
+            )
+        for ch in B2_PWM_CHANNELS:
+            errors.extend(getattr(self, ch).validate(f"{B2_PWM_LABELS[ch]} (Hardware PWM)"))
+        if not any(getattr(self, channel).enabled for channel in OPTICAL_CHANNELS) and not self.b2_pwm_channels_enabled:
+            errors.append("Enable P2 DO, P2 DIO, LED0, LED1, or B2 DO0–DO3 for the optical program.")
         return errors
 
 
@@ -368,7 +579,8 @@ class RecorderSettings:
     do2_enabled: bool = False
     do3_enabled: bool = True
     do3_pulse_width_ms: int = 100
-    do3_interval_s: float = 10.0
+    do3_interval_s: float = 1.0
+    do3_hardware_pwm: bool = True
     do2_single_delay_s: float = 30.0
     do2_single_width_s: float = 15.0
     program: str = PROGRAM_ALIGNMENT
@@ -394,12 +606,51 @@ class RecorderSettings:
     camera_codec: str = "FMP4"
     pixel_format: str = "Mono8"
     piezo: PiezoSettings = dataclasses.field(default_factory=PiezoSettings)
+    secondary_behavior_port: str = ""
+    secondary_piezo: PiezoSettings = dataclasses.field(
+        default_factory=lambda: PiezoSettings(enabled=False)
+    )
     cameras: tuple[CameraSettings, ...] = dataclasses.field(default_factory=default_cameras)
     custom_tasks: dict[str, CustomTaskDefinition] = dataclasses.field(default_factory=dict)
 
     @property
     def selected_cameras(self) -> tuple[CameraSettings, ...]:
         return tuple(camera for camera in self.cameras if camera.enabled)
+
+    def camera_saves_video(self, camera: CameraSettings) -> bool:
+        return bool(self.save_video) if camera.save_video is None else bool(camera.save_video)
+
+    @property
+    def optical_b2_do2_active(self) -> bool:
+        return self.program == PROGRAM_OPTICAL and self.optical.b2_do2.enabled
+
+    @property
+    def optical_b2_pwm_active(self) -> bool:
+        return self.program == PROGRAM_OPTICAL and bool(self.optical.b2_pwm_channels_enabled)
+
+    @property
+    def resolved_secondary_behavior_port(self) -> str:
+        if self.optical_b2_pwm_active:
+            for ch in self.optical.b2_pwm_channels_enabled:
+                port = str(getattr(self.optical, ch).port or "").strip()
+                if port:
+                    return port
+            return str(self.optical.b2_do2.port or "").strip()
+        return str(self.secondary_behavior_port or "").strip()
+
+    @property
+    def uses_secondary_harp(self) -> bool:
+        if self.optical_b2_pwm_active:
+            return True
+        if self.secondary_piezo.enabled:
+            return True
+        if any(cam.resolved_trigger_port.startswith("B2:") for cam in self.selected_cameras):
+            return True
+        if self.is_custom_task:
+            task = self.active_custom_task
+            if task is not None and task.uses_secondary_board:
+                return True
+        return False
 
     @property
     def is_custom_task(self) -> bool:
@@ -450,6 +701,12 @@ class RecorderSettings:
         if self.is_custom_task and self.active_custom_task is not None:
             return self.active_custom_task.do3_interval_s
         return self.optical.do3_interval_s if self.program == PROGRAM_OPTICAL else self.do3_interval_s
+
+    @property
+    def task_do3_hardware_pwm(self) -> bool:
+        if self.is_custom_task and self.active_custom_task is not None:
+            return getattr(self.active_custom_task, "do3_hardware_pwm", True)
+        return self.optical.do3_hardware_pwm if self.program == PROGRAM_OPTICAL else self.do3_hardware_pwm
 
     @property
     def is_behavioral(self) -> bool:
@@ -507,15 +764,20 @@ class RecorderSettings:
     def validate(self, *, for_recording: bool = True) -> list[str]:
         errors: list[str] = []
         selected = self.selected_cameras
-        if not selected and not self.piezo.enabled:
+        if not selected and not self.piezo.enabled and not self.secondary_piezo.enabled:
             errors.append("Select Camera 0, Camera 1, or Piezo.")
         channels = [camera.channel for camera in self.cameras]
         if len(channels) != len(set(channels)):
             errors.append("Camera channel numbers must be unique.")
         for camera in self.cameras:
             errors.extend(camera.validate())
+        selected_triggers = [camera.resolved_trigger_port for camera in selected]
+        if len(selected_triggers) != len(set(selected_triggers)):
+            errors.append("Enabled cameras cannot share the same Harp trigger port.")
         errors.extend(self.piezo.validate())
-        if for_recording and selected and self.save_video:
+        errors.extend(self.secondary_piezo.validate())
+        any_saving = any(self.camera_saves_video(camera) for camera in selected)
+        if for_recording and selected and any_saving:
             if self.video_encoder not in VIDEO_ENCODERS:
                 errors.append("Select a supported video encoder.")
             if len(self.camera_codec) != 4:
@@ -550,9 +812,26 @@ class RecorderSettings:
                 if task is None:
                     errors.append("Select a supported recording program.")
                 else:
-                    errors.extend(task.validate())
-                    if task.requires_piezo and not self.piezo.enabled:
+                    enabled_cam_set = {cam.channel for cam in selected}
+                    errors.extend(task.validate(enabled_cameras=enabled_cam_set))
+                    trigger_owner = {
+                        cam.resolved_trigger_port: cam.channel for cam in selected
+                    }
+                    for step in task.all_steps():
+                        if (
+                            step.kind in ("Reward", "TTL pulse", "Optical train")
+                            and step.output in trigger_owner
+                        ):
+                            msg = (
+                                f"{step.name}: {step.output} is assigned to Camera "
+                                f"{trigger_owner[step.output]} trigger and cannot also be driven by a protocol step."
+                            )
+                            if msg not in errors:
+                                errors.append(msg)
+                    if task.requires_primary_piezo and not self.piezo.enabled:
                         errors.append("Piezo recording is required for tasks with an Await response step.")
+                    if task.requires_secondary_piezo and not self.secondary_piezo.enabled:
+                        errors.append("Secondary Piezo recording (B2:ADC0) is required for tasks using B2:ADC0.")
                     if task.uses_sound and (
                         not self.sound_port.strip()
                         or self.sound_port.strip().casefold() == self.behavior_port.strip().casefold()
@@ -560,6 +839,60 @@ class RecorderSettings:
                         errors.append("Sound Card requires a separate COM port from Harp Behavior.")
             elif self.program not in PROGRAM_LABELS:
                 errors.append("Select a supported recording program.")
+            if self.uses_secondary_harp:
+                sec_port = self.resolved_secondary_behavior_port
+                if not sec_port:
+                    errors.append(
+                        "Secondary Harp Behavior COM port is required when secondary board ports or cameras are active."
+                    )
+                else:
+                    if sec_port.casefold() == self.behavior_port.strip().casefold():
+                        errors.append(
+                            "Secondary Harp Behavior COM port must differ from Primary Behavior."
+                        )
+                    if self.optical_b2_pwm_active:
+                        b2_ports = {
+                            str(getattr(self.optical, ch).port or "").strip().casefold()
+                            for ch in self.optical.b2_pwm_channels_enabled
+                            if str(getattr(self.optical, ch).port or "").strip()
+                        }
+                        if len(b2_ports) > 1:
+                            errors.append(
+                                "All enabled B2 Hardware PWM channels must use the same Secondary Harp Behavior COM port."
+                            )
+                        trigger_map = {
+                            cam.resolved_trigger_port: cam.channel for cam in selected
+                        }
+                        for ch, base_port in ((B2_DO0, "B2:DO0"), (B2_DO1, "B2:DO1")):
+                            if getattr(self.optical, ch).enabled and base_port in trigger_map:
+                                errors.append(
+                                    f"{B2_PWM_LABELS[ch]} cannot run Hardware PWM while {base_port} triggers Camera {trigger_map[base_port]}."
+                                )
+                    if (
+                        self.optical_b2_pwm_active
+                        and (
+                            self.secondary_piezo.enabled
+                            or any(cam.resolved_trigger_port.startswith("B2:") for cam in selected)
+                        )
+                        and self.secondary_behavior_port.strip()
+                        and self.secondary_behavior_port.strip().casefold() != sec_port.casefold()
+                    ):
+                        errors.append(
+                            "Secondary Harp Behavior COM port must match the B2 Hardware PWM COM port when Secondary Piezo or B2 cameras are also active."
+                        )
+                    uses_sound_now = (
+                        self.program == PROGRAM_SOUND
+                        or self.is_behavioral
+                        or (
+                            self.is_custom_task
+                            and self.active_custom_task is not None
+                            and self.active_custom_task.uses_sound
+                        )
+                    )
+                    if uses_sound_now and self.sound_port.strip() and sec_port.casefold() == self.sound_port.strip().casefold():
+                        errors.append(
+                            "Secondary Harp Behavior COM port must differ from Sound Card."
+                        )
             if self.is_behavioral:
                 errors.extend(self.behavioral_settings.validate())
                 if not self.piezo.enabled:
@@ -630,66 +963,47 @@ class RecorderSettings:
                 errors.append("Session name is required.")
             if not self.behavior_port.strip():
                 errors.append("The Harp Behavior COM port is required.")
-        elif self.piezo.enabled and not self.behavior_port.strip():
-            errors.append("Piezo Preview requires the Harp Behavior COM port.")
+        else:
+            if self.piezo.enabled and not self.behavior_port.strip():
+                errors.append("Piezo Preview requires the Harp Behavior COM port.")
+            if self.secondary_piezo.enabled:
+                if not self.secondary_behavior_port.strip():
+                    errors.append("Secondary Piezo Preview requires the Secondary Harp Behavior COM port.")
+                elif self.secondary_behavior_port.strip().casefold() == self.behavior_port.strip().casefold():
+                    errors.append("Secondary Harp Behavior COM port must differ from Primary Behavior.")
         return errors
 
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
+    @staticmethod
+    def _parse_piezo(raw: Any, default: PiezoSettings) -> PiezoSettings:
+        if not isinstance(raw, dict):
+            return default
+        try:
+            return PiezoSettings(
+                enabled=bool(raw.get("enabled", default.enabled)),
+                channel=int(raw.get("channel", default.channel)),
+                expected_rate_hz=int(raw.get("expected_rate_hz", default.expected_rate_hz)),
+                adc_offset_counts=float(raw.get("adc_offset_counts", default.adc_offset_counts)),
+                adc_gain_counts_per_v=float(
+                    raw.get("adc_gain_counts_per_v", default.adc_gain_counts_per_v)
+                ),
+                trace_window_s=float(raw.get("trace_window_s", default.trace_window_s)),
+                threshold_v=float(raw.get("threshold_v", default.threshold_v)),
+                display_min_v=float(raw.get("display_min_v", default.display_min_v)),
+                display_max_v=float(raw.get("display_max_v", default.display_max_v)),
+            )
+        except (TypeError, ValueError):
+            return default
+
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "RecorderSettings":
         base = cls()
-        piezo_value = value.get("piezo", {})
-        if not isinstance(piezo_value, dict):
-            piezo_value = {}
-        try:
-            piezo = PiezoSettings(
-                enabled=bool(
-                    piezo_value.get("enabled", base.piezo.enabled)
-                ),
-                channel=int(
-                    piezo_value.get("channel", base.piezo.channel)
-                ),
-                expected_rate_hz=int(
-                    piezo_value.get(
-                        "expected_rate_hz", base.piezo.expected_rate_hz
-                    )
-                ),
-                adc_offset_counts=float(
-                    piezo_value.get(
-                        "adc_offset_counts", base.piezo.adc_offset_counts
-                    )
-                ),
-                adc_gain_counts_per_v=float(
-                    piezo_value.get(
-                        "adc_gain_counts_per_v",
-                        base.piezo.adc_gain_counts_per_v,
-                    )
-                ),
-                trace_window_s=float(
-                    piezo_value.get(
-                        "trace_window_s", base.piezo.trace_window_s
-                    )
-                ),
-                threshold_v=float(
-                    piezo_value.get(
-                        "threshold_v", base.piezo.threshold_v
-                    )
-                ),
-                display_min_v=float(
-                    piezo_value.get(
-                        "display_min_v", base.piezo.display_min_v
-                    )
-                ),
-                display_max_v=float(
-                    piezo_value.get(
-                        "display_max_v", base.piezo.display_max_v
-                    )
-                ),
-            )
-        except (TypeError, ValueError):
-            piezo = base.piezo
+        piezo = cls._parse_piezo(value.get("piezo", {}), base.piezo)
+        secondary_piezo = cls._parse_piezo(
+            value.get("secondary_piezo", {}), base.secondary_piezo
+        )
         camera_values = value.get("cameras", ())
         cameras: list[CameraSettings] = []
         if isinstance(camera_values, Iterable) and not isinstance(
@@ -707,6 +1021,7 @@ class RecorderSettings:
                     )
                     if roi is not None and len(roi) != 4:
                         continue
+                    raw_save_video = raw.get("save_video")
                     cameras.append(
                         CameraSettings(
                             channel=int(raw["channel"]),
@@ -715,6 +1030,10 @@ class RecorderSettings:
                             frame_rate_hz=int(raw.get("frame_rate_hz", 60)),
                             exposure_us=float(raw.get("exposure_us", 0.0)),
                             roi=roi,
+                            trigger_port=str(raw.get("trigger_port", "") or "").strip(),
+                            save_video=(
+                                None if raw_save_video is None else bool(raw_save_video)
+                            ),
                         )
                     )
                 except (KeyError, TypeError, ValueError):
@@ -726,6 +1045,9 @@ class RecorderSettings:
             subject_id=str(value.get("subject_id", base.subject_id)),
             session_name=str(value.get("session_name", base.session_name)),
             behavior_port=str(value.get("behavior_port", base.behavior_port)),
+            secondary_behavior_port=str(
+                value.get("secondary_behavior_port", base.secondary_behavior_port)
+            ),
             duration_s=int(value.get("duration_s", base.duration_s) or 0),
             program=str(value.get("program", PROGRAM_ALIGNMENT)),
             p1_trials=TrialSettings.from_dict(value.get("p1_trials"), syringe_width_s=float(value.get("do2_single_width_s", 15))),
@@ -765,8 +1087,9 @@ class RecorderSettings:
                 "do3_pulse_width_ms", value.get("do2_pulse_width_ms", 100)
             )),
             do3_interval_s=float(value.get(
-                "do3_interval_s", value.get("do2_interval_s", 10.0)
+                "do3_interval_s", value.get("do2_interval_s", 1.0)
             )),
+            do3_hardware_pwm=bool(value.get("do3_hardware_pwm", base.do3_hardware_pwm)),
             do2_single_delay_s=float(
                 value.get("do2_single_delay_s", base.do2_single_delay_s)
             ),
@@ -778,6 +1101,7 @@ class RecorderSettings:
             camera_codec=str(value.get("camera_codec", base.camera_codec)),
             pixel_format=str(value.get("pixel_format", base.pixel_format)),
             piezo=piezo,
+            secondary_piezo=secondary_piezo,
             cameras=tuple(sorted(cameras, key=lambda camera: camera.channel)),
             custom_tasks=cls._parse_custom_tasks(value.get("custom_tasks")),
         )

@@ -17,20 +17,28 @@ import pytest
 from PySide6 import QtCore, QtGui, QtWidgets
 
 import two_camera.gui as gui_mod
+from two_camera.cameras import SpinnakerRecorder
 from two_camera.controller import ControllerState, RecordingController
 from two_camera.gui import MainWindow
+from two_camera.harp import HarpCameraController, Reg
 from two_camera.settings import (
+    CameraSettings,
     PROGRAM_LABELS,
     RecorderSettings,
+    VIDEO_ENCODER_FMP4_AVI,
     load_settings,
     save_settings,
 )
+from two_camera.sound import SoundCard
 from two_camera.taskdesigner import (
+    ALL_BOARD_PORTS,
     DO3_MODE_MIRROR_REWARD,
+    SECONDARY_REGISTERABLE_PORTS,
     CustomTaskDefinition,
     TaskStep,
     TaskTrialType,
     describe_task_port_mapping,
+    get_port_capability,
     load_task_file,
     probe_harp_port,
     save_task_file,
@@ -43,6 +51,7 @@ from two_camera.taskdesigner_gui import (
     prompt_taskdesigner_on_startup,
 )
 from .test_behavioral import TaskSoundWire, TaskWire
+from .test_cameras import FakeCamera, FakeCv2, FakeImage, FakePySpin
 from two_camera.taskdesigner import (
     ALL_REGISTERABLE_PORTS,
     allowed_channels_for_kind,
@@ -50,6 +59,7 @@ from two_camera.taskdesigner import (
     scaffold_task_from_registered_ports,
 )
 from .test_controller import FakeCapture, FakeHarp, wait_state
+from .test_harp import timestamped_analog_event, timestamped_camera_event, wait_until
 from .test_programs import controller_for, finished, rows
 
 
@@ -401,7 +411,8 @@ def test_wait_prolong_on_lick_and_gonogo_roles_and_catch(tmp_path):
                     if not self._active_at:
                         self._active_at = now
                     ticks = int((now - origin) / 32e-6)
-                    iti_lick = (not self.sound.last_cue) and (0.08 < now - self._active_at < 0.25)
+                    dt = now - self._active_at
+                    iti_lick = (self.sound.last_cue <= 0) and ((0.10 < dt < 0.14) or (0.22 < dt < 0.26))
                     cue_lick = self.lick and 0.13 < now - self.sound.last_cue < 0.20
                     high = iti_lick or cue_lick
                     from .test_harp import timestamped_analog_event
@@ -652,7 +663,8 @@ def test_port_first_pipeline_register_ports_and_design_protocol(tmp_path):
         assert dialog._do3_enabled_check.isEnabled()
 
         assert allowed_channels_for_kind("Reward", dialog.current_task().registered_ports) == ("P0", "DO2")
-        assert allowed_channels_for_kind("Optical train", dialog.current_task().registered_ports) == ("P2 DO",)
+        opt_allowed = allowed_channels_for_kind("Optical train", dialog.current_task().registered_ports)
+        assert "P2 DO" in opt_allowed and "DO2" in opt_allowed and "DO3" in opt_allowed
 
         # Build starter flow from currently registered ports -> optical train + piezo + reward, no sound
         dialog._scaffold_from_ports_btn.click()
@@ -662,12 +674,12 @@ def test_port_first_pipeline_register_ports_and_design_protocol(tmp_path):
         assert any(s.kind == "Optical train" and s.output == "P2 DO" for s in scaffolded.steps)
         assert not scaffolded.uses_sound
 
-        # Inspect Optical train step output combo is filtered to registered P2 DO only
+        # Inspect Optical train step output combo includes P2 DO and DO0–DO3
         opt_idx = next(i for i, s in enumerate(scaffolded.steps) if s.kind == "Optical train")
         dialog._select_step_index(opt_idx)
         app.processEvents()
         opt_outputs = [dialog._step_output_combo.itemText(i) for i in range(dialog._step_output_combo.count())]
-        assert opt_outputs == ["P2 DO"]
+        assert "P2 DO" in opt_outputs and "DO2" in opt_outputs and "DO3" in opt_outputs
 
         # Unregistering an active port surfaces clear validation errors and Not Registered table status
         dialog._port_cards["P2 DO"].click()
@@ -1107,3 +1119,878 @@ def test_ttl_pulse_step_executes_pulse_count_for_p2_do_and_p1(tmp_path):
         assert len(p1_rows) == 2
     finally:
         controller.shutdown()
+
+
+class _DualBoardWire(TaskWire):
+    """Simulated Behavior board with camera-trigger echo, configurable licks, and DO0/DO1 tracking."""
+
+    def __init__(self, sound, *, lick=False, fixed_lick_window=False):
+        self.fixed_lick_window = fixed_lick_window
+        self.freq_writes: dict[int, int] = {}
+        self.active_cam_mask = 0
+        self.fail_open = False
+        super().__init__(sound, lick=lick)
+
+    def write(self, data):
+        frame = bytes(data)
+        if len(frame) >= 5 and frame[0] == 2:
+            if frame[2] in (Reg.CAMERA0_FREQUENCY, Reg.CAMERA1_FREQUENCY) and len(frame) >= 7:
+                self.freq_writes[frame[2]] = int.from_bytes(frame[5:7], "little")
+            elif frame[2] == Reg.START_CAMERAS:
+                self.active_cam_mask |= int(frame[5])
+            elif frame[2] == Reg.STOP_CAMERAS:
+                self.active_cam_mask &= ~int(frame[5])
+        return super().write(data)
+
+    def _feed(self):
+        stream_origin = None
+        last_cam = 0.0
+        while not self.ending.wait(0.002):
+            if self.streaming and any(f[2] == Reg.OPERATION_CONTROL for f in self.writes):
+                now = time.perf_counter()
+                if stream_origin is None:
+                    stream_origin = now
+                ticks = int((now - stream_origin) / 32e-6)
+                if self.fixed_lick_window:
+                    elapsed = now - stream_origin
+                    high = self.lick and elapsed > 0.02 and (elapsed % 0.08) >= 0.04
+                else:
+                    high = self.lick and 0.03 < now - self.sound.last_cue < 0.10
+                self.push(
+                    timestamped_analog_event(
+                        ticks // 31250,
+                        ticks % 31250,
+                        (320 if high else 0, 10, -10),
+                    )
+                )
+                if self.active_cam_mask and now - last_cam >= 0.01:
+                    last_cam = now
+                    events = b""
+                    if self.active_cam_mask & 1:
+                        events += timestamped_camera_event(0, ticks // 31250, ticks % 31250)
+                    if self.active_cam_mask & 2:
+                        events += timestamped_camera_event(1, ticks // 31250, ticks % 31250)
+                    if events:
+                        self.push(events)
+
+
+def test_taskdesigner_window_maximizable_and_resizable(tmp_path):
+    """Taskdesigner exposes native maximize/minimize buttons, size grip, and responsive sizing."""
+    app = _qt_app()
+    dialog = TaskdesignerDialog(RecorderSettings(data_root=str(tmp_path)), initial_program="starter")
+    try:
+        flags = dialog.windowFlags()
+        assert bool(flags & QtCore.Qt.WindowMaximizeButtonHint)
+        assert bool(flags & QtCore.Qt.WindowMinimizeButtonHint)
+        assert bool(flags & QtCore.Qt.WindowCloseButtonHint)
+        assert dialog.isSizeGripEnabled()
+
+        dialog.show()
+        app.processEvents()
+        dialog.resize(820, 560)
+        app.processEvents()
+        assert dialog.width() >= 820 and dialog.height() >= 560
+        assert dialog._save_use_btn.isVisible() and dialog._close_btn.isVisible()
+
+        dialog.showMaximized()
+        app.processEvents()
+        dialog.resize(1920, 1080)
+        app.processEvents()
+        assert dialog.width() >= 1920 and dialog.height() >= 1080
+        assert dialog._main_tabs.isVisible() and dialog._go_step2_btn.isVisible()
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+def test_secondary_board_dual_harp_execution_and_b2_piezo_stream(tmp_path):
+    """Test B2 scanning, FW>=3.4 per board, B2:ADC0 live trace/licks, dual-board E2E & rollback."""
+    app = _qt_app()
+    base = RecorderSettings(data_root=str(tmp_path))
+    dialog = TaskdesignerDialog(base, initial_program="starter")
+    try:
+        dialog.show()
+        app.processEvents()
+
+        boards = [
+            {
+                "port": "COM5",
+                "status": "connected",
+                "who_am_i": 1216,
+                "board_name": "Harp Behavior",
+                "firmware": "2.5",
+                "board_serial": "101",
+                "usb_serial": "",
+                "p2_dio_supported": False,
+                "error": "",
+                "description": "",
+            },
+            {
+                "port": "COM7",
+                "status": "connected",
+                "who_am_i": 1216,
+                "board_name": "Harp Behavior",
+                "firmware": "3.4",
+                "board_serial": "202",
+                "usb_serial": "",
+                "p2_dio_supported": True,
+                "error": "",
+                "description": "",
+            },
+            {
+                "port": "COM3",
+                "status": "connected",
+                "who_am_i": 1280,
+                "board_name": "Harp Sound Card",
+                "firmware": "2.0",
+                "board_serial": "303",
+                "usb_serial": "",
+                "p2_dio_supported": None,
+                "error": "",
+                "description": "",
+            },
+        ]
+        dialog.scan_harp_boards(boards=boards)
+        dialog._boards_table.selectRow(1)
+        dialog._assign_selected_board_port("secondary")
+        app.processEvents()
+        assert dialog._secondary_enabled_check.isChecked()
+        assert dialog._secondary_port_edit.text() == "COM7"
+        assert set(dialog._secondary_port_cards) == set(SECONDARY_REGISTERABLE_PORTS)
+
+        # Register B2:ADC0, B2:LED0, B2:P0, B2:P2 DIO and verify per-board firmware check
+        for pk in ("B2:ADC0", "B2:LED0", "B2:P0", "B2:P2 DIO"):
+            if not dialog._secondary_port_cards[pk].isChecked():
+                dialog._secondary_port_cards[pk].click()
+        app.processEvents()
+
+        row_task = CustomTaskDefinition(
+            id="b2_dual_task",
+            name="Dual Board B2 Lick Opto",
+            trials=1,
+            seed=5,
+            initial_delay_s=0.0,
+            post_trial_s=0.03,
+            do3_enabled=False,
+            secondary_behavior_enabled=True,
+            secondary_behavior_port="COM7",
+            registered_ports=("DO0", "DO1", "B2:ADC0", "B2:LED0", "B2:P0", "B2:P2 DIO"),
+            steps=(
+                TaskStep(
+                    id="wait_b2_lick",
+                    name="Await B2 Piezo",
+                    kind="Await response",
+                    sensor="B2:ADC0",
+                    duration_ms=250.0,
+                ),
+                TaskStep(
+                    id="branch",
+                    name="Lick?",
+                    kind="Branch",
+                    true_target="b2_reward",
+                    false_target="b2_opto",
+                ),
+                TaskStep(
+                    id="b2_reward",
+                    name="B2 Reward",
+                    kind="Reward",
+                    output="B2:P0",
+                    duration_ms=20.0,
+                ),
+                TaskStep(
+                    id="b2_opto",
+                    name="B2 LED0 Train",
+                    kind="Optical train",
+                    output="B2:LED0",
+                    duration_ms=5.0,
+                    interval_ms=25.0,
+                    pulse_count=2,
+                    voltage_v=2.10,
+                ),
+            ),
+        )
+        assert row_task.validate(enabled_cameras=set()) == []
+        assert row_task.requires_secondary_piezo
+        assert not row_task.requires_primary_piezo
+        assert row_task.uses_secondary_board
+
+        # Per-board FW mapping: B2:P2 DIO on FW 3.4 shows no FW warning while P2 DIO on COM5 FW 2.5 does
+        map_rows = {
+            r["port"]: r
+            for r in describe_task_port_mapping(
+                row_task,
+                dataclasses.replace(dialog.updated_settings(), secondary_behavior_port="COM7"),
+                discovered_boards=boards,
+            )
+        }
+        assert map_rows["P2 DIO"]["status"] != "Firmware Warning" or not map_rows["P2 DIO"]["registered"]
+        assert "FW 3.4" in map_rows["B2:P2 DIO"]["assigned_board"]
+        assert map_rows["B2:P2 DIO"]["status"] != "Firmware Warning"
+
+        sound_wire = TaskSoundWire()
+        b1_wire = _DualBoardWire(sound_wire, lick=False)
+        b2_wire = _DualBoardWire(sound_wire, lick=True, fixed_lick_window=True)
+        wires = {"COM5": b1_wire, "COM7": b2_wire}
+
+        def harp_factory(port, channels, session, **kwargs):
+            return HarpCameraController(
+                port,
+                channels,
+                session,
+                **kwargs,
+                serial_factory=lambda p, **_kw: wires[p],
+                heartbeat_interval_s=0.05,
+                clear_reply_timeout_s=0.05,
+            )
+
+        run_settings = dataclasses.replace(
+            base,
+            program=row_task.program_key,
+            secondary_behavior_port="COM7",
+            cameras=tuple(dataclasses.replace(c, enabled=False) for c in base.cameras),
+            piezo=dataclasses.replace(base.piezo, enabled=False),
+            secondary_piezo=dataclasses.replace(base.secondary_piezo, enabled=True),
+            custom_tasks={row_task.id: row_task},
+        )
+        controller = RecordingController(
+            camera_factory=FakeCapture,
+            harp_factory=harp_factory,
+            sound_factory=lambda port: SoundCard(port, serial_factory=lambda *_a, **_k: sound_wire),
+        )
+        try:
+            assert controller.start_recording(run_settings)
+            wait_state(controller, ControllerState.RECORDING, timeout=4.0)
+            wait_until(
+                lambda: controller.secondary_piezo_snapshot(max_points=100)["sample_count"] > 0,
+                timeout=3.0,
+            )
+            wait_state(controller, ControllerState.IDLE, timeout=10.0)
+            folder, summary = finished(tmp_path)
+            assert summary["result"] == "completed", summary
+            assert (folder / "B2_PiezoTrace.csv").exists()
+            assert (folder / "B2_P0Pulses.csv").exists()
+            assert (folder / "B2_LED0Pulses.csv").exists()
+            assert (folder / "StateTransitions.csv").exists()
+            assert summary["trials"]["completed_trials"] == 1
+            assert summary["secondary_piezo"]["sample_count"] > 0
+            b2_p0_rows = rows(folder / "B2_P0Pulses.csv")
+            assert len(b2_p0_rows) == 1
+
+            # MainWindow renders Secondary Piezo plot and polls live B2 snapshot
+            win = MainWindow(
+                controller=controller,
+                initial_settings=run_settings,
+                settings_path=tmp_path / "settings.json",
+                layout_path_override=tmp_path / "layout.json",
+            )
+            try:
+                win.show()
+                app.processEvents()
+                assert not win._secondary_piezo_panel.isHidden()
+                fake_sec_snap = {
+                    "enabled": True,
+                    "sample_count": 25,
+                    "effective_rate_hz": 1000.0,
+                    "last_voltage_v": 0.25,
+                    "times": [0.001 * i for i in range(25)],
+                    "volts": [0.02 * (i % 5) for i in range(25)],
+                    "error": "",
+                }
+                orig_sec_snap = controller.secondary_piezo_snapshot
+                controller.secondary_piezo_snapshot = lambda **_k: fake_sec_snap
+                win._refresh(force_text=True)
+                app.processEvents()
+                assert "1000.0 Hz" in win._secondary_piezo_metrics.text()
+                assert "25 samples" in win._secondary_piezo_metrics.text()
+                controller.secondary_piezo_snapshot = orig_sec_snap
+            finally:
+                win.close()
+                app.processEvents()
+        finally:
+            controller.shutdown()
+
+        # Startup failure when secondary board raises must roll back B1 & cameras cleanly
+        fail_b1 = _DualBoardWire(sound_wire, lick=False)
+
+        def fail_harp_factory(port, channels, session, **kwargs):
+            def _open_ser(p, **_kw):
+                if p == "COM7":
+                    raise IOError("Secondary board offline")
+                return fail_b1
+
+            return HarpCameraController(
+                port,
+                channels,
+                session,
+                **kwargs,
+                serial_factory=_open_ser,
+                clear_reply_timeout_s=0.05,
+            )
+
+        err_ctl = RecordingController(
+            camera_factory=FakeCapture,
+            harp_factory=fail_harp_factory,
+        )
+        errors: list[str] = []
+        err_ctl.error_message.connect(errors.append, QtCore.Qt.DirectConnection)
+        try:
+            assert err_ctl.start_recording(dataclasses.replace(run_settings, session_name="fail_b2"))
+            wait_state(err_ctl, ControllerState.IDLE, timeout=8.0)
+            app.processEvents()
+            assert any("Secondary board offline" in msg for msg in errors)
+            assert fail_b1.closed
+        finally:
+            err_ctl.shutdown()
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+def test_cross_board_native_camera_triggers_and_free_do0_ttl(tmp_path):
+    """Cam 0->DO1 (B1), Cam 1->B2:DO0 (B2), non-native triggers blocked, unused DO0 emits 5V TTL."""
+    app = _qt_app()
+
+    # Non-native camera trigger ports must be rejected
+    bad_cam = CameraSettings(
+        channel=0, enabled=True, serial="111", frame_rate_hz=100, exposure_us=0.0, roi=None, trigger_port="DO2"
+    )
+    assert any("native" in err.lower() for err in bad_cam.validate())
+
+    dialog = TaskdesignerDialog(RecorderSettings(data_root=str(tmp_path)), initial_program="starter")
+    try:
+        dialog.show()
+        app.processEvents()
+        dialog._secondary_enabled_check.setChecked(True)
+        dialog._secondary_port_edit.setText("COM7")
+        dialog._commit_task_fields()
+        app.processEvents()
+
+        # Assign Cam 0 to DO1 and Cam 1 to B2:DO0 -> DO0 becomes free 5V TTL!
+        dialog._cam_trigger_combo[0].setCurrentIndex(dialog._cam_trigger_combo[0].findData("DO1"))
+        dialog._cam_trigger_combo[1].setCurrentIndex(dialog._cam_trigger_combo[1].findData("B2:DO0"))
+        dialog._port_cards["DO0"].setChecked(True)
+        if not dialog._port_cards["DO0"].isChecked():
+            dialog._port_cards["DO0"].click()
+        else:
+            dialog._toggle_port_registered("DO0", True)
+        app.processEvents()
+
+        task_reg = set(dialog.current_task().registered_ports or ())
+        triggers = dialog._active_camera_trigger_ports()
+        assert triggers == {"DO1", "B2:DO0"}
+        ttl_choices = allowed_channels_for_kind("TTL pulse", task_reg, camera_trigger_ports=triggers)
+        assert "DO0" in ttl_choices
+        assert "DO1" not in ttl_choices
+        assert "B2:DO0" not in ttl_choices
+    finally:
+        dialog.close()
+        app.processEvents()
+
+    # Driving an active camera trigger pin in a step must fail validation
+    conflict_task = CustomTaskDefinition(
+        id="cam_conflict",
+        name="Trigger Conflict",
+        trials=1,
+        do3_enabled=False,
+        registered_ports=("DO1", "B2:DO0"),
+        camera_trigger_ports={0: "DO1", 1: "B2:DO0"},
+        steps=(TaskStep(id="bad", name="Drive trig", kind="TTL pulse", output="DO1", duration_ms=10.0),),
+    )
+    assert any("camera 0 trigger" in err.lower() for err in conflict_task.validate(enabled_cameras={0, 1}))
+
+    # Execute simulated session: Cam 0 on B1:DO1 (CAMERA1_FRAME), Cam 1 on B2:DO0 (CAMERA0_FRAME), DO0 TTL
+    cross_task = CustomTaskDefinition(
+        id="cross_cam_do0_ttl",
+        name="Cross-Board Cam + Free DO0 TTL",
+        trials=1,
+        seed=9,
+        initial_delay_s=0.0,
+        post_trial_s=0.02,
+        do3_enabled=False,
+        secondary_behavior_enabled=True,
+        secondary_behavior_port="COM7",
+        registered_ports=("DO0", "DO1", "B2:DO0"),
+        camera_trigger_ports={0: "DO1", 1: "B2:DO0"},
+        steps=(
+            TaskStep(
+                id="do0_ttl",
+                name="DO0 TTL",
+                kind="TTL pulse",
+                output="DO0",
+                duration_ms=15.0,
+                pulse_count=2,
+                interval_ms=30.0,
+            ),
+        ),
+    )
+    assert cross_task.validate(enabled_cameras={0, 1}) == []
+
+    sound_wire = TaskSoundWire()
+    b1_wire = _DualBoardWire(sound_wire, lick=False)
+    b2_wire = _DualBoardWire(sound_wire, lick=False)
+    wires = {"COM5": b1_wire, "COM7": b2_wire}
+    harp_by_board: dict[str, HarpCameraController] = {}
+
+    def harp_factory(port, channels, session, **kwargs):
+        ctrl = HarpCameraController(
+            port,
+            channels,
+            session,
+            **kwargs,
+            serial_factory=lambda p, **_kw: wires[p],
+            heartbeat_interval_s=0.05,
+            clear_reply_timeout_s=0.05,
+        )
+        harp_by_board[kwargs.get("board_id", "B1")] = ctrl
+        return ctrl
+
+    captures_cv2 = []
+
+    def cam_factory(specs, **kwargs):
+        cams = {
+            s.serial: FakeCamera(
+                s.serial,
+                images=(FakeImage(1_000_000_000), FakeImage(1_000_000_000 + round(1e9 / s.frame_rate_hz))),
+            )
+            for s in specs
+        }
+        cv2 = FakeCv2()
+        cap = SpinnakerRecorder(specs, **kwargs, pyspin=FakePySpin(cams), cv2_module=cv2)
+        captures_cv2.append(cv2)
+        return cap
+
+    base = RecorderSettings(data_root=str(tmp_path))
+    cams = (
+        dataclasses.replace(base.cameras[0], enabled=True, frame_rate_hz=180, trigger_port="DO1"),
+        dataclasses.replace(base.cameras[1], enabled=True, frame_rate_hz=45, trigger_port="B2:DO0"),
+    )
+    settings = dataclasses.replace(
+        base,
+        program=cross_task.program_key,
+        secondary_behavior_port="COM7",
+        cameras=cams,
+        piezo=dataclasses.replace(base.piezo, enabled=False),
+        save_video=False,
+        custom_tasks={cross_task.id: cross_task},
+    )
+    controller = RecordingController(
+        camera_factory=cam_factory,
+        harp_factory=harp_factory,
+        sound_factory=lambda port: SoundCard(port, serial_factory=lambda *_a, **_k: sound_wire),
+    )
+    try:
+        assert controller.start_recording(settings)
+        wait_state(controller, ControllerState.IDLE, timeout=10.0)
+        folder, summary = finished(tmp_path)
+        assert summary["result"] == "completed", summary
+        # B1 drove CAMERA1 (DO1) at 180 Hz for Cam 0; B2 drove CAMERA0 (B2:DO0) at 45 Hz for Cam 1
+        assert b1_wire.freq_writes[Reg.CAMERA1_FREQUENCY] == 180
+        assert b2_wire.freq_writes[Reg.CAMERA0_FREQUENCY] == 45
+        assert summary["do0"]["pulse_total"] == 2
+        assert len(rows(folder / "DO0Pulses.csv")) == 2
+        assert len(rows(folder / "CameraPulses_cam0.csv")) >= 1
+        assert len(rows(folder / "CameraPulses_cam1.csv")) >= 1
+    finally:
+        controller.shutdown()
+
+
+def test_per_camera_record_vs_preview_and_mainwindow_sync(tmp_path, monkeypatch):
+    """Per-camera Record vs Preview syncs through MainWindow._open_taskdesigner and writes only recorded videos."""
+    app = _qt_app()
+    base = RecorderSettings(data_root=str(tmp_path), video_encoder=VIDEO_ENCODER_FMP4_AVI)
+    dialog = TaskdesignerDialog(base, initial_program="starter")
+    try:
+        dialog.show()
+        app.processEvents()
+        dialog._behavior_port_edit.setText("COM5")
+        dialog._secondary_enabled_check.setChecked(True)
+        dialog._secondary_port_edit.setText("COM7")
+        dialog._sound_port_edit.setText("COM4")
+        # Cam 0 Record @ 120 Hz on DO0; Cam 1 Preview-only @ 50 Hz on B2:DO1
+        dialog._cam_enabled[0].setChecked(True)
+        dialog._cam_mode_combo[0].setCurrentIndex(dialog._cam_mode_combo[0].findData(True))
+        dialog._cam_fps[0].setValue(120)
+        dialog._cam_serial[0].setText("CAM0SER")
+        dialog._cam_trigger_combo[0].setCurrentIndex(dialog._cam_trigger_combo[0].findData("DO0"))
+
+        dialog._cam_enabled[1].setChecked(True)
+        dialog._cam_mode_combo[1].setCurrentIndex(dialog._cam_mode_combo[1].findData(False))
+        dialog._cam_fps[1].setValue(50)
+        dialog._cam_serial[1].setText("CAM1SER")
+        dialog._cam_trigger_combo[1].setCurrentIndex(dialog._cam_trigger_combo[1].findData("B2:DO1"))
+
+        if not dialog._secondary_port_cards["B2:ADC0"].isChecked():
+            dialog._secondary_port_cards["B2:ADC0"].click()
+        dialog._saved_requested = True
+        dialog.selected_program_key = dialog.current_task().program_key
+        app.processEvents()
+
+        # Verify MainWindow._open_taskdesigner() syncs every updated field cleanly
+        win = MainWindow(
+            controller=RecordingController(camera_factory=FakeCapture, harp_factory=FakeHarp),
+            initial_settings=base,
+            settings_path=tmp_path / "settings.json",
+            layout_path_override=tmp_path / "layout.json",
+        )
+        try:
+            class _AcceptedProxy:
+                def __init__(self, real_dialog):
+                    self._d = real_dialog
+                    self.selected_program_key = real_dialog.selected_program_key
+
+                def exec(self):
+                    return QtWidgets.QDialog.Accepted
+
+                def updated_settings(self, *, select_current=True):
+                    return self._d.updated_settings(select_current=select_current)
+
+            monkeypatch.setattr("two_camera.gui.TaskdesignerDialog", lambda *_a, **_k: _AcceptedProxy(dialog))
+            win._open_taskdesigner()
+            app.processEvents()
+
+            assert win._behavior_port.text() == "COM5"
+            assert win._secondary_behavior_port.text() == "COM7"
+            assert win._sound_port.text() == "COM4"
+            assert win._camera_controls[0].value().serial == "CAM0SER"
+            assert win._camera_controls[0].value().frame_rate_hz == 120
+            assert win._camera_controls[0].value().save_video is True
+            assert win._camera_controls[1].value().save_video is False
+            assert win._camera_controls[1].trigger_port == "B2:DO1"
+            assert win._secondary_piezo_panel.isChecked()
+            assert not win._secondary_piezo_panel.isHidden()
+
+            synced = win._collect_settings()
+            assert synced.camera_saves_video(synced.cameras[0]) is True
+            assert synced.camera_saves_video(synced.cameras[1]) is False
+            assert synced.secondary_piezo.enabled is True
+        finally:
+            win.close()
+            app.processEvents()
+    finally:
+        dialog.close()
+        app.processEvents()
+
+    # Verify real SpinnakerRecorder writes video+timestamps ONLY for Cam 0, never Cam 1
+    mixed_task = CustomTaskDefinition(
+        id="mixed_cam_mode",
+        name="Mixed Cam Mode",
+        trials=1,
+        post_trial_s=0.02,
+        do3_enabled=False,
+        registered_ports=("DO0", "B2:DO1", "B2:ADC0"),
+        camera_trigger_ports={0: "DO0", 1: "B2:DO1"},
+        secondary_behavior_enabled=True,
+        secondary_behavior_port="COM7",
+        steps=(TaskStep(id="w", name="Wait", kind="Wait", duration_ms=40.0),),
+    )
+    sound_wire = TaskSoundWire()
+    wires = {
+        "COM5": _DualBoardWire(sound_wire, lick=False),
+        "COM7": _DualBoardWire(sound_wire, lick=False),
+    }
+    cv2 = FakeCv2()
+
+    def cam_factory(specs, **kwargs):
+        cams = {
+            s.serial: FakeCamera(
+                s.serial,
+                images=(FakeImage(1_000_000_000), FakeImage(1_020_000_000)),
+            )
+            for s in specs
+        }
+        return SpinnakerRecorder(specs, **kwargs, pyspin=FakePySpin(cams), cv2_module=cv2)
+
+    mixed_settings = dataclasses.replace(
+        base,
+        program=mixed_task.program_key,
+        secondary_behavior_port="COM7",
+        save_video=True,
+        cameras=(
+            dataclasses.replace(base.cameras[0], enabled=True, frame_rate_hz=120, trigger_port="DO0", save_video=True),
+            dataclasses.replace(base.cameras[1], enabled=True, frame_rate_hz=50, trigger_port="B2:DO1", save_video=False),
+        ),
+        piezo=dataclasses.replace(base.piezo, enabled=False),
+        secondary_piezo=dataclasses.replace(base.secondary_piezo, enabled=True),
+        custom_tasks={mixed_task.id: mixed_task},
+    )
+    ctl = RecordingController(
+        camera_factory=cam_factory,
+        harp_factory=lambda port, channels, session, **kw: HarpCameraController(
+            port,
+            channels,
+            session,
+            **kw,
+            serial_factory=lambda p, **_k: wires[p],
+            clear_reply_timeout_s=0.05,
+        ),
+        sound_factory=lambda port: SoundCard(port, serial_factory=lambda *_a, **_k: sound_wire),
+    )
+    try:
+        assert ctl.start_recording(mixed_settings)
+        wait_state(ctl, ControllerState.IDLE, timeout=10.0)
+        folder, summary = finished(tmp_path)
+        assert summary["result"] == "completed", summary
+        assert len(cv2.calls) == 1
+        assert summary["cameras"]["0"]["save_video"] is True
+        assert summary["cameras"]["1"]["save_video"] is False
+        assert (folder / "VideoTimestamps_cam0.csv").exists()
+        assert not (folder / "VideoTimestamps_cam1.csv").exists()
+        assert (folder / "CameraPulses_cam0.csv").exists()
+        assert (folder / "CameraPulses_cam1.csv").exists()
+    finally:
+        ctl.shutdown()
+
+
+def test_assigned_devices_and_custom_csv_filenames_roundtrip(tmp_path):
+    """Per-port device names and renamable CSVs display in UI, round-trip JSON, validate, and write to disk."""
+    app = _qt_app()
+    task = CustomTaskDefinition(
+        id="dev_csv_task",
+        name="Named Devices & CSVs",
+        trials=1,
+        post_trial_s=0.02,
+        do3_enabled=False,
+        secondary_behavior_enabled=True,
+        secondary_behavior_port="COM7",
+        registered_ports=("LED0", "P0", "B2:ADC0"),
+        port_devices={"LED0": "473nm ChR2 Laser", "P0": "Sucrose Valve", "B2:ADC0": "Secondary Lick Sensor"},
+        csv_filenames={
+            "LED0": "BlueLaser.csv",
+            "P0": "SucroseValve.csv",
+            "B2:ADC0": "LickB2.csv",
+            "trials": "SessionTrials.csv",
+            "task_events": "EventsLog.csv",
+            "state_transitions": "StatesLog.csv",
+            "cam0_pulses": "Cam0Trig.csv",
+        },
+        steps=(
+            TaskStep(id="opto", name="Opto", kind="Optical train", output="LED0", duration_ms=5.0, interval_ms=25.0, pulse_count=2, voltage_v=2.0),
+            TaskStep(id="rew", name="Reward", kind="Reward", output="P0", duration_ms=15.0),
+        ),
+    )
+    assert task.validate(enabled_cameras=set()) == []
+
+    # Invalid & duplicate CSV filenames must fail validation
+    bad_chars = dataclasses.replace(task, csv_filenames={**task.csv_filenames, "LED0": "../evil.csv"})
+    assert any("csv filename" in err.lower() for err in bad_chars.validate(enabled_cameras=set()))
+    bad_win = dataclasses.replace(task, csv_filenames={**task.csv_filenames, "LED0": "CON.csv"})
+    assert any("reserved windows" in err.lower() for err in bad_win.validate(enabled_cameras=set()))
+    dup_csv = dataclasses.replace(task, csv_filenames={**task.csv_filenames, "LED0": "Shared.csv", "P0": "shared.csv"})
+    assert any("duplicate csv filename" in err.lower() for err in dup_csv.validate(enabled_cameras=set()))
+
+    # JSON export -> import preserves device labels and CSV filenames
+    json_file = tmp_path / "dev_csv_task.json"
+    save_task_file(json_file, task)
+    reloaded = load_task_file(json_file)
+    assert reloaded.port_devices == task.port_devices
+    assert reloaded.csv_filenames == task.csv_filenames
+
+    settings = RecorderSettings(
+        data_root=str(tmp_path),
+        program=task.program_key,
+        secondary_behavior_port="COM7",
+        custom_tasks={task.id: task},
+    )
+    dialog = TaskdesignerDialog(settings, initial_program=task.program_key)
+    try:
+        dialog.show()
+        app.processEvents()
+        col7_led0 = next(
+            dialog._port_map_table.item(r, 7).text()
+            for r in range(dialog._port_map_table.rowCount())
+            if dialog._port_map_table.item(r, 0).text() == "LED0"
+        )
+        assert "473nm ChR2 Laser" in col7_led0 and "BlueLaser.csv" in col7_led0
+
+        dialog._select_step_index(0)
+        app.processEvents()
+        assert dialog._step_output_combo.currentText() == "LED0 — 473nm ChR2 Laser"
+    finally:
+        dialog.close()
+        app.processEvents()
+
+    # E2E simulated execution writes the renamed CSV files
+    sound_wire = TaskSoundWire()
+    wires = {
+        "COM5": _DualBoardWire(sound_wire, lick=False),
+        "COM7": _DualBoardWire(sound_wire, lick=False),
+    }
+    run_settings = dataclasses.replace(
+        settings,
+        cameras=tuple(dataclasses.replace(c, enabled=False) for c in settings.cameras),
+        piezo=dataclasses.replace(settings.piezo, enabled=False),
+        secondary_piezo=dataclasses.replace(settings.secondary_piezo, enabled=True),
+    )
+    ctl = RecordingController(
+        camera_factory=FakeCapture,
+        harp_factory=lambda port, channels, session, **kw: HarpCameraController(
+            port,
+            channels,
+            session,
+            **kw,
+            serial_factory=lambda p, **_k: wires[p],
+            clear_reply_timeout_s=0.05,
+        ),
+        sound_factory=lambda port: SoundCard(port, serial_factory=lambda *_a, **_k: sound_wire),
+    )
+    try:
+        assert ctl.start_recording(run_settings)
+        wait_state(ctl, ControllerState.IDLE, timeout=10.0)
+        folder, summary = finished(tmp_path)
+        assert summary["result"] == "completed", summary
+        for custom_name in ("BlueLaser.csv", "SucroseValve.csv", "LickB2.csv", "SessionTrials.csv", "EventsLog.csv", "StatesLog.csv"):
+            assert (folder / custom_name).exists(), f"Missing {custom_name}"
+    finally:
+        ctl.shutdown()
+
+
+def test_port_capability_guardrails_and_com_conflict_validation(tmp_path):
+    """Port capabilities hide voltage on fixed pins, clamp widths, reject overrides & COM conflicts."""
+    app = _qt_app()
+    task = CustomTaskDefinition(
+        id="caps_check",
+        name="Capability Limits",
+        trials=1,
+        do3_enabled=False,
+        secondary_behavior_enabled=True,
+        secondary_behavior_port="COM7",
+        registered_ports=ALL_BOARD_PORTS,
+        steps=(
+            TaskStep(id="do0", name="DO0 step", kind="TTL pulse", output="DO0", duration_ms=10.0),
+            TaskStep(id="p0", name="P0 step", kind="Reward", output="P0", duration_ms=25.0),
+            TaskStep(id="p2", name="P2 step", kind="Optical train", output="P2 DO", duration_ms=5.0, interval_ms=25.0, pulse_count=2),
+            TaskStep(id="b2_do2", name="B2 DO2", kind="TTL pulse", output="B2:DO2", duration_ms=500.0),
+            TaskStep(id="b2_led", name="B2 LED0", kind="Optical train", output="B2:LED0", duration_ms=5.0, interval_ms=25.0, pulse_count=2, voltage_v=2.5),
+        ),
+    )
+    base = RecorderSettings(
+        data_root=str(tmp_path),
+        program=task.program_key,
+        secondary_behavior_port="COM7",
+        cameras=tuple(dataclasses.replace(c, enabled=False) for c in RecorderSettings().cameras),
+        custom_tasks={task.id: task},
+    )
+    dialog = TaskdesignerDialog(base, initial_program=task.program_key)
+    try:
+        dialog.show()
+        dialog._go_step2_btn.click()
+        app.processEvents()
+
+        # DO0: fixed 5V TTL, hides voltage, clamps [1, 60000]
+        dialog._select_step_index(0)
+        app.processEvents()
+        assert dialog._step_voltage_spin.isHidden()
+        assert dialog._step_duration_spin.minimum() == pytest.approx(1.0)
+        assert dialog._step_duration_spin.maximum() == pytest.approx(60_000.0)
+        assert "Fixed 5 V" in dialog._step_port_limit_label.text()
+
+        # P0: 12V/1A warning, hides voltage, clamps [1, 60000]
+        dialog._select_step_index(1)
+        app.processEvents()
+        assert dialog._step_voltage_spin.isHidden()
+        assert "12 V" in dialog._step_port_limit_label.text()
+
+        # P2 DO: optical min 2ms, hides voltage
+        dialog._select_step_index(2)
+        app.processEvents()
+        assert dialog._step_voltage_spin.isHidden()
+        assert dialog._step_duration_spin.minimum() == pytest.approx(2.0)
+
+        # B2:DO2: max 86,400,000 ms, hides voltage
+        dialog._select_step_index(3)
+        app.processEvents()
+        assert dialog._step_voltage_spin.isHidden()
+        assert dialog._step_duration_spin.maximum() == pytest.approx(86_400_000.0)
+
+        # B2:LED0: reveals 0.10-5.00 V DAC voltage
+        dialog._select_step_index(4)
+        app.processEvents()
+        assert not dialog._step_voltage_spin.isHidden()
+        assert dialog._step_voltage_spin.minimum() == pytest.approx(0.10)
+        assert dialog._step_voltage_spin.maximum() == pytest.approx(5.00)
+    finally:
+        dialog.close()
+        app.processEvents()
+
+    # Override of voltage_v on fixed-voltage DO0 step is rejected by validate()
+    bad_ov = dataclasses.replace(
+        task,
+        trial_types=(TaskTrialType(name="IllegalV", weight=1.0, overrides={"do0": {"voltage_v": 3.3}}),),
+    )
+    assert any("fixed-voltage" in err.lower() for err in bad_ov.validate(enabled_cameras=set()))
+
+    # Optical train pulse < 2 ms is rejected
+    bad_width = dataclasses.replace(
+        task,
+        steps=(TaskStep(id="p2", name="Short P2", kind="Optical train", output="P2 DO", duration_ms=1.0, interval_ms=10.0, pulse_count=2),),
+    )
+    assert any("2–60,000 ms" in err for err in bad_width.validate(enabled_cameras=set()))
+
+    # Duplicate COM ports rejected by RecorderSettings
+    assert any("differ from Primary" in e for e in dataclasses.replace(base, secondary_behavior_port="COM5").validate())
+    assert any("required when secondary" in e for e in dataclasses.replace(base, secondary_behavior_port="").validate())
+    assert get_port_capability("B2:DO0").fixed_voltage_v == pytest.approx(5.0)
+    assert not get_port_capability("DO2").can_camera_trigger
+
+
+def test_taskdesigner_optical_train_b2_do2_hardware_pwm_burst(tmp_path):
+    """Taskdesigner Optical train targeting B2:DO2 runs as Hardware PWM burst on COM6 and restores registers."""
+    from .test_optical import OpticalWire
+
+    b1_wire = OpticalWire()
+    b2_wire = OpticalWire()
+    b2_orig_mask = b2_wire.pulse_mask
+    opened_ports = []
+
+    def harp_factory(port, *args, **kwargs):
+        opened_ports.append(port)
+        wire = b2_wire if port == "COM6" else b1_wire
+        return HarpCameraController(port, *args, **kwargs, serial_factory=lambda *a, **k: wire, clear_reply_timeout_s=0.05)
+
+    task = CustomTaskDefinition(
+        id="td_b2_pwm",
+        name="Taskdesigner B2 PWM",
+        trials=1,
+        registered_ports=("DO3", "B2:DO2"),
+        do3_enabled=False,
+        post_trial_s=0.02,
+        steps=(
+            TaskStep(
+                id="b2_step",
+                name="B2 Train",
+                kind="Optical train",
+                output="B2:DO2",
+                duration_ms=20.0,
+                interval_ms=40.0,
+                pulse_count=3,
+            ),
+        ),
+        trial_types=(TaskTrialType(name="Stim", weight=1.0),),
+    )
+    base = RecorderSettings(
+        data_root=str(tmp_path),
+        program=task.program_key,
+        custom_tasks={task.id: task},
+        secondary_behavior_port="COM6",
+    )
+    settings = dataclasses.replace(
+        base,
+        cameras=tuple(dataclasses.replace(c, enabled=False) for c in base.cameras),
+    )
+    controller = RecordingController(camera_factory=FakeCapture, harp_factory=harp_factory)
+    try:
+        assert controller.start_recording(settings)
+        wait_state(controller, ControllerState.IDLE, timeout=5)
+        folder, summary = finished(tmp_path)
+        assert summary["result"] == "completed", summary
+        assert set(opened_ports) == {"COM5", "COM6"}
+        assert len(b2_wire.pwm_starts) == 1
+        assert b2_wire.pwm_stops
+        assert not b2_wire.pwm_running
+        assert b2_wire.pulse_mask == b2_orig_mask
+        assert (folder / "B2_DO2Pulses.csv").exists()
+        with (folder / "B2_DO2Pulses.csv").open(newline="") as fh:
+            assert len(list(csv.DictReader(fh))) == 3
+    finally:
+        controller.shutdown()
+

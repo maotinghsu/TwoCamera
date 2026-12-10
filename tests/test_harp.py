@@ -33,6 +33,12 @@ class FakeSerial:
         self._lock = threading.Lock()
         self.closed = False
         self.reset_count = 0
+        self.registers: dict[int, int] = {
+            int(Reg.OUTPUT_PULSE_ENABLE): 0x3018,
+            **{r: 500 for r in range(int(Reg.PULSE_DO_PORT0), int(Reg.PULSE_DO3) + 1)},
+            **{r: 3000 for r in range(int(Reg.PWM_FREQUENCY_DO0), int(Reg.PWM_FREQUENCY_DO3) + 1)},
+            **{r: 50 for r in range(int(Reg.PWM_DUTY_CYCLE_DO0), int(Reg.PWM_DUTY_CYCLE_DO3) + 1)},
+        }
 
     @property
     def in_waiting(self):
@@ -46,12 +52,22 @@ class FakeSerial:
         return data
 
     def write(self, data):
-        self.writes.append(bytes(data))
+        frame = bytes(data)
+        self.writes.append(frame)
+        addr = int(frame[2])
         # A real Behavior board echoes accepted output writes. Tests must
         # distinguish serial-driver success from device acceptance.
-        if data[2] in (int(Reg.OUTPUT_SET), int(Reg.OUTPUT_CLEAR)):
-            self.push(bytes(data))
-        return len(data)
+        if addr in (int(Reg.OUTPUT_SET), int(Reg.OUTPUT_CLEAR)):
+            self.push(frame)
+        elif addr in self.registers:
+            is_u8 = addr in range(int(Reg.PWM_DUTY_CYCLE_DO0), int(Reg.PWM_DUTY_CYCLE_DO3) + 1)
+            ptype = PayloadType.U8 if is_u8 else PayloadType.U16
+            if frame[0] == MSG_WRITE:
+                self.registers[addr] = frame[5] if is_u8 else int.from_bytes(frame[5:7], "little")
+            self.push(build_harp_message(frame[0], addr, ptype, self.registers[addr]))
+        elif addr in (int(Reg.PWM_START), int(Reg.PWM_STOP)):
+            self.push(build_harp_message(frame[0], addr, PayloadType.U8, frame[5]))
+        return len(frame)
 
     def flush(self):
         return None
@@ -543,3 +559,40 @@ def test_piezo_ring_buffer_preserves_single_sample_spike_when_downsampled():
         binned["times"][i] <= binned["times"][i + 1]
         for i in range(len(binned["times"]) - 1)
     )
+
+
+def test_trigger_lifecycle_never_resets_serial_and_drains_trailing_events(tmp_path):
+    """Trigger start/frequency/stop never call reset_input_buffer and stop/close drain trailing events."""
+    fake = FakeSerial()
+    session = make_session(tmp_path, channels=(0, 1))
+    controller = HarpCameraController(
+        "COM5",
+        {0, 1},
+        session,
+        piezo=PiezoSettings(enabled=True),
+        serial_factory=lambda *args, **kwargs: fake,
+    )
+    controller.open(t0=time.perf_counter())
+    try:
+        assert fake.reset_count == 0
+        controller.stop_all_outputs()
+        controller.set_frequencies({0: 200, 1: 60})
+        controller.start_selected_outputs()
+        assert fake.reset_count == 0
+
+        # Push trailing camera & piezo events right as trigger stop + drain_s runs.
+        fake.push(
+            timestamped_camera_event(0, 1, 0)
+            + timestamped_camera_event(1, 1, 0)
+            + timestamped_analog_event(1, 31, (150, 0, 0))
+        )
+        controller.stop_all_outputs(drain_s=0.05)
+        fake.push(timestamped_camera_event(0, 2, 0))
+    finally:
+        controller.close()
+
+    assert fake.reset_count == 0
+    assert controller.pulse_counts[0] == 2
+    assert controller.pulse_counts[1] == 1
+    assert controller.diagnostics["piezo"]["sample_count"] == 1
+

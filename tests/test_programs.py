@@ -30,8 +30,29 @@ class BehaviorWire(FakeSerial):
         self.levels = {1: False, 2: False, 3: False}
         self.edges = []
         self.pulse_mask = 0x3018  # P0 + P1 + DO2 + DO3; only P1 or DO3 (in sound TTL mode) may be modified.
+        self.registers[int(Reg.OUTPUT_PULSE_ENABLE)] = self.pulse_mask
         self.fail = None
         self.drop = None
+        self._hw_lock = threading.Lock()
+        self._hw_timers: dict[int, threading.Timer] = {}
+
+    def _cancel_hw_timer(self, channel: int) -> None:
+        timer = self._hw_timers.pop(channel, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _expire_hw(self, channel: int) -> None:
+        with self._hw_lock:
+            self._hw_timers.pop(channel, None)
+            if self.levels.get(channel):
+                self.levels[channel] = False
+                self.edges.append((channel, False, time.perf_counter()))
+
+    def close(self):
+        with self._hw_lock:
+            for ch in list(self._hw_timers):
+                self._cancel_hw_timer(ch)
+        super().close()
 
     def write(self, data):
         frame = bytes(data)
@@ -41,21 +62,35 @@ class BehaviorWire(FakeSerial):
                 return len(frame)
             if frame[0] == 2:
                 self.pulse_mask = int.from_bytes(frame[5:7], "little")
+                self.registers[int(Reg.OUTPUT_PULSE_ENABLE)] = self.pulse_mask
             self.push(build_harp_message(frame[0], Reg.OUTPUT_PULSE_ENABLE, PayloadType.U16, self.pulse_mask))
             return len(frame)
         if frame[2] in (Reg.OUTPUT_SET, Reg.OUTPUT_CLEAR):
             mask = int.from_bytes(frame[5:7], "little")
-            channel = {0x10: 1, 0x1000: 2, 0x2000: 3}[mask]
+            channel = {0x10: 1, 0x1000: 2, 0x2000: 3}.get(mask)
             high = frame[2] == Reg.OUTPUT_SET
-            if self.drop == (channel, high):
-                self.writes.append(frame)
-                return len(frame)
-            if self.fail == (channel, high):
-                self.fail = None
-                raise IOError("simulated trial edge failure")
-            if self.levels[channel] != high:
-                self.edges.append((channel, high, time.perf_counter()))
-            self.levels[channel] = high
+            if channel is not None:
+                if self.drop == (channel, high):
+                    self.writes.append(frame)
+                    return len(frame)
+                if self.fail == (channel, high):
+                    self.fail = None
+                    raise IOError("simulated trial edge failure")
+            now = time.perf_counter()
+            pulse_regs = {1: int(Reg.PULSE_SUPPLY_PORT1), 2: int(Reg.PULSE_DO2), 3: int(Reg.PULSE_DO3)}
+            with self._hw_lock:
+                for ch, bit in ((1, 0x10), (2, 0x1000), (3, 0x2000)):
+                    if mask & bit:
+                        self._cancel_hw_timer(ch)
+                        if self.levels[ch] != high:
+                            self.edges.append((ch, high, now))
+                        self.levels[ch] = high
+                        if high and (self.pulse_mask & bit):
+                            ms = max(1, int(self.registers.get(pulse_regs[ch], 100)))
+                            timer = threading.Timer(ms / 1000.0, self._expire_hw, args=(ch,))
+                            timer.daemon = True
+                            self._hw_timers[ch] = timer
+                            timer.start()
         return super().write(frame)
 
 
@@ -67,6 +102,9 @@ class SoundWire(FakeSerial):
         self.drop_play = False
         self.drop_stop = False
         self.corrupt_prefix = False
+
+    def close(self):
+        super().close()
 
     def write(self, data):
         frame = bytes(data)
@@ -165,7 +203,7 @@ def test_p1_exact_supply_bytes(high, expected):
 @pytest.mark.parametrize("program", [PROGRAM_P1, PROGRAM_SOUND])
 @pytest.mark.parametrize("offset", [-0.04, 0, 0.04])
 def test_complete_paired_trials_shared_clock_offsets_tail_and_do3(tmp_path, program, offset):
-    settings = program_settings(tmp_path, program)
+    settings = program_settings(tmp_path, program, do3_hardware_pwm=False)
     profile = dataclasses.replace(settings.trial_settings, syringe_offset_s=offset)
     settings = dataclasses.replace(settings, p1_trials=profile, sound_trials=profile, duration_s=1)
     wire, sound_wire = BehaviorWire(), SoundWire()
@@ -310,7 +348,7 @@ def test_shared_preview_p1_test_preserves_stream_and_restores_configuration():
         result = harp.run_test_pulse(channel=1, width_s=0.025, stop_event=threading.Event())
         assert result["completed"]
         wait_until(lambda: harp.diagnostics["piezo"]["sample_count"] == 1)
-        assert wire.pulse_mask == 0x3008
+        assert wire.pulse_mask == 0x3018
         assert wire.reset_count == resets
         assert [c for c, high, _ in wire.edges if high] == [1]
     finally:
@@ -427,7 +465,7 @@ def test_sound_open_failure_never_arms_camera(tmp_path):
 
 
 def test_zero_delay_trial_not_postponed_by_do3_start_marker(tmp_path):
-    settings = program_settings(tmp_path, do3_pulse_width_ms=200, do3_interval_s=1)
+    settings = program_settings(tmp_path, do3_pulse_width_ms=200, do3_interval_s=1, do3_hardware_pwm=False)
     settings = dataclasses.replace(settings, p1_trials=dataclasses.replace(settings.p1_trials,
         initial_delay_s=0, total_trials=1, syringe_offset_s=0, post_trial_s=0.5))
     wire = BehaviorWire()
@@ -437,6 +475,7 @@ def test_zero_delay_trial_not_postponed_by_do3_start_marker(tmp_path):
         wait_state(controller, ControllerState.RECORDING, timeout=4)
         p1_start = next(t for c, high, t in wire.edges if c == 1 and high)
         marker_start = next(t for c, high, t in wire.edges if c == 3 and high)
+        wait_until(lambda: any(c == 3 and not high for c, high, _ in wire.edges), timeout=2)
         marker_end = next(t for c, high, t in wire.edges if c == 3 and not high)
         assert p1_start < marker_end
         assert abs(p1_start - marker_start) < 0.05

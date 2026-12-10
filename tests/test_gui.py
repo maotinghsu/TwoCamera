@@ -384,7 +384,8 @@ def test_main_window_contains_setup_preview_and_recording_controls(tmp_path):
     assert window._do3_enabled.isChecked()
     assert window._test_do3_button.text() == "Test DO3 Pulse"
     assert window._do3_width.value() == 100
-    assert window._do3_interval.value() == 10.0
+    assert window._do3_interval.value() == 1.0
+    assert window._do3_hardware_pwm.isChecked()
     assert window._do3_width.isEnabled()
     assert not window._do2_single_delay.isEnabled()
     assert window._do2_single_delay.value() == 30.0
@@ -400,7 +401,8 @@ def test_main_window_contains_setup_preview_and_recording_controls(tmp_path):
     assert not collected.do2_enabled
     assert collected.do3_enabled
     assert collected.do3_pulse_width_ms == 100
-    assert collected.do3_interval_s == 10.0
+    assert collected.do3_interval_s == 1.0
+    assert collected.do3_hardware_pwm is True
     assert collected.piezo.enabled is True
     assert len([widget for widget in app.topLevelWidgets() if widget.isVisible()]) == 1
 

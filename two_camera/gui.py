@@ -20,18 +20,25 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .controller import ControllerState, RecordingController
 from .behavior_gui import BehavioralEditor, BehavioralDashboard
 from .harp import HarpCameraController
-from .optical_gui import OpticalChannelControls
+from .optical_gui import OpticalChannelControls, OpticalPwmBurstControls
 from .taskdesigner import (
+    ALL_BOARD_PORTS,
     ALL_REGISTERABLE_PORTS,
     CHANNEL_NAME_TO_ID,
     CUSTOM_PROGRAM_PREFIX,
     CustomTaskDefinition,
     DO3_TASK_MODES,
+    ALL_OPTICAL_OUTPUT_CHANNELS,
     LED_OUTPUT_CHANNELS,
-    OPTICAL_OUTPUT_CHANNELS,
     REWARD_OUTPUT_CHANNELS,
+    SECONDARY_TASK_OUTPUT_CHANNELS,
     TASK_OUTPUT_CHANNELS,
     TaskStep,
+    format_port_display,
+    get_port_capability,
+    is_led_port,
+    is_secondary_port,
+    port_to_channel_id,
     save_task_file,
 )
 from .taskdesigner_gui import TaskdesignerDialog, prompt_taskdesigner_on_startup
@@ -47,6 +54,12 @@ from .settings import (
     PROGRAM_GONOGO,
     PROGRAM_AUDITORY,
     PROGRAM_OPTICAL,
+    B2_DO0,
+    B2_DO1,
+    B2_DO2,
+    B2_DO3,
+    B2_PWM_CHANNELS,
+    B2_PWM_LABELS,
     P2_DO,
     P2_DIO,
     LED0,
@@ -62,6 +75,8 @@ from .settings import (
     SOUND_TRIAL_ORDERS,
     VIDEO_ENCODERS,
     config_path,
+    do3_pwm_params,
+    hw_pulse_width_ms,
     layout_path,
     led_voltage_to_current_ma,
     load_settings,
@@ -123,13 +138,16 @@ class CameraControls(QtWidgets.QWidget):
     def __init__(self, camera: CameraSettings, parent=None) -> None:
         super().__init__(parent)
         self.channel = camera.channel
+        self.trigger_port = camera.trigger_port
         self.enabled = QtWidgets.QCheckBox(f"Camera {camera.channel}")
         self.enabled.setChecked(camera.enabled)
         self.serial = QtWidgets.QLineEdit(camera.serial)
+        self.serial.setMaximumWidth(112)
         self.frame_rate = QtWidgets.QSpinBox()
         self.frame_rate.setRange(1, 600)
         self.frame_rate.setSuffix(" Hz")
         self.frame_rate.setValue(camera.frame_rate_hz)
+        self.frame_rate.setMaximumWidth(112)
         self.exposure = QtWidgets.QDoubleSpinBox()
         self.exposure.setRange(0, 1_000_000)
         self.exposure.setDecimals(1)
@@ -137,12 +155,22 @@ class CameraControls(QtWidgets.QWidget):
         self.exposure.setSuffix(" us")
         self.exposure.setSpecialValueText("Auto (80% period)")
         self.exposure.setValue(camera.exposure_us)
+        self.exposure.setMaximumWidth(148)
+        self.video_mode = QtWidgets.QComboBox()
+        self.video_mode.addItem("Follow", None)
+        self.video_mode.addItem("Record", True)
+        self.video_mode.addItem("Preview", False)
+        self.video_mode.setMaximumWidth(112)
+        mode_idx = self.video_mode.findData(camera.save_video)
+        self.video_mode.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
+        self.trigger_label = QtWidgets.QLabel(camera.resolved_trigger_port)
+        self.trigger_label.setStyleSheet("font-family: Consolas, monospace; color: #334155;")
 
         roi = camera.roi or (0, 0, 0, 0)
         roi_widget = QtWidgets.QWidget()
         roi_layout = QtWidgets.QGridLayout(roi_widget)
         roi_layout.setContentsMargins(0, 0, 0, 0)
-        roi_layout.setHorizontalSpacing(5)
+        roi_layout.setHorizontalSpacing(3)
         self.roi_width = self._roi_spin(roi[0])
         self.roi_height = self._roi_spin(roi[1])
         self.roi_x = self._roi_spin(roi[2])
@@ -168,8 +196,23 @@ class CameraControls(QtWidgets.QWidget):
         widget = QtWidgets.QSpinBox()
         widget.setRange(0, 10000)
         widget.setValue(int(value))
-        widget.setMaximumWidth(88)
+        widget.setMaximumWidth(50)
         return widget
+
+    def set_camera(self, camera: CameraSettings) -> None:
+        self.enabled.setChecked(camera.enabled)
+        self.serial.setText(camera.serial)
+        self.frame_rate.setValue(int(camera.frame_rate_hz))
+        self.exposure.setValue(float(camera.exposure_us))
+        roi = camera.roi or (0, 0, 0, 0)
+        self.roi_width.setValue(int(roi[0]))
+        self.roi_height.setValue(int(roi[1]))
+        self.roi_x.setValue(int(roi[2]))
+        self.roi_y.setValue(int(roi[3]))
+        self.trigger_port = camera.trigger_port
+        self.trigger_label.setText(camera.resolved_trigger_port)
+        mode_idx = self.video_mode.findData(camera.save_video)
+        self.video_mode.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
 
     def value(self) -> CameraSettings:
         width = self.roi_width.value()
@@ -191,6 +234,8 @@ class CameraControls(QtWidgets.QWidget):
             frame_rate_hz=self.frame_rate.value(),
             exposure_us=self.exposure.value(),
             roi=roi,
+            trigger_port=self.trigger_port,
+            save_video=self.video_mode.currentData(),
         )
 
     def isChecked(self) -> bool:
@@ -206,6 +251,8 @@ class CameraControls(QtWidgets.QWidget):
             self.frame_rate,
             self.exposure,
             self.roi_widget,
+            self.video_mode,
+            self.trigger_label,
         ):
             widget.setEnabled(enabled)
 
@@ -235,11 +282,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_output_folder = ""
         self._last_piezo_sample_count = -1
         self._last_piezo_xrange: tuple[float, float] | None = None
+        self._last_secondary_piezo_sample_count = -1
+        self._last_secondary_piezo_xrange: tuple[float, float] | None = None
         self._text_refresh_interval_s = 0.10
         self._last_text_refresh_perf = 0.0
         self._label_cache: dict[int, str] = {}
         self._piezo_visual_enabled: bool | None = None
+        self._secondary_piezo_visual_enabled: bool | None = None
         self._piezo_selected_for_run = self._initial.piezo.enabled
+        self._secondary_piezo_enabled = self._initial.secondary_piezo.enabled
+        self._secondary_piezo_selected_for_run = self._initial.secondary_piezo.enabled
         self._custom_syncing = False
         self._program_layouts: dict[str, dict[str, Any]] = {}
         self._layout_ready = False
@@ -281,6 +333,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._initial.behavior_port
         )
         self._behavior_port.setMaximumWidth(110)
+        self._secondary_behavior_port = QtWidgets.QLineEdit(
+            self._initial.secondary_behavior_port
+        )
+        self._secondary_behavior_port.setMaximumWidth(110)
+        self._secondary_behavior_port.setPlaceholderText("(optional B2 COM)")
+        self._secondary_behavior_port.editingFinished.connect(
+            self._update_secondary_piezo_panel_visibility
+        )
 
         duration_widget = QtWidgets.QWidget()
         duration_layout = QtWidgets.QHBoxLayout(duration_widget)
@@ -303,7 +363,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                   PROGRAM_RANDOM_REWARD: self._initial.random_reward,
                                   PROGRAM_OPTICAL: self._initial.optical}
         self._legacy_outputs = {name: getattr(self._initial, name) for name in
-                                ("do2_enabled", "do3_enabled", "do3_pulse_width_ms", "do3_interval_s")}
+                                ("do2_enabled", "do3_enabled", "do3_pulse_width_ms", "do3_interval_s", "do3_hardware_pwm")}
         self._alignment_width = self._initial.do2_single_width_s
         self._shown_program = PROGRAM_ALIGNMENT
         self._nonbehavior_piezo = self._initial.piezo.enabled
@@ -354,8 +414,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._do3_interval.setSuffix(" s")
         self._do3_interval.setValue(self._initial.do3_interval_s)
         self._do3_interval.setToolTip(
-            "Elapsed time between drift-free periodic DO3 markers."
+            "Elapsed time between periodic DO3 markers (1.0 s = 1 Hz on Hardware PWM)."
         )
+        self._do3_hardware_pwm = QtWidgets.QCheckBox("Hardware PWM when eligible (1–500 Hz)")
+        self._do3_hardware_pwm.setChecked(self._initial.do3_hardware_pwm)
+        self._do3_hardware_pwm.setToolTip(
+            "Use Harp DO3 on-board Hardware PWM when interval/width match 1–500 Hz and 1–99% duty; "
+            "otherwise fall back to PC intervals with hardware single-pulse width."
+        )
+        self._do3_timing_hint = QtWidgets.QLabel("")
+        self._do3_timing_hint.setWordWrap(True)
+        self._do3_timing_hint.setStyleSheet("color:#475569; font-size:11px;")
         self._do2_single_delay = QtWidgets.QDoubleSpinBox()
         self._do2_single_delay.setRange(0.0, 86_400.0)
         self._do2_single_delay.setDecimals(3)
@@ -380,12 +449,16 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._do2_enabled.toggled.connect(self._update_output_controls)
         self._do3_enabled.toggled.connect(self._update_output_controls)
+        self._do3_width.valueChanged.connect(self._update_output_controls)
+        self._do3_interval.valueChanged.connect(self._update_output_controls)
+        self._do3_hardware_pwm.toggled.connect(self._update_output_controls)
         self._sound_do3_mode.currentIndexChanged.connect(self._update_output_controls)
 
         session_form.addRow("Data root", root_row)
         session_form.addRow("Subject ID", self._subject)
         session_form.addRow("Session name", self._session_name)
         session_form.addRow("Harp Behavior", self._behavior_port)
+        session_form.addRow("Secondary Harp (B2)", self._secondary_behavior_port)
         session_form.addRow("Duration", duration_widget)
         session_form.addRow("Program", self._program)
         session_form.addRow("Taskdesigner", self._open_taskdesigner_button)
@@ -397,6 +470,8 @@ class MainWindow(QtWidgets.QMainWindow):
         session_form.addRow("DO3 mode", self._sound_do3_mode)
         session_form.addRow("Marker width", self._do3_width)
         session_form.addRow("Marker interval", self._do3_interval)
+        session_form.addRow("DO3 timing", self._do3_hardware_pwm)
+        session_form.addRow("", self._do3_timing_hint)
         self._trial_box = QtWidgets.QGroupBox("Paired trials")
         trial_form = QtWidgets.QFormLayout(self._trial_box)
         self._trial_form = trial_form
@@ -485,21 +560,67 @@ class MainWindow(QtWidgets.QMainWindow):
         self._optical_box = QtWidgets.QGroupBox("P2 optical protocols — repeat each trial")
         optical_layout = QtWidgets.QVBoxLayout(self._optical_box)
         self._optical_controls = {}
-        for channel, label in (
-            (P2_DO, "P2 DO"),
-            (P2_DIO, "P2 DIO"),
-            (LED0, "LED0 (Laser 0.10–5.00 V)"),
-            (LED1, "LED1 (Laser 0.10–5.00 V)"),
+
+        b2_box = QtWidgets.QGroupBox("Secondary Harp B2 (Hardware PWM Burst — DO0–DO3)")
+        b2_layout = QtWidgets.QVBoxLayout(b2_box)
+        b2_port_row = QtWidgets.QFormLayout()
+        b2_port_row.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
+        self._b2_pwm_port = QtWidgets.QLineEdit(self._initial.optical.b2_do2.port or "COM6")
+        self._b2_pwm_port.setPlaceholderText("COM6")
+        self._b2_pwm_port.setMaximumWidth(110)
+        self._b2_pwm_port.setToolTip("Secondary Harp Behavior COM port shared by B2 DO0–DO3 Hardware PWM channels.")
+        b2_port_row.addRow("Secondary COM port", self._b2_pwm_port)
+        b2_layout.addLayout(b2_port_row)
+        self._b2_pwm_tabs = QtWidgets.QTabWidget()
+        self._b2_pwm_controls: dict[str, OpticalPwmBurstControls] = {}
+        for ch in B2_PWM_CHANNELS:
+            label = B2_PWM_LABELS[ch]
+            short_name = label.split(" ", 1)[1]
+            pwm_card = OpticalPwmBurstControls(
+                getattr(self._initial.optical, ch),
+                channel_label=label,
+                shared_port_edit=self._b2_pwm_port,
+            )
+            pwm_card.test_button.clicked.connect(
+                lambda checked=False, c=ch: self._test_b2_pwm(c)
+            )
+            tab_idx = self._b2_pwm_tabs.addTab(pwm_card, short_name)
+            pwm_card.toggled.connect(
+                lambda enabled, i=tab_idx, name=short_name: self._b2_pwm_tabs.setTabText(
+                    i, f"{name} (ON)" if enabled else name
+                )
+            )
+            if pwm_card.isChecked():
+                self._b2_pwm_tabs.setTabText(tab_idx, f"{short_name} (ON)")
+            self._b2_pwm_controls[ch] = pwm_card
+        self._b2_pwm_tabs.setCurrentIndex(2)
+        b2_layout.addWidget(self._b2_pwm_tabs)
+        self._b2_do2_controls = self._b2_pwm_controls[B2_DO2]
+
+        for channel, label, reg_name in (
+            (P2_DO, "P2 DO", "PulseDOPort2"),
+            (P2_DIO, "P2 DIO", "PulseSupplyPort2"),
+            (LED0, "LED0 (Laser 0.10–5.00 V)", "PulseLed0"),
+            (LED1, "LED1 (Laser 0.10–5.00 V)", "PulseLed1"),
         ):
             card = OpticalChannelControls(
                 label,
                 getattr(self._initial.optical, channel),
                 adjustable_voltage=channel in (LED0, LED1),
+                hardware_pulse=self._initial.optical.hardware_pulse_enabled(channel),
+                allow_hardware_pulse_toggle=True,
+                hardware_register_name=reg_name,
             )
             card.test_button.clicked.connect(lambda checked=False, c=channel: self._test_optical_pulse(c))
             self._optical_controls[channel] = card
             optical_layout.addWidget(card)
+            if channel == P2_DO:
+                optical_layout.addWidget(b2_box)
         optical_note = QtWidgets.QLabel(
+            "B2 DO0–DO3 (Hardware PWM Burst) run autonomous finite PWM bursts on a secondary Harp Behavior board "
+            "(default COM6) via PwmFrequencyDO*/PwmDutyCycleDO*/PulseDO*/PwmStart with zero inter-pulse USB jitter. "
+            "P2 DO, P2 DIO, LED0, and LED1 default to Harp MCU single-pulse width timing (Pulse*, integer 1–60,000 ms) "
+            "and can be switched individually to PC-timed. "
             "P2 DIO requires Harp firmware with the DIO mimic fix (leave P2 valve and supply-return unused). "
             "LED0 and LED1 regulate 2–100 mA constant current: connect a 50 Ω shunt resistor across A (+) and K (-) "
             "to generate 0.10–5.00 V for analog laser modulation (do not short K to GND).")
@@ -653,7 +774,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "frame-accurate seeking and fragmented MP4 crash resilience for DeepLabCut; "
             "falls back to CPU FMP4 (.avi) automatically if FFmpeg/NVENC is unavailable."
         )
-        self._camera_mode.currentIndexChanged.connect(self._update_camera_mode)
+        self._camera_mode.currentIndexChanged.connect(self._on_global_camera_mode_changed)
         session_form.addRow("Video format", self._video_encoder)
         self._update_output_controls()
         self._session_scroll = QtWidgets.QScrollArea()
@@ -675,68 +796,83 @@ class MainWindow(QtWidgets.QMainWindow):
             card = CameraControls(cameras_by_channel[channel])
             self._camera_controls[channel] = card
             card.enabled.toggled.connect(self._update_camera_mode)
+            card.video_mode.currentIndexChanged.connect(self._update_camera_mode)
             camera_layout.addWidget(card.enabled, 0, channel + 1)
             camera_layout.addWidget(card.serial, 1, channel + 1)
             camera_layout.addWidget(card.frame_rate, 2, channel + 1)
             camera_layout.addWidget(card.exposure, 3, channel + 1)
             camera_layout.addWidget(card.roi_widget, 4, channel + 1)
+            camera_layout.addWidget(card.video_mode, 5, channel + 1)
+            camera_layout.addWidget(card.trigger_label, 6, channel + 1)
         for row, label in enumerate(
-            ("Selected", "Serial", "Harp trigger", "Exposure", "ROI (W/H/X/Y)")
+            ("Selected", "Serial", "Harp trigger", "Exposure", "ROI (W/H/X/Y)", "Save mode", "Trigger pin")
         ):
             camera_layout.addWidget(QtWidgets.QLabel(label), row, 0)
-        camera_layout.setRowStretch(5, 1)
+        camera_layout.setRowStretch(7, 1)
         self._camera_settings_scroll = QtWidgets.QScrollArea()
         self._camera_settings_scroll.setWidgetResizable(True)
         self._camera_settings_scroll.setMinimumSize(240, 100)
         self._camera_settings_scroll.setWidget(self._camera_settings_box)
 
+        self._piezo_container = QtWidgets.QWidget()
+        piezo_container_layout = QtWidgets.QVBoxLayout(self._piezo_container)
+        piezo_container_layout.setContentsMargins(0, 0, 0, 0)
+        piezo_container_layout.setSpacing(4)
+
         self._piezo_box = QtWidgets.QGroupBox("Piezo Detector")
         self._piezo_box.setCheckable(True)
         self._piezo_box.setChecked(self._initial.piezo.enabled)
-        self._piezo_box.setMinimumSize(260, 155)
+        self._piezo_box.setMinimumSize(220, 134)
         piezo_layout = QtWidgets.QVBoxLayout(self._piezo_box)
-        self._piezo_plot = pg.PlotWidget(background="#111111")
-        self._piezo_plot.setMinimumSize(180, 90)
-        self._piezo_plot.setMouseEnabled(x=False, y=False)
-        self._piezo_plot.setMenuEnabled(False)
-        self._piezo_plot.showGrid(x=True, y=True, alpha=0.18)
-        self._piezo_plot.setLabel("left", "Voltage", units="V")
-        self._piezo_plot.setLabel("bottom", "Time", units="s")
-        self._piezo_plot.setYRange(
-            self._initial.piezo.display_min_v,
-            self._initial.piezo.display_max_v,
-            padding=0,
-        )
-        self._piezo_plot.setXRange(
-            0.0, self._initial.piezo.trace_window_s, padding=0
+        piezo_layout.setContentsMargins(6, 6, 6, 4)
+        piezo_layout.setSpacing(2)
+        (
+            self._piezo_plot,
+            self._piezo_zero_line,
+            self._piezo_threshold_line,
+            self._piezo_curve,
+            self._piezo_metrics,
+        ) = self._create_piezo_plot_widgets(
+            self._initial.piezo,
+            curve_color=(40, 120, 220),
         )
         self._last_piezo_xrange = (0.0, float(self._initial.piezo.trace_window_s))
-        self._piezo_plot.enableAutoRange(x=False, y=False)
-        for axis_name in ("left", "bottom"):
-            self._piezo_plot.getPlotItem().getAxis(axis_name).setCacheMode(
-                QtWidgets.QGraphicsItem.DeviceCoordinateCache
-            )
-        self._piezo_zero_line = pg.InfiniteLine(
-            pos=0.0, angle=0, pen=pg.mkPen("#888888", width=1)
-        )
-        self._piezo_threshold_line = pg.InfiniteLine(
-            pos=self._initial.piezo.threshold_v,
-            angle=0,
-            pen=pg.mkPen("#ffb000", width=1, style=QtCore.Qt.DashLine),
-        )
-        self._piezo_plot.addItem(self._piezo_zero_line)
-        self._piezo_plot.addItem(self._piezo_threshold_line)
-        self._piezo_curve = self._piezo_plot.plot(
-            pen=pg.mkPen((40, 120, 220), width=1)
-        )
-        self._piezo_metrics = QtWidgets.QLabel(
-            "Idle | 0.000 V | 0.0 Hz | 0 samples"
-        )
-        self._piezo_metrics.setWordWrap(True)
-        self._piezo_metrics.setStyleSheet("font-family: Consolas, monospace;")
         piezo_layout.addWidget(self._piezo_plot, 1)
         piezo_layout.addWidget(self._piezo_metrics)
         self._piezo_box.toggled.connect(self._on_piezo_toggled)
+        piezo_container_layout.addWidget(self._piezo_box, 1)
+
+        self._secondary_piezo_panel = QtWidgets.QGroupBox("Secondary Piezo (B2:ADC0)")
+        self._secondary_piezo_panel.setCheckable(True)
+        self._secondary_piezo_panel.setChecked(self._initial.secondary_piezo.enabled)
+        self._secondary_piezo_panel.setMinimumSize(220, 134)
+        sec_piezo_layout = QtWidgets.QVBoxLayout(self._secondary_piezo_panel)
+        sec_piezo_layout.setContentsMargins(6, 6, 6, 4)
+        sec_piezo_layout.setSpacing(2)
+        (
+            self._secondary_piezo_plot,
+            self._secondary_piezo_zero_line,
+            self._secondary_piezo_threshold_line,
+            self._secondary_piezo_curve,
+            self._secondary_piezo_metrics,
+        ) = self._create_piezo_plot_widgets(
+            self._initial.secondary_piezo,
+            curve_color=(16, 185, 129),
+        )
+        self._last_secondary_piezo_xrange = (
+            0.0,
+            float(self._initial.secondary_piezo.trace_window_s),
+        )
+        sec_piezo_layout.addWidget(self._secondary_piezo_plot, 1)
+        sec_piezo_layout.addWidget(self._secondary_piezo_metrics)
+        self._secondary_piezo_panel.toggled.connect(self._on_secondary_piezo_toggled)
+        self._secondary_piezo_panel.setVisible(self._initial.secondary_piezo.enabled)
+        piezo_container_layout.addWidget(self._secondary_piezo_panel, 1)
+        self._piezo_scroll = QtWidgets.QScrollArea()
+        self._piezo_scroll.setWidgetResizable(True)
+        self._piezo_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self._piezo_scroll.setMinimumSize(240, 140)
+        self._piezo_scroll.setWidget(self._piezo_container)
         self._camera_panels = {}
         for channel in (0, 1):
             box = QtWidgets.QGroupBox()
@@ -869,10 +1005,66 @@ class MainWindow(QtWidgets.QMainWindow):
             self._camera_settings_box,
         ]
         self._set_piezo_visual_enabled(self._piezo_box.isChecked())
+        self._set_secondary_piezo_visual_enabled(self._secondary_piezo_panel.isChecked())
         self._program.setCurrentIndex(max(0, self._program.findData(self._initial.program)))
         self._change_program()
         self._update_camera_mode()
         self.resize(1450, 900)
+
+    @staticmethod
+    def _create_piezo_plot_widgets(
+        piezo_cfg,
+        *,
+        curve_color: tuple[int, int, int],
+    ) -> tuple[pg.PlotWidget, pg.InfiniteLine, pg.InfiniteLine, pg.PlotDataItem, QtWidgets.QLabel]:
+        class _CompactPiezoPlot(pg.PlotWidget):
+            """Keep PlotWidget compact enough for stacked primary + secondary live traces."""
+
+            def sizeHint(self) -> QtCore.QSize:
+                return QtCore.QSize(280, 100)
+
+            def minimumSizeHint(self) -> QtCore.QSize:
+                return QtCore.QSize(180, 90)
+
+        plot = _CompactPiezoPlot(background="#111111")
+        plot.setMinimumSize(180, 90)
+        plot.setMouseEnabled(x=False, y=False)
+        plot.setMenuEnabled(False)
+        plot.showGrid(x=True, y=True, alpha=0.18)
+        plot.setLabel("left", "Voltage", units="V")
+        plot.setLabel("bottom", "Time", units="s")
+        plot.setYRange(piezo_cfg.display_min_v, piezo_cfg.display_max_v, padding=0)
+        plot.setXRange(0.0, piezo_cfg.trace_window_s, padding=0)
+        plot.enableAutoRange(x=False, y=False)
+        for axis_name in ("left", "bottom"):
+            plot.getPlotItem().getAxis(axis_name).setCacheMode(
+                QtWidgets.QGraphicsItem.DeviceCoordinateCache
+            )
+        zero_line = pg.InfiniteLine(
+            pos=0.0, angle=0, pen=pg.mkPen("#888888", width=1)
+        )
+        threshold_line = pg.InfiniteLine(
+            pos=piezo_cfg.threshold_v,
+            angle=0,
+            pen=pg.mkPen("#ffb000", width=1, style=QtCore.Qt.DashLine),
+        )
+        plot.addItem(zero_line)
+        plot.addItem(threshold_line)
+        curve = plot.plot(pen=pg.mkPen(curve_color, width=1))
+        metrics = QtWidgets.QLabel("Idle | 0.000 V | 0.0 Hz | 0 samples")
+        metrics.setMinimumHeight(18)
+        metrics.setWordWrap(True)
+        metrics.setStyleSheet("font-family: Consolas, monospace;")
+        return plot, zero_line, threshold_line, curve, metrics
+
+    def _active_camera_trigger_ports(self) -> set[str]:
+        ports: set[str] = set()
+        for ch, card in self._camera_controls.items():
+            if card.isChecked():
+                trig = str(card.trigger_port or ("DO0" if ch == 0 else "DO1"))
+                if trig:
+                    ports.add(trig)
+        return ports
 
     @staticmethod
     def _seconds_control(minimum, maximum, value):
@@ -923,10 +1115,28 @@ class MainWindow(QtWidgets.QMainWindow):
         if dialog.exec() == QtWidgets.QDialog.Accepted:
             updated = dialog.updated_settings(select_current=(dialog.selected_program_key is not None))
             self._behavior_port.setText(updated.behavior_port)
+            self._secondary_behavior_port.setText(updated.secondary_behavior_port)
             self._sound_port.setText(updated.sound_port)
+            for cam in updated.cameras:
+                if cam.channel in self._camera_controls:
+                    self._camera_controls[cam.channel].set_camera(cam)
+            enc_idx = self._video_encoder.findData(updated.video_encoder)
+            if enc_idx >= 0:
+                self._video_encoder.setCurrentIndex(enc_idx)
+            mode_idx = self._camera_mode.findData(updated.save_video)
+            if mode_idx >= 0:
+                b = QtCore.QSignalBlocker(self._camera_mode)
+                self._camera_mode.setCurrentIndex(mode_idx)
+                del b
+            self._nonbehavior_piezo = updated.piezo.enabled
+            self._piezo_box.setChecked(updated.piezo.enabled)
+            self._secondary_piezo_enabled = updated.secondary_piezo.enabled
+            self._secondary_piezo_panel.setChecked(updated.secondary_piezo.enabled)
             self._custom_tasks = dict(updated.custom_tasks)
             self._rebuild_program_choices(selected=updated.program)
             self._change_program()
+            self._update_camera_mode()
+            self._update_secondary_piezo_panel_visibility()
             save_settings(self._collect_settings(), self._settings_path)
 
     def _export_current_custom_task(self) -> None:
@@ -964,7 +1174,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 initial_delay_s=self._trial_delay.value(), total_trials=self._trial_count.value(),
                 iti_min_s=self._iti_min.value(), iti_max_s=self._iti_max.value(),
                 post_trial_s=self._post_trial.value(), syringe_offset_s=self._syringe_offset.value(),
-                syringe_width_s=self._do2_single_width.value(), **self._output_control_values(),
+                syringe_width_s=self._do2_single_width.value(),
+                p2_do_hardware_pulse=self._optical_controls[P2_DO].hardware_pulse,
+                p2_dio_hardware_pulse=self._optical_controls[P2_DIO].hardware_pulse,
+                led0_hardware_pulse=self._optical_controls[LED0].hardware_pulse,
+                led1_hardware_pulse=self._optical_controls[LED1].hardware_pulse,
+                **{ch: card.value() for ch, card in self._b2_pwm_controls.items()},
+                **self._output_control_values(),
                 **{c: card.value() for c, card in self._optical_controls.items()})
         else:
             self._program_profiles[self._shown_program] = TrialSettings(
@@ -975,7 +1191,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _output_control_values(self):
         return dict(do2_enabled=self._do2_enabled.isChecked(), do3_enabled=self._do3_enabled.isChecked(),
-                    do3_pulse_width_ms=self._do3_width.value(), do3_interval_s=self._do3_interval.value())
+                    do3_pulse_width_ms=self._do3_width.value(), do3_interval_s=self._do3_interval.value(),
+                    do3_hardware_pwm=self._do3_hardware_pwm.isChecked())
 
     def _change_program(self, *_args) -> None:
         prev_program = self._shown_program
@@ -985,12 +1202,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._remember_profile()
         was_behavioral = self._shown_program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
         was_custom = self._active_custom_task(self._shown_program)
-        was_piezo_locked = was_behavioral or (was_custom is not None and was_custom.requires_piezo)
+        was_piezo_locked = was_behavioral or (was_custom is not None and was_custom.requires_primary_piezo)
         custom_task = self._active_custom_task(program)
         is_custom = custom_task is not None
         behavioral = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
         uses_dashboard = behavioral or is_custom
-        requires_piezo = behavioral or (is_custom and custom_task.requires_piezo)
+        requires_piezo = behavioral or (is_custom and custom_task.requires_primary_piezo)
+        requires_sec_piezo = is_custom and custom_task.requires_secondary_piezo
         if requires_piezo and not was_piezo_locked:
             self._nonbehavior_piezo = self._piezo_box.isChecked()
         self._shown_program = program
@@ -1000,6 +1218,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._do3_enabled.setChecked(values["do3_enabled"])
         self._do3_width.setValue(values["do3_pulse_width_ms"])
         self._do3_interval.setValue(values["do3_interval_s"])
+        self._do3_hardware_pwm.setChecked(bool(values.get("do3_hardware_pwm", True)))
         self._optical_box.setVisible(program == PROGRAM_OPTICAL)
         is_trial = program != PROGRAM_ALIGNMENT and not behavioral and not is_custom
         is_reward = program == PROGRAM_RANDOM_REWARD
@@ -1020,6 +1239,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._do2_single_width.setValue(self._alignment_width)
         self._custom_task_box.setVisible(is_custom)
         if is_custom:
+            if custom_task.secondary_behavior_port and not self._secondary_behavior_port.text().strip():
+                self._secondary_behavior_port.setText(custom_task.secondary_behavior_port)
             self._load_custom_task_controls(custom_task)
         self._trial_box.setVisible(is_trial)
         self._trial_box.setTitle("Delivery trials" if is_reward else "Paired trials")
@@ -1030,7 +1251,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._syringe_offset.setVisible(not is_reward)
         self._trial_form.labelForField(self._syringe_offset).setVisible(not is_reward)
         for widget in (self._do2_enabled, self._do3_enabled, self._do2_single_width,
-                       self._do3_width, self._do3_interval):
+                       self._do3_width, self._do3_interval, self._do3_hardware_pwm, self._do3_timing_hint):
             widget.setVisible(not is_reward)
             label = self._session_form.labelForField(widget)
             if label is not None:
@@ -1077,6 +1298,12 @@ class MainWindow(QtWidgets.QMainWindow):
         elif was_piezo_locked:
             self._piezo_box.setChecked(self._nonbehavior_piezo)
             self._piezo_box.setToolTip("")
+        if requires_sec_piezo:
+            self._secondary_piezo_panel.setChecked(True)
+            self._secondary_piezo_panel.setToolTip("Required: secondary B2:ADC0 stream is saved to CSV.")
+        else:
+            self._secondary_piezo_panel.setToolTip("")
+        self._update_secondary_piezo_panel_visibility()
         for widget in (self._data_root.parentWidget(), self._subject, self._session_name):
             widget.setVisible(not behavioral)
             label = self._session_form.labelForField(widget)
@@ -1098,7 +1325,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 label.setVisible(not behavioral and not is_custom)
         if behavioral or is_custom:
             for widget in (self._do2_enabled, self._do3_enabled, self._sound_do3_mode, self._do2_single_width,
-                           self._do3_width, self._do3_interval, self._do2_single_delay, self._duration_widget):
+                           self._do3_width, self._do3_interval, self._do3_hardware_pwm, self._do3_timing_hint,
+                           self._do2_single_delay, self._duration_widget):
                 widget.hide()
                 label = self._session_form.labelForField(widget)
                 if label:
@@ -1127,6 +1355,7 @@ class MainWindow(QtWidgets.QMainWindow):
             value = float(value)
             if np.isfinite(value):
                 self._piezo_threshold_line.setValue(value)
+                self._secondary_piezo_threshold_line.setValue(value)
         except (TypeError, ValueError):
             pass
 
@@ -1193,28 +1422,59 @@ class MainWindow(QtWidgets.QMainWindow):
         step = task.steps[idx]
         self._custom_syncing = True
         try:
+            sec_enabled = bool(
+                task.secondary_behavior_enabled
+                or bool(self._secondary_behavior_port.text().strip())
+                or is_secondary_port(step.output)
+            )
             if step.kind == "Optical train":
-                channels = OPTICAL_OUTPUT_CHANNELS
+                pool = ALL_OPTICAL_OUTPUT_CHANNELS if sec_enabled else tuple(
+                    ch for ch in ALL_OPTICAL_OUTPUT_CHANNELS if not is_secondary_port(ch)
+                )
             elif step.kind == "Reward":
-                channels = REWARD_OUTPUT_CHANNELS
+                pool = REWARD_OUTPUT_CHANNELS + (
+                    ("B2:P0", "B2:DO2") if sec_enabled else ()
+                )
             else:
-                channels = TASK_OUTPUT_CHANNELS
+                pool = TASK_OUTPUT_CHANNELS + (
+                    SECONDARY_TASK_OUTPUT_CHANNELS if sec_enabled else ()
+                )
+            triggers = self._active_camera_trigger_ports()
+            channels = tuple(ch for ch in pool if ch not in triggers)
             self._custom_step_output.clear()
             for ch in channels:
-                self._custom_step_output.addItem(ch)
+                self._custom_step_output.addItem(
+                    format_port_display(ch, task.port_devices),
+                    ch,
+                )
             if step.output and step.output not in channels and step.kind in ("Reward", "TTL pulse", "Optical train"):
-                self._custom_step_output.addItem(step.output)
-            out_idx = self._custom_step_output.findText(step.output)
+                self._custom_step_output.addItem(
+                    format_port_display(step.output, task.port_devices),
+                    step.output,
+                )
+            out_idx = self._custom_step_output.findData(step.output)
             self._custom_step_output.setCurrentIndex(out_idx if out_idx >= 0 else 0)
+            resolved_out = str(self._custom_step_output.currentData() or step.output)
+
+            if step.kind in ("Reward", "TTL pulse", "Optical train"):
+                cap = get_port_capability(resolved_out)
+                min_w = 2.0 if (step.kind == "Optical train" or cap.min_pulse_ms >= 2.0) else float(cap.min_pulse_ms)
+                self._custom_step_duration.setRange(min_w, float(cap.max_pulse_ms))
+                self._custom_step_interval.setRange(min_w + float(cap.min_low_ms), 86_400_000.0)
+                self._custom_step_freq.setRange(0.01, float(cap.max_software_hz))
+            else:
+                self._custom_step_duration.setRange(0.0, 3_600_000.0)
+                self._custom_step_interval.setRange(1.0, 3_600_000.0)
+                self._custom_step_freq.setRange(0.01, 250.0)
 
             self._custom_step_voltage.setValue(float(step.voltage_v))
             self._update_custom_voltage_suffix(float(step.voltage_v))
             self._custom_step_delay.setValue(float(step.delay_ms))
-            self._custom_step_freq.setValue(min(250.0, max(0.01, step.frequency_hz)))
+            self._custom_step_freq.setValue(min(float(self._custom_step_freq.maximum()), max(0.01, step.frequency_hz)))
             self._custom_step_duty.setValue(min(99.9, max(0.1, step.duty_cycle_pct)))
             self._custom_step_duration.setValue(float(step.duration_ms))
             self._custom_step_pulse_count.setValue(max(1, int(step.pulse_count)))
-            self._custom_step_interval.setValue(max(4.0, float(step.interval_ms)))
+            self._custom_step_interval.setValue(max(float(self._custom_step_interval.minimum()), float(step.interval_ms)))
             self._custom_step_randomize.setChecked(bool(step.randomize))
             self._custom_step_max_duration.setValue(float(step.maximum_ms))
             self._custom_step_sound_slot.setValue(max(0, min(31, int(step.sound_slot))))
@@ -1223,7 +1483,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_custom_step_visibility(
             step.kind,
             step.randomize,
-            output=self._custom_step_output.currentText(),
+            output=str(self._custom_step_output.currentData() or step.output),
         )
         self._update_custom_test_button(step)
 
@@ -1233,7 +1493,7 @@ class MainWindow(QtWidgets.QMainWindow):
         show_map = {
             self._custom_step_output: kind in ("Optical train", "TTL pulse", "Reward"),
             self._custom_step_voltage: (
-                kind in ("Optical train", "TTL pulse") and output in LED_OUTPUT_CHANNELS
+                kind in ("Optical train", "TTL pulse") and is_led_port(output)
             ),
             self._custom_step_delay: kind in ("Optical train", "TTL pulse", "Reward"),
             self._custom_step_freq: kind in ("Optical train", "TTL pulse"),
@@ -1286,7 +1546,7 @@ class MainWindow(QtWidgets.QMainWindow):
         merged = set(updated.registered_ports or ()) | set(updated.required_ports())
         updated = dataclasses.replace(
             updated,
-            registered_ports=tuple(p for p in ALL_REGISTERABLE_PORTS if p in merged),
+            registered_ports=tuple(p for p in ALL_BOARD_PORTS if p in merged),
         )
         self._custom_tasks[task.id] = updated
         self._update_custom_task_summary(updated)
@@ -1299,8 +1559,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if task is None or not (0 <= idx < len(task.steps)):
             return
         step = task.steps[idx]
-        output = self._custom_step_output.currentText() or step.output
-        min_w = 2.0 if (step.kind == "Optical train" or output in OPTICAL_OUTPUT_CHANNELS) else 1.0
+        output = str(
+            self._custom_step_output.currentData()
+            or self._custom_step_output.currentText()
+            or step.output
+        )
+        min_w = 2.0 if (step.kind == "Optical train" or get_port_capability(output).min_pulse_ms >= 2.0) else 1.0
         freq = max(0.01, float(self._custom_step_freq.value()))
         duty = min(99.9, max(0.1, float(self._custom_step_duty.value())))
         interval_ms = max(4.0, round(1000.0 / freq, 1))
@@ -1321,7 +1585,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if task is None or not (0 <= idx < len(task.steps)):
             return
         old = task.steps[idx]
-        output = self._custom_step_output.currentText() or old.output
+        output = str(
+            self._custom_step_output.currentData()
+            or self._custom_step_output.currentText()
+            or old.output
+        )
         duration_ms = float(self._custom_step_duration.value())
         interval_ms = float(self._custom_step_interval.value())
         if sync_freq_duty and old.kind in ("Optical train", "TTL pulse") and interval_ms > 0:
@@ -1366,7 +1634,7 @@ class MainWindow(QtWidgets.QMainWindow):
         merged = set(updated_task.registered_ports or ()) | set(updated_task.required_ports())
         updated_task = dataclasses.replace(
             updated_task,
-            registered_ports=tuple(p for p in ALL_REGISTERABLE_PORTS if p in merged),
+            registered_ports=tuple(p for p in ALL_BOARD_PORTS if p in merged),
         )
         self._custom_tasks[task.id] = updated_task
         self._update_custom_task_summary(updated_task)
@@ -1400,16 +1668,23 @@ class MainWindow(QtWidgets.QMainWindow):
             if step.output == "P0":
                 started = self._controller.test_reward(settings)
             else:
-                channel_id = CHANNEL_NAME_TO_ID.get(step.output)
-                if channel_id is not None:
-                    kwargs: dict[str, Any] = {"channel": channel_id}
-                    if step.output in LED_OUTPUT_CHANNELS:
-                        kwargs["voltage_v"] = float(step.voltage_v)
-                    started = self._controller.test_pulse(
-                        settings.behavior_port,
-                        float(step.duration_ms) / 1000.0,
-                        **kwargs,
-                    )
+                try:
+                    board_id, channel_id = port_to_channel_id(step.output)
+                except KeyError:
+                    return
+                target_port = (
+                    settings.secondary_behavior_port
+                    if board_id == "B2"
+                    else settings.behavior_port
+                )
+                kwargs: dict[str, Any] = {"channel": channel_id}
+                if is_led_port(step.output):
+                    kwargs["voltage_v"] = float(step.voltage_v)
+                started = self._controller.test_pulse(
+                    target_port,
+                    float(step.duration_ms) / 1000.0,
+                    **kwargs,
+                )
         if started:
             save_settings(settings, self._settings_path)
 
@@ -1423,7 +1698,7 @@ class MainWindow(QtWidgets.QMainWindow):
         panels = {
             "session": ("Recording Session", self._session_scroll),
             "camera_settings": ("Camera Settings", self._camera_settings_scroll),
-            "piezo": ("Piezo Detector", self._piezo_box),
+            "piezo": ("Piezo Detector", self._piezo_scroll),
             "camera0": ("Camera 0 preview", self._camera_panels[0]),
             "camera1": ("Camera 1 preview", self._camera_panels[1]),
             "task_results": ("Task results", self._behavior_dashboard),
@@ -1464,7 +1739,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _size_default_docks(self):
         d = self._docks
-        self.resizeDocks([d[k] for k in ("session", "camera_settings", "piezo")], [420, 550, 420], QtCore.Qt.Horizontal)
+        self.resizeDocks([d[k] for k in ("session", "camera_settings", "piezo")], [390, 560, 440], QtCore.Qt.Horizontal)
         self.resizeDocks([d["camera0"], d["camera1"]], [700, 700], QtCore.Qt.Horizontal)
         self.resizeDocks([d[k] for k in ("session", "camera0", "task_results")], [300, 240, 220], QtCore.Qt.Vertical)
 
@@ -1509,6 +1784,7 @@ class MainWindow(QtWidgets.QMainWindow):
             subject_id=self._subject.text().strip(),
             session_name=self._session_name.text().strip(),
             behavior_port=self._behavior_port.text().strip(),
+            secondary_behavior_port=self._secondary_behavior_port.text().strip(),
             duration_s=duration,
             **self._legacy_outputs,
             do2_single_delay_s=self._do2_single_delay.value(),
@@ -1540,6 +1816,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._initial.piezo,
                 enabled=self._piezo_box.isChecked(),
             ),
+            secondary_piezo=dataclasses.replace(
+                self._initial.secondary_piezo,
+                enabled=self._secondary_piezo_panel.isChecked(),
+            ),
             cameras=tuple(
                 self._camera_controls[channel].value()
                 for channel in (0, 1)
@@ -1551,7 +1831,7 @@ class MainWindow(QtWidgets.QMainWindow):
         program = self._program.currentData()
         custom_task = self._active_custom_task(program)
         requires_piezo = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY) or (
-            custom_task is not None and custom_task.requires_piezo
+            custom_task is not None and custom_task.requires_primary_piezo
         )
         if not checked and requires_piezo:
             self._piezo_box.setChecked(True)
@@ -1567,6 +1847,49 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._set_piezo_visual_enabled(checked)
         self._last_text_refresh_perf = 0.0
+
+    @QtCore.Slot(bool)
+    def _on_secondary_piezo_toggled(self, checked: bool) -> None:
+        program = self._program.currentData()
+        custom_task = self._active_custom_task(program)
+        requires_sec = custom_task is not None and custom_task.requires_secondary_piezo
+        if not checked and requires_sec:
+            self._secondary_piezo_panel.setChecked(True)
+            return
+        active = self._controller.state not in (
+            ControllerState.IDLE,
+            ControllerState.PREVIEWING,
+        )
+        if active and checked != self._secondary_piezo_selected_for_run:
+            blocker = QtCore.QSignalBlocker(self._secondary_piezo_panel)
+            self._secondary_piezo_panel.setChecked(self._secondary_piezo_selected_for_run)
+            del blocker
+            return
+        self._secondary_piezo_enabled = checked
+        self._set_secondary_piezo_visual_enabled(checked)
+        self._last_text_refresh_perf = 0.0
+
+    def _update_secondary_piezo_panel_visibility(self) -> None:
+        program = self._program.currentData() if hasattr(self, "_program") else self._initial.program
+        custom_task = self._active_custom_task(program)
+        sec_port = self._secondary_behavior_port.text().strip() if hasattr(self, "_secondary_behavior_port") else ""
+        has_sec = (
+            self._secondary_piezo_panel.isChecked()
+            or bool(sec_port)
+            or (
+                custom_task is not None
+                and (
+                    custom_task.uses_secondary_board
+                    or "B2:ADC0" in (custom_task.registered_ports or ())
+                )
+            )
+        )
+        self._secondary_piezo_panel.setVisible(has_sec)
+        if hasattr(self, "_session_form"):
+            self._secondary_behavior_port.setVisible(has_sec)
+            lbl = self._session_form.labelForField(self._secondary_behavior_port)
+            if lbl is not None:
+                lbl.setVisible(has_sec)
 
     def _set_label_text(self, label: QtWidgets.QLabel, text: str) -> None:
         key = id(label)
@@ -1584,12 +1907,39 @@ class MainWindow(QtWidgets.QMainWindow):
             self._piezo_curve.setData([], [])
             self._set_label_text(self._piezo_metrics, "Not selected")
 
+    def _set_secondary_piezo_visual_enabled(self, enabled: bool) -> None:
+        if self._secondary_piezo_visual_enabled is enabled:
+            return
+        self._secondary_piezo_visual_enabled = enabled
+        color = (16, 185, 129) if enabled else "#777777"
+        self._secondary_piezo_curve.setPen(pg.mkPen(color, width=1))
+        if not enabled:
+            self._secondary_piezo_curve.setData([], [])
+            self._set_label_text(self._secondary_piezo_metrics, "Not selected")
+
+    def _camera_saves_video(self, camera: CameraSettings) -> bool:
+        return (
+            bool(self._camera_mode.currentData())
+            if camera.save_video is None
+            else bool(camera.save_video)
+        )
+
+    @QtCore.Slot()
+    def _on_global_camera_mode_changed(self, *_args) -> None:
+        for card in self._camera_controls.values():
+            blocker = QtCore.QSignalBlocker(card.video_mode)
+            card.video_mode.setCurrentIndex(max(0, card.video_mode.findData(None)))
+            del blocker
+        self._update_camera_mode()
+
     @QtCore.Slot()
     def _update_camera_mode(self, *_args) -> None:
-        any_camera = any(card.isChecked() for card in self._camera_controls.values())
+        selected = [card for card in self._camera_controls.values() if card.isChecked()]
+        any_camera = bool(selected)
+        any_saving = any(self._camera_saves_video(card.value()) for card in selected)
         self._camera_mode.setEnabled(any_camera)
         if hasattr(self, "_video_encoder"):
-            self._video_encoder.setEnabled(any_camera and bool(self._camera_mode.currentData()))
+            self._video_encoder.setEnabled(any_camera and any_saving)
 
     @QtCore.Slot()
     def _update_sound_controls(self, *_args) -> None:
@@ -1641,7 +1991,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if mode_label is not None:
                 mode_label.setVisible(is_sound)
             show_markers = not is_reward and not behavioral and not is_custom and not sound_ttl
-            for widget in (self._do3_width, self._do3_interval):
+            for widget in (self._do3_width, self._do3_interval, self._do3_hardware_pwm, self._do3_timing_hint):
                 widget.setVisible(show_markers)
                 label = self._session_form.labelForField(widget)
                 if label is not None:
@@ -1649,6 +1999,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sound_do3_mode.setEnabled(self._do3_enabled.isChecked())
         self._do3_width.setEnabled(self._do3_enabled.isChecked() and not sound_ttl)
         self._do3_interval.setEnabled(self._do3_enabled.isChecked() and not sound_ttl)
+        self._do3_hardware_pwm.setEnabled(self._do3_enabled.isChecked() and not sound_ttl)
+        if hasattr(self, "_do3_timing_hint"):
+            if not self._do3_enabled.isChecked() or sound_ttl:
+                self._do3_timing_hint.setText("")
+            else:
+                pwm = do3_pwm_params(self._do3_interval.value(), self._do3_width.value()) if self._do3_hardware_pwm.isChecked() else None
+                if pwm is not None:
+                    self._do3_timing_hint.setText(f"MCU Hardware PWM ({pwm[0]} Hz, {pwm[1]}% duty)")
+                else:
+                    self._do3_timing_hint.setText("PC interval + MCU hardware pulse width (PulseDO3)")
         self._do2_single_delay.setEnabled(self._do2_enabled.isChecked())
         self._do2_single_width.setEnabled(self._do2_enabled.isChecked())
         if hasattr(self, "_syringe_offset"):
@@ -1665,6 +2025,8 @@ class MainWindow(QtWidgets.QMainWindow):
         profile = getattr(settings.optical, channel)
         self._error.clear()
         kwargs: dict[str, Any] = {"channel": channel}
+        if settings.optical.hardware_pulse_enabled(channel):
+            kwargs["hardware_pulse"] = True
         if channel in (LED0, LED1):
             kwargs["voltage_v"] = profile.voltage_v
         if self._controller.test_pulse(
@@ -1674,11 +2036,33 @@ class MainWindow(QtWidgets.QMainWindow):
         ):
             save_settings(settings, self._settings_path)
 
+    def _test_b2_do2_pwm(self) -> None:
+        self._test_b2_pwm(B2_DO2)
+
+    def _test_b2_pwm(self, channel: str) -> None:
+        settings = self._collect_settings()
+        profile = getattr(settings.optical, channel)
+        self._error.clear()
+        if profile.port.strip().casefold() == settings.behavior_port.strip().casefold():
+            self._error.setText("Secondary Harp Behavior COM port must differ from Primary Behavior.")
+            return
+        if self._controller.test_pwm_burst(
+            profile.port,
+            channel=channel,
+            frequency_hz=profile.frequency_hz,
+            duty_cycle_pct=profile.duty_cycle_pct,
+            pulse_count=profile.pulse_count,
+        ):
+            save_settings(settings, self._settings_path)
+
     def _start_preview(self) -> None:
         settings = self._collect_settings()
         self._piezo_selected_for_run = settings.piezo.enabled
         self._last_piezo_sample_count = -1
         self._last_piezo_xrange = None
+        self._secondary_piezo_selected_for_run = settings.secondary_piezo.enabled
+        self._last_secondary_piezo_sample_count = -1
+        self._last_secondary_piezo_xrange = None
         self._error.clear()
         if self._controller.start_preview(settings):
             save_settings(settings, self._settings_path)
@@ -1688,6 +2072,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._piezo_selected_for_run = settings.piezo.enabled
         self._last_piezo_sample_count = -1
         self._last_piezo_xrange = None
+        self._secondary_piezo_selected_for_run = settings.secondary_piezo.enabled
+        self._last_secondary_piezo_sample_count = -1
+        self._last_secondary_piezo_xrange = None
         self._error.clear()
         if self._controller.start_recording(settings):
             save_settings(settings, self._settings_path)
@@ -1797,9 +2184,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self._manual_reward_button.setEnabled(recording)
 
         if recording:
-            mode = "SAVING VIDEO" if self._camera_mode.currentData() else "PREVIEW ONLY"
-            if not any(card.isChecked() for card in self._camera_controls.values()):
+            selected_cams = [c.value() for c in self._camera_controls.values() if c.isChecked()]
+            if not selected_cams:
                 mode = "NO CAMERAS"
+            else:
+                saving_cnt = sum(
+                    1 for cam in selected_cams if self._camera_saves_video(cam)
+                )
+                if saving_cnt == len(selected_cams):
+                    mode = "SAVING VIDEO"
+                elif saving_cnt == 0:
+                    mode = "PREVIEW ONLY"
+                else:
+                    mode = "MIXED VIDEO + PREVIEW"
             self._recording_indicator.setText(f"● RUNNING · {mode}")
             self._recording_indicator.setStyleSheet(
                 "background:#b00020; color:white; font-weight:bold; "
@@ -1891,6 +2288,16 @@ class MainWindow(QtWidgets.QMainWindow):
             piezo_error = str(piezo_summary.get("error", "")).strip()
             if piezo_error:
                 warnings.append(f"Piezo error: {piezo_error}")
+        sec_piezo_summary = summary.get("secondary_piezo", {})
+        if isinstance(sec_piezo_summary, dict) and sec_piezo_summary.get("selected"):
+            camera_parts.append(
+                "B2 Piezo: "
+                f"{int(sec_piezo_summary.get('sample_count', 0))} samples, "
+                f"{float(sec_piezo_summary.get('effective_rate_hz', 0.0)):.1f} Hz"
+            )
+            sec_piezo_error = str(sec_piezo_summary.get("error", "")).strip()
+            if sec_piezo_error:
+                warnings.append(f"B2 Piezo error: {sec_piezo_error}")
         detail = "; ".join(camera_parts)
         self._status.setText(
             f"Task finalized ({duration:.1f} s). {detail}"
@@ -1934,9 +2341,16 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self._set_label_text(self._program_status, "")
         self._last_text_refresh_perf = 0.0
-        for key in ("p0", "p1", "sound", "trials", *OPTICAL_CHANNELS):
+        for key in ("do0", "do1", "p0", "p1", "sound", "trials", *OPTICAL_CHANNELS, B2_DO2):
             if summary.get(key, {}).get("error"):
                 warnings.append(f"{key}: {summary[key]['error']}")
+        sec_harp = summary.get("secondary_harp", {})
+        if isinstance(sec_harp, dict):
+            for key in ("do0", "do1", "p0", "p1", "do2", "do3", *OPTICAL_CHANNELS):
+                if sec_harp.get(key, {}).get("error"):
+                    warnings.append(f"B2:{key}: {sec_harp[key]['error']}")
+            if sec_harp.get("reader_error"):
+                warnings.append(f"B2 reader: {sec_harp['reader_error']}")
         if summary.get("error"):
             warnings.append(str(summary["error"]))
         for channel in (0, 2, 3):
@@ -1957,7 +2371,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     warnings.append("DO3 alignment is incomplete: missing start or stop marker.")
             if output.get("error"):
                 warnings.append(f"{key.upper()} output error: {output['error']}")
-        for channel, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
+        for channel, label in ((P2_DO, "P2 DO"), (B2_DO2, "B2 DO2"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
             output = summary.get(channel, {})
             if output.get("enabled"):
                 v_note = f" @ {output['voltage_v']:.2f} V" if channel in (LED0, LED1) and "voltage_v" in output else ""
@@ -1993,6 +2407,13 @@ class MainWindow(QtWidgets.QMainWindow):
         snapshot = self._controller.capture_snapshot()
         piezo = self._controller.piezo_snapshot(max_points=1000)
         self._refresh_piezo(piezo, update_text=update_text)
+        if (
+            self._secondary_piezo_panel.isVisible()
+            or self._secondary_piezo_selected_for_run
+            or self._secondary_piezo_panel.isChecked()
+        ):
+            sec_piezo = self._controller.secondary_piezo_snapshot(max_points=1000)
+            self._refresh_secondary_piezo(sec_piezo, update_text=update_text)
         selected = {
             channel
             for channel, controls in self._camera_controls.items()
@@ -2017,7 +2438,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         activity = " | ".join(
                             f"{label}: {harp.get(c, {}).get('state', 'idle')} "
                             f"{harp.get(c, {}).get('pulse_index', 0)}/{harp.get(c, {}).get('pulses_per_trial', 0)}"
-                            for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1"))
+                            for c, label in ((P2_DO, "P2 DO"), (B2_DO2, "B2 DO2"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1"))
                             if harp.get(c, {}).get("enabled"))
                     elif trials.get("program") == PROGRAM_RANDOM_REWARD:
                         selected_output = trials.get("requested", {}).get("output", "p0")
@@ -2052,22 +2473,25 @@ class MainWindow(QtWidgets.QMainWindow):
                             if isinstance(tt, dict):
                                 all_req_steps.extend(tt.get("steps", ()))
                         optical_parts = []
-                        for c, label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
-                            opt = harp.get(c, {})
-                            if not opt.get("enabled"):
-                                continue
-                            state_str = str(opt.get("state", "idle"))
-                            v_note = f" ({opt['voltage_v']:.2f} V)" if c in (LED0, LED1) and "voltage_v" in opt else ""
-                            req_count = next(
-                                (int(s.get("pulse_count", 0)) for s in all_req_steps if isinstance(s, dict) and s.get("output") == label),
-                                0,
-                            )
-                            total_pulses = int(opt.get("pulses_per_trial", 0))
-                            if state_str == "waiting" and req_count > total_pulses:
-                                total_pulses = req_count
-                            optical_parts.append(
-                                f"{label}{v_note}: {state_str} {int(opt.get('pulse_index', 0))}/{total_pulses}"
-                            )
+                        sec_diag_live = harp.get("secondary", {})
+                        for board_prefix, diag_src in (("", harp), ("B2:", sec_diag_live if isinstance(sec_diag_live, dict) else {})):
+                            for c, base_label in ((P2_DO, "P2 DO"), (P2_DIO, "P2 DIO"), (LED0, "LED0"), (LED1, "LED1")):
+                                opt = diag_src.get(c, {})
+                                if not isinstance(opt, dict) or not opt.get("enabled"):
+                                    continue
+                                full_lbl = f"{board_prefix}{base_label}"
+                                state_str = str(opt.get("state", "idle"))
+                                v_note = f" ({opt['voltage_v']:.2f} V)" if c in (LED0, LED1) and "voltage_v" in opt else ""
+                                req_count = next(
+                                    (int(s.get("pulse_count", 0)) for s in all_req_steps if isinstance(s, dict) and s.get("output") == full_lbl),
+                                    0,
+                                )
+                                total_pulses = int(opt.get("pulses_per_trial", 0))
+                                if state_str == "waiting" and req_count > total_pulses:
+                                    total_pulses = req_count
+                                optical_parts.append(
+                                    f"{full_lbl}{v_note}: {state_str} {int(opt.get('pulse_index', 0))}/{total_pulses}"
+                                )
                         p0_total = int(harp.get("p0", {}).get("pulse_total", 0) or 0)
                         uses_p0 = any(
                             isinstance(s, dict) and s.get("output") == "P0" and s.get("kind") in ("Reward", "TTL pulse")
@@ -2107,8 +2531,26 @@ class MainWindow(QtWidgets.QMainWindow):
                         part for part in (count_text, piezo_text) if part
                     )
                     piezo_error = str(piezo_diag.get("error", "")).strip()
-                output_errors = [f"{c.upper()}: {harp[c]['error']}" for c in OPTICAL_CHANNELS
+                sec_diag = harp.get("secondary", {})
+                if self._secondary_piezo_selected_for_run and isinstance(sec_diag, dict):
+                    sec_piezo_diag = sec_diag.get("piezo", {})
+                    if isinstance(sec_piezo_diag, dict):
+                        sec_text = (
+                            f"B2 Piezo: {int(sec_piezo_diag.get('sample_count', 0))} "
+                            f"@ {float(sec_piezo_diag.get('effective_rate_hz', 0.0)):.1f} Hz"
+                        )
+                        count_text = " | ".join(part for part in (count_text, sec_text) if part)
+                        sec_err = str(sec_piezo_diag.get("error", "")).strip()
+                        if sec_err and not piezo_error:
+                            piezo_error = f"B2 Piezo: {sec_err}"
+                output_errors = [f"{c.upper()}: {harp[c]['error']}" for c in (*OPTICAL_CHANNELS, "do0", "do1")
                                  if harp.get(c, {}).get("error")]
+                if isinstance(sec_diag, dict):
+                    for key in ("do0", "do1", "p0", "p1", "do2", "do3", *OPTICAL_CHANNELS):
+                        if sec_diag.get(key, {}).get("error"):
+                            output_errors.append(f"B2:{key.upper()}: {sec_diag[key]['error']}")
+                    if sec_diag.get("reader_error"):
+                        output_errors.append(f"B2: {sec_diag['reader_error']}")
                 for channel in (0, 2, 3):
                     key = "p0" if channel == 0 else f"do{channel}"
                     output = harp.get(key, {})
@@ -2219,21 +2661,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"{error_text}",
             )
 
-    def _refresh_piezo(
-        self, snapshot: dict[str, Any], *, update_text: bool = True
-    ) -> None:
-        selected = (
-            self._piezo_selected_for_run
-            if self._controller.state
-            not in (ControllerState.IDLE, ControllerState.PREVIEWING)
-            else self._piezo_box.isChecked()
-        )
+    def _update_piezo_display(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        selected: bool,
+        set_visual_enabled,
+        curve,
+        plot,
+        metrics_label: QtWidgets.QLabel,
+        trace_window_s: float,
+        last_sample_count: int,
+        last_xrange: tuple[float, float] | None,
+        update_text: bool,
+    ) -> tuple[int, tuple[float, float] | None]:
         if not selected:
-            self._set_piezo_visual_enabled(False)
-            return
-        self._set_piezo_visual_enabled(True)
+            set_visual_enabled(False)
+            return last_sample_count, last_xrange
+        set_visual_enabled(True)
         sample_count = int(snapshot.get("sample_count", 0))
-        if sample_count != self._last_piezo_sample_count:
+        if sample_count != last_sample_count:
             times = np.asarray(snapshot.get("times", ()), dtype=float)
             volts = np.asarray(snapshot.get("volts", ()), dtype=float)
             if times.size and times.size == volts.size:
@@ -2242,22 +2689,20 @@ class MainWindow(QtWidgets.QMainWindow):
                         times, volts, 1000
                     )
                 latest = float(times[-1])
-                self._piezo_curve.setData(times, volts, skipFiniteCheck=True)
-                window = float(self._initial.piezo.trace_window_s)
+                curve.setData(times, volts, skipFiniteCheck=True)
+                window = float(trace_window_s)
                 if latest <= window:
                     x_range = (0.0, window)
                 else:
                     right = math.ceil(latest * 10.0 - 1e-9) / 10.0
                     x_range = (round(right - window, 6), right)
-                if x_range != self._last_piezo_xrange:
-                    self._piezo_plot.setXRange(
-                        x_range[0], x_range[1], padding=0
-                    )
-                    self._last_piezo_xrange = x_range
-            self._last_piezo_sample_count = sample_count
+                if x_range != last_xrange:
+                    plot.setXRange(x_range[0], x_range[1], padding=0)
+                    last_xrange = x_range
+            last_sample_count = sample_count
 
         if not update_text:
-            return
+            return last_sample_count, last_xrange
         voltage = snapshot.get("last_voltage_v")
         rate = float(snapshot.get("effective_rate_hz", 0.0))
         error = str(snapshot.get("error", "")).strip()
@@ -2278,9 +2723,60 @@ class MainWindow(QtWidgets.QMainWindow):
             f"{float(voltage):.4f} V" if voltage is not None else "-- V"
         )
         self._set_label_text(
-            self._piezo_metrics,
+            metrics_label,
             f"{status} | {voltage_text} | {rate:.1f} Hz | "
             f"{sample_count} samples",
+        )
+        return last_sample_count, last_xrange
+
+    def _refresh_piezo(
+        self, snapshot: dict[str, Any], *, update_text: bool = True
+    ) -> None:
+        selected = (
+            self._piezo_selected_for_run
+            if self._controller.state
+            not in (ControllerState.IDLE, ControllerState.PREVIEWING)
+            else self._piezo_box.isChecked()
+        )
+        (
+            self._last_piezo_sample_count,
+            self._last_piezo_xrange,
+        ) = self._update_piezo_display(
+            snapshot,
+            selected=selected,
+            set_visual_enabled=self._set_piezo_visual_enabled,
+            curve=self._piezo_curve,
+            plot=self._piezo_plot,
+            metrics_label=self._piezo_metrics,
+            trace_window_s=self._initial.piezo.trace_window_s,
+            last_sample_count=self._last_piezo_sample_count,
+            last_xrange=self._last_piezo_xrange,
+            update_text=update_text,
+        )
+
+    def _refresh_secondary_piezo(
+        self, snapshot: dict[str, Any], *, update_text: bool = True
+    ) -> None:
+        selected = (
+            self._secondary_piezo_selected_for_run
+            if self._controller.state
+            not in (ControllerState.IDLE, ControllerState.PREVIEWING)
+            else self._secondary_piezo_panel.isChecked()
+        )
+        (
+            self._last_secondary_piezo_sample_count,
+            self._last_secondary_piezo_xrange,
+        ) = self._update_piezo_display(
+            snapshot,
+            selected=selected,
+            set_visual_enabled=self._set_secondary_piezo_visual_enabled,
+            curve=self._secondary_piezo_curve,
+            plot=self._secondary_piezo_plot,
+            metrics_label=self._secondary_piezo_metrics,
+            trace_window_s=self._initial.secondary_piezo.trace_window_s,
+            last_sample_count=self._last_secondary_piezo_sample_count,
+            last_xrange=self._last_secondary_piezo_xrange,
+            update_text=update_text,
         )
 
     def _capture_program_layout(self) -> dict[str, Any]:

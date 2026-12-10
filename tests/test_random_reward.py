@@ -1,6 +1,7 @@
 """Random reward/infusion tests: all I/O uses simulated devices."""
 
 import dataclasses
+import threading
 import time
 
 import pytest
@@ -23,8 +24,32 @@ class DeliveryWire(FakeSerial):
         super().__init__()
         self.levels = {0: False, 1: False, 2: False, 3: False}
         self.edges = []
-        self.original_mask = self.pulse_mask = 0x3018
+        self.original_mask = self.pulse_mask = 0x0010
+        self.registers[int(Reg.OUTPUT_PULSE_ENABLE)] = self.original_mask
         self.fault = fault
+        self._hw_lock = threading.Lock()
+        self._hw_timers: dict[int, threading.Timer] = {}
+
+    def _cancel_hw_timer(self, channel: int) -> None:
+        timer = self._hw_timers.pop(channel, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _expire_hw(self, channels: tuple[int, ...]) -> None:
+        now = time.perf_counter()
+        with self._hw_lock:
+            for channel in channels:
+                self._hw_timers.pop(channel, None)
+                if self.levels.get(channel):
+                    self.levels[channel] = False
+                    self.edges.append((channel, False, now))
+
+    def close(self):
+        with self._hw_lock:
+            for timer in set(self._hw_timers.values()):
+                timer.cancel()
+            self._hw_timers.clear()
+        super().close()
 
     def write(self, data):
         frame = bytes(data)
@@ -33,6 +58,7 @@ class DeliveryWire(FakeSerial):
             self.writes.append(frame)
             if frame[0] == 2:
                 self.pulse_mask = mask
+                self.registers[int(Reg.OUTPUT_PULSE_ENABLE)] = mask
                 if self.fault == "config" and mask != self.original_mask:
                     return len(frame)
             self.push(build_harp_message(frame[0], Reg.OUTPUT_PULSE_ENABLE,
@@ -45,11 +71,25 @@ class DeliveryWire(FakeSerial):
                 self.fault = None
                 raise IOError("simulated delivery write failure")
             now = time.perf_counter()
-            for channel, bit in ((0, 8), (1, 16), (2, 4096), (3, 8192)):
-                if mask & bit:
-                    if self.levels[channel] != high:
-                        self.edges.append((channel, high, now))
-                    self.levels[channel] = high
+            pulse_regs = {0: int(Reg.PULSE_SUPPLY_PORT0), 1: int(Reg.PULSE_SUPPLY_PORT1), 2: int(Reg.PULSE_DO2), 3: int(Reg.PULSE_DO3)}
+            by_ms: dict[int, list[int]] = {}
+            with self._hw_lock:
+                for channel, bit in ((0, 8), (1, 16), (2, 4096), (3, 8192)):
+                    if mask & bit:
+                        self._cancel_hw_timer(channel)
+                        if self.levels[channel] != high:
+                            self.edges.append((channel, high, now))
+                        self.levels[channel] = high
+                        if high and (self.pulse_mask & bit):
+                            ms = max(1, int(self.registers.get(pulse_regs[channel], 100)))
+                            by_ms.setdefault(ms, []).append(channel)
+                for ms, channels in by_ms.items():
+                    ch_tuple = tuple(channels)
+                    timer = threading.Timer(ms / 1000.0, self._expire_hw, args=(ch_tuple,))
+                    timer.daemon = True
+                    for channel in ch_tuple:
+                        self._hw_timers[channel] = timer
+                    timer.start()
             if grouped and ((high and self.fault in ("high_ack", "split_ack")) or
                             (not high and self.fault == "clear_ack")):
                 self.writes.append(frame)
@@ -115,7 +155,7 @@ def test_complete_trials_use_combined_edges_and_matching_logs(tmp_path, output, 
         assert controller.start_recording(settings)
         wait_state(controller, ControllerState.RECORDING, timeout=4)
         origin = controller._recording_started_perf
-        assert wire.pulse_mask == wire.original_mask & ~mask
+        assert wire.pulse_mask == wire.original_mask | mask
         wire.push(timestamped_analog_event(100, 0, (80, 0, 0)))
         folder, summary = wait_finished(controller, tmp_path)
         assert summary["result"] == "completed"
@@ -201,7 +241,12 @@ def test_failures_abort_and_restore_configuration(tmp_path, fault):
     wire = DeliveryWire(fault if fault == "config" else None)
     controller, _ = controller_for(wire)
     try:
-        assert controller.start_recording(reward_settings(tmp_path, initial_delay_s=0.2))
+        cfg = (
+            reward_settings(tmp_path, output="do2", do2_width_s=0.0705, initial_delay_s=0.2)
+            if fault == "clear_ack"
+            else reward_settings(tmp_path, initial_delay_s=0.2)
+        )
+        assert controller.start_recording(cfg)
         if fault != "config":
             wait_state(controller, ControllerState.RECORDING, timeout=4)
             wire.fault = fault

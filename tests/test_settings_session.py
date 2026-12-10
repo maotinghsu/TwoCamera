@@ -23,7 +23,8 @@ def test_defaults_match_validated_rig_configuration():
     assert settings.do2_enabled is False
     assert settings.do3_enabled is True
     assert settings.do3_pulse_width_ms == 100
-    assert settings.do3_interval_s == 10.0
+    assert settings.do3_interval_s == 1.0
+    assert settings.do3_hardware_pwm is True
     assert settings.do2_single_delay_s == 30.0
     assert settings.do2_single_width_s == 15.0
     assert settings.piezo.enabled is True

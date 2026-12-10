@@ -15,7 +15,7 @@ from two_camera.controller import ControllerState, RecordingController
 from two_camera.harp import HarpCameraController, Reg
 from two_camera.outputs import PULSE_COLUMNS, PulseOutput
 from two_camera.session import RecordingSession
-from two_camera.settings import RecorderSettings
+from two_camera.settings import RecorderSettings, do3_pwm_params, hw_pulse_width_ms
 from .test_controller import FakeCapture, wait_state
 from .test_harp import FakeSerial, timestamped_analog_event, wait_until
 
@@ -29,6 +29,26 @@ class WireSerial(FakeSerial):
         self.fail_high = True
         self.fail_after = 0
         self.matches = 0
+        self._hw_lock = threading.Lock()
+        self._hw_timers: dict[int, threading.Timer] = {}
+
+    def _cancel_hw_timer(self, channel: int) -> None:
+        timer = self._hw_timers.pop(channel, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _expire_hw(self, channel: int) -> None:
+        with self._hw_lock:
+            self._hw_timers.pop(channel, None)
+            if self.levels.get(channel):
+                self.levels[channel] = False
+                self.edges.append((channel, False, time.perf_counter()))
+
+    def close(self):
+        with self._hw_lock:
+            for ch in list(self._hw_timers):
+                self._cancel_hw_timer(ch)
+        super().close()
 
     def write(self, data):
         frame = bytes(data)
@@ -42,24 +62,35 @@ class WireSerial(FakeSerial):
                     self.fail_channel = None  # one failed command, low retry works
                     raise OSError(f"DO{channel} simulated write failure")
             now = time.perf_counter()
-            self.edges.append((channel, high, now))
-            self.levels[channel] = high
+            pulse_reg = int(Reg.PULSE_DO2) if channel == 2 else int(Reg.PULSE_DO3)
+            with self._hw_lock:
+                self._cancel_hw_timer(channel)
+                self.edges.append((channel, high, now))
+                self.levels[channel] = high
+                if high and (self.registers.get(int(Reg.OUTPUT_PULSE_ENABLE), 0) & mask):
+                    ms = max(1, int(self.registers.get(pulse_reg, 100)))
+                    timer = threading.Timer(ms / 1000.0, self._expire_hw, args=(channel,))
+                    timer.daemon = True
+                    self._hw_timers[channel] = timer
+                    timer.start()
         return super().write(frame)
 
 
 def settings_for(tmp_path, **changes):
+    defaults = dict(do2_enabled=True, do3_enabled=True, do3_hardware_pwm=False)
+    defaults.update(changes)
     return dataclasses.replace(
         RecorderSettings(), data_root=str(tmp_path), subject_id="test",
-        session_name="outputs", do2_enabled=True, do3_enabled=True,
-        **changes,
+        session_name="outputs",
+        **defaults,
     )
 
 
 def open_harp(tmp_path, *, serial=None, **changes):
     base = RecorderSettings()
     defaults = dict(
-        do2_enabled=True, do3_enabled=True,
-        do2_single_delay_s=0.02, do2_single_width_s=0.35,
+        do2_enabled=True, do3_enabled=True, do3_hardware_pwm=False,
+        do2_single_delay_s=0.02, do2_single_width_s=0.3505,
         do3_pulse_width_ms=10, do3_interval_s=0.1,
     )
     defaults.update(changes)
@@ -401,11 +432,13 @@ def test_shutdown_requested_during_startup_cannot_rearm_syringe(tmp_path):
 def test_falling_edge_failure_retries_low_and_keeps_other_channel_running(tmp_path, channel):
     harp, wire, session, _ = open_harp(tmp_path, do2_single_delay_s=0)
     try:
+        if channel == 3:
+            harp._outputs[3].hardware_pulse = False
         harp.start_recording_outputs(recording_start_perf=time.perf_counter())
         wire.fail_channel = channel
         wire.fail_high = False
         wait_until(lambda: bool(harp.diagnostics[f"do{channel}"]["error"]))
-        assert not wire.levels[channel]
+        wait_until(lambda: not wire.levels[channel])
         assert not harp.diagnostics[f"do{5-channel}"]["error"]
         harp.stop_recording_outputs(send_final=True)
         assert read_pulses(session, channel)  # includes measured low retry
@@ -424,7 +457,7 @@ def test_runtime_csv_failure_is_channel_local(tmp_path, channel):
         harp.start_recording_outputs(recording_start_perf=time.perf_counter())
         harp._outputs[channel]._writer = FailedWriter()
         wait_until(lambda: bool(harp.diagnostics[f"do{channel}"]["error"]))
-        assert not wire.levels[channel]
+        wait_until(lambda: not wire.levels[channel])
         if channel == 3:
             assert harp.diagnostics["do2"]["single_status"] == "completed"
         else:
@@ -537,7 +570,7 @@ def test_lost_do2_clear_is_retried_without_postponing_do3(tmp_path):
     wire = DroppedClearSerial()
     harp, _, session, t0 = open_harp(
         tmp_path, serial=wire, do2_single_delay_s=0.1,
-        do2_single_width_s=0.1, do3_interval_s=0.1,
+        do2_single_width_s=0.1005, do3_interval_s=0.1,
     )
     try:
         origin = time.perf_counter()
@@ -562,7 +595,7 @@ def test_lost_do2_clear_is_retried_without_postponing_do3(tmp_path):
 
 def test_missing_clear_confirmation_is_error_not_completed_and_do3_continues(tmp_path):
     wire = DroppedClearSerial(forever=True)
-    harp, _, session, _ = open_harp(tmp_path, serial=wire, do2_single_delay_s=0, do2_single_width_s=0.02)
+    harp, _, session, _ = open_harp(tmp_path, serial=wire, do2_single_delay_s=0, do2_single_width_s=0.0205)
     try:
         harp.start_recording_outputs(recording_start_perf=time.perf_counter())
         wait_until(lambda: harp.diagnostics["do2"]["single_status"] == "error")
@@ -612,7 +645,7 @@ def test_timestamped_error_reply_is_not_mistaken_for_clear_success(tmp_path):
             return super().write(data)
 
     wire = RejectOnceSerial()
-    harp, _, _, _ = open_harp(tmp_path, serial=wire, do2_single_delay_s=0, do2_single_width_s=0.01)
+    harp, _, _, _ = open_harp(tmp_path, serial=wire, do2_single_delay_s=0, do2_single_width_s=0.0105)
     try:
         harp.start_recording_outputs(recording_start_perf=time.perf_counter())
         wait_until(lambda: harp.diagnostics["do2"]["single_status"] == "completed")
@@ -779,3 +812,82 @@ def test_command_spacing_prevents_colliding_edges_with_heartbeat_and_piezo(tmp_p
             assert float(row["rising_host_elapsed_s"]) + t0 == pytest.approx(origin + 0.1 * index, abs=0.035)
     finally:
         harp.close()
+
+
+def test_do3_1hz_hardware_pwm_default_and_no_stop_marker(tmp_path):
+    """Default 1 Hz / 100 ms DO3 alignment runs on Hardware PWM and omits out-of-phase stop marker."""
+    wire = WireSerial()
+    orig_mask = 0x1018
+    wire.pulse_mask = orig_mask
+    wire.registers[int(Reg.OUTPUT_PULSE_ENABLE)] = orig_mask
+    wire.registers[int(Reg.PWM_FREQUENCY_DO3)] = 1000
+    wire.registers[int(Reg.PWM_DUTY_CYCLE_DO3)] = 50
+    base = RecorderSettings()
+    assert base.do3_interval_s == pytest.approx(1.0)
+    assert base.do3_pulse_width_ms == 100
+    assert base.do3_hardware_pwm is True
+    assert do3_pwm_params(base.do3_interval_s, base.do3_pulse_width_ms) == (1, 10)
+
+    harp, _, session, _ = open_harp(
+        tmp_path,
+        serial=wire,
+        do2_enabled=False,
+        do3_enabled=True,
+        do3_interval_s=0.1,
+        do3_pulse_width_ms=10,
+        do3_hardware_pwm=True,
+    )
+    try:
+        origin = time.perf_counter()
+        harp.start_recording_outputs(recording_start_perf=origin)
+        assert wire.registers[int(Reg.PWM_FREQUENCY_DO3)] == 10
+        assert wire.registers[int(Reg.PWM_DUTY_CYCLE_DO3)] == 10
+        assert (wire.pulse_mask & 0x2000) == 0  # DO3 single-pulse bit cleared during PWM.
+        assert any(f[2] == Reg.PWM_START and (f[5] & 0x08) for f in wire.writes)
+        time.sleep(0.18)
+        harp.stop_recording_outputs(send_final=True)
+        assert any(f[2] == Reg.PWM_STOP and (f[5] & 0x08) for f in wire.writes)
+    finally:
+        harp.close()
+
+    markers = read_pulses(session, 3)
+    assert markers[0]["pulse_type"] == "start"
+    assert all(row["pulse_type"] != "stop" for row in markers)
+    assert harp.diagnostics["do3"]["timing_mode"] == "hardware_pwm"
+    assert wire.pulse_mask == orig_mask
+    assert wire.registers[int(Reg.PWM_FREQUENCY_DO3)] == 1000
+    assert wire.registers[int(Reg.PWM_DUTY_CYCLE_DO3)] == 50
+
+
+def test_do3_non_pwm_interval_falls_back_to_pc_intervals_with_mcu_pulse_width(tmp_path):
+    """Intervals outside 1-500 Hz (e.g. 10 s) fall back to PC intervals with MCU PULSE_DO3 width."""
+    base = RecorderSettings(do3_interval_s=10.0, do3_pulse_width_ms=100, do3_hardware_pwm=True)
+    assert do3_pwm_params(base.do3_interval_s, base.do3_pulse_width_ms) is None
+    assert hw_pulse_width_ms(3.0) == 3000
+    assert hw_pulse_width_ms(70.0) is None
+
+    wire = WireSerial()
+    harp, _, session, _ = open_harp(
+        tmp_path,
+        serial=wire,
+        do2_single_delay_s=0.05,
+        do2_single_width_s=0.04,  # 40 ms MCU width independent of preceding delay
+        do3_interval_s=10.0,
+        do3_pulse_width_ms=20,
+        do3_hardware_pwm=True,
+    )
+    try:
+        origin = time.perf_counter()
+        harp.start_recording_outputs(recording_start_perf=origin)
+        wait_until(lambda: harp.diagnostics["do2"]["single_status"] == "completed")
+        harp.stop_recording_outputs(send_final=True)
+    finally:
+        harp.close()
+
+    assert not any(f[2] in (Reg.PWM_START, Reg.PWM_STOP) for f in wire.writes)
+    assert any(f[2] == Reg.PULSE_DO2 and int.from_bytes(f[5:7], "little") == 40 for f in wire.writes)
+    assert harp.diagnostics["do2"]["timing_mode"] == "hardware_pulse"
+    assert harp.diagnostics["do3"]["timing_mode"] == "hardware_pulse"
+    markers = read_pulses(session, 3)
+    assert markers[0]["pulse_type"] == "start" and markers[-1]["pulse_type"] == "stop"
+

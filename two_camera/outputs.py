@@ -10,7 +10,20 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .settings import LED0, LED1, P2_DO, P2_DIO, PulseTrainSettings, led_voltage_to_current_ma
+from .settings import (
+    B2_DO0,
+    B2_DO1,
+    B2_DO2,
+    B2_DO3,
+    B2_PWM_LABELS,
+    LED0,
+    LED1,
+    P2_DIO,
+    P2_DO,
+    PulseTrainSettings,
+    PwmBurstSettings,
+    led_voltage_to_current_ma,
+)
 
 log = logging.getLogger(__name__)
 PULSE_COLUMNS = [
@@ -23,23 +36,36 @@ class PulseOutput:
     """Own one output's thread, cancellation, CSV and measured pulse state."""
 
     def __init__(
-        self, channel: int, write_level: Callable[[int, bool], float | None], *,
+        self, channel: int | str, write_level: Callable[[int | str, bool], float | None], *,
         enabled: bool, width_s: float, delay_s: float = 0.0,
         interval_s: float = 10.0, marker_mode: bool | None = None,
+        hardware_pulse: bool = False,
+        hardware_pwm: bool = False,
+        pwm_frequency_hz: int | None = None,
+        pwm_duty_cycle_pct: int | None = None,
+        write_pwm_state: Callable[[bool], float | None] | None = None,
     ) -> None:
         self.channel = channel
         self.label = {
+            "do0": "DO0",
+            "do1": "DO1",
             P2_DO: "P2 DO",
             P2_DIO: "P2 DIO",
             LED0: "LED0",
             LED1: "LED1",
+            **B2_PWM_LABELS,
         }.get(channel, f"P{channel}" if channel in (0, 1) else f"DO{channel}")
         self.marker_mode = channel == 3 if marker_mode is None else marker_mode
         self.enabled = enabled
         self.width_s = width_s
         self.delay_s = delay_s
         self.interval_s = interval_s
+        self.hardware_pulse = bool(hardware_pulse)
+        self.hardware_pwm = bool(hardware_pwm and write_pwm_state is not None)
+        self.pwm_frequency_hz = int(pwm_frequency_hz) if pwm_frequency_hz is not None else None
+        self.pwm_duty_cycle_pct = int(pwm_duty_cycle_pct) if pwm_duty_cycle_pct is not None else None
         self._write_level = write_level
+        self._write_pwm_state = write_pwm_state
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -53,6 +79,7 @@ class PulseOutput:
         self._final_attempted = False
         self._error = ""
         self._last_edges: tuple[float, float] | None = None
+        self._pwm_start_perf: float | None = None
         self._state = "not_reached" if channel == 2 else "idle"
         self._counts = {"single": 0} if not self.marker_mode else {
             "start": 0, "periodic": 0, "stop": 0,
@@ -65,8 +92,14 @@ class PulseOutput:
     @property
     def diagnostics(self) -> dict[str, Any]:
         with self._lock:
-            return {
+            timing_mode = (
+                "hardware_pwm"
+                if self.hardware_pwm
+                else ("hardware_pulse" if self.hardware_pulse else "pc_timed")
+            )
+            diag = {
                 "enabled": self.enabled,
+                "timing_mode": timing_mode,
                 "requested_single_delay_s": self.delay_s if self.channel == 2 else None,
                 "requested_single_width_s": self.width_s if self.channel == 2 else None,
                 "requested_pulse_width_ms": self.width_s * 1000 if self.channel != 2 else None,
@@ -84,6 +117,10 @@ class PulseOutput:
                     "mean": self._width_total / self._width_count if self._width_count else None,
                 },
             }
+            if self.hardware_pwm:
+                diag["pwm_frequency_hz"] = self.pwm_frequency_hz
+                diag["pwm_duty_cycle_pct"] = self.pwm_duty_cycle_pct
+            return diag
 
     def open_log(self, path: pathlib.Path, *, t0: float) -> None:
         self._t0 = t0
@@ -110,6 +147,13 @@ class PulseOutput:
         if self.channel == 2 and self._stop.is_set():
             return
         self._started = True
+        if self.marker_mode and self.hardware_pwm and self._write_pwm_state is not None:
+            sent = self._write_pwm_state(True)
+            rising = time.perf_counter() if sent is None else sent
+            self._pwm_start_perf = rising
+            self._state = "running"
+            self._log_pulse("start", rising, rising + self.width_s)
+            return
         if self.marker_mode:
             # The complete start marker is part of atomic recording startup.
             self._emit("start")
@@ -163,6 +207,32 @@ class PulseOutput:
 
     def finish_markers(self, *, send_final: bool, deadline: float | None = None) -> None:
         self.cancel()
+        if self.marker_mode and self.hardware_pwm and self._write_pwm_state is not None:
+            if self._started and not self._final_attempted:
+                self._final_attempted = True
+                try:
+                    if send_final and deadline is not None:
+                        self.wait_until(deadline)
+                    sent_stop = self._write_pwm_state(False)
+                    stop_perf = time.perf_counter() if sent_stop is None else sent_stop
+                    if self._pwm_start_perf is not None and self.pwm_frequency_hz:
+                        period_s = 1.0 / float(self.pwm_frequency_hz)
+                        index = 1
+                        while True:
+                            rise = self._pwm_start_perf + index * period_s
+                            if rise >= stop_perf - 1e-6:
+                                break
+                            fall = min(rise + self.width_s, stop_perf)
+                            self._log_pulse("periodic", rise, fall)
+                            index += 1
+                except Exception as exc:
+                    self._record_error(exc)
+                finally:
+                    self._started = False
+            if not self._error:
+                self._state = "stopped"
+            self._started = False
+            return
         if (
             send_final and self.enabled and self._started
             and not self._final_attempted
@@ -179,18 +249,24 @@ class PulseOutput:
         self._started = False
 
     @staticmethod
-    def wait_until(deadline: float, stop: threading.Event | None = None) -> bool:
+    def wait_until(
+        deadline: float,
+        stop: threading.Event | None = None,
+        *,
+        spin_margin_s: float = 0.002,
+    ) -> bool:
         """Wait to an absolute deadline, yielding the GIL near the edge."""
+        margin = max(0.002, float(spin_margin_s))
         while True:
             if stop is not None and stop.is_set():
                 return False
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 return True
-            if remaining > 0.002:
+            if remaining > margin:
                 if stop is None:
-                    time.sleep(remaining - 0.002)
-                elif stop.wait(remaining - 0.002):
+                    time.sleep(remaining - margin)
+                elif stop.wait(remaining - margin):
                     return False
             else:
                 time.sleep(0)
@@ -264,11 +340,15 @@ class PulseOutput:
                 nominal_end = rising + self.width_s
                 target = min(nominal_end, end_perf) if end_perf is not None else nominal_end
                 uninterrupted = self.wait_until(target, self._stop if interruptible else None)
-                sent = self._write_level(self.channel, False)
-                falling = time.perf_counter() if sent is None else sent
-                completed = uninterrupted and (
-                    end_perf is None or nominal_end <= end_perf
-                )
+                if self.hardware_pulse and uninterrupted and (end_perf is None or nominal_end <= end_perf):
+                    falling = nominal_end
+                    completed = True
+                else:
+                    sent = self._write_level(self.channel, False)
+                    falling = time.perf_counter() if sent is None else sent
+                    completed = uninterrupted and (
+                        end_perf is None or nominal_end <= end_perf
+                    )
             except Exception as exc:
                 failure = exc
                 try:
@@ -342,9 +422,24 @@ OPTICAL_PULSE_COLUMNS = [
 class PulseTrainOutput(PulseOutput):
     """Cancellable finite train; a late edge extends, never compresses, the train."""
 
-    def __init__(self, channel: str, write_level, profile: PulseTrainSettings):
+    def __init__(
+        self,
+        channel: str,
+        write_level,
+        profile: PulseTrainSettings,
+        *,
+        hardware_pulse: bool = False,
+    ):
+        self.hardware_pulse = bool(hardware_pulse)
+        self.hardware_pulse_ms = int(round(profile.width_ms)) if self.hardware_pulse else None
+        width_s = (
+            self.hardware_pulse_ms / 1000.0
+            if self.hardware_pulse_ms is not None
+            else profile.width_ms / 1000
+        )
         super().__init__(channel, write_level, enabled=profile.enabled,
-                         width_s=profile.width_ms / 1000, marker_mode=False)
+                         width_s=width_s, marker_mode=False,
+                         hardware_pulse=self.hardware_pulse)
         self.profile = profile
         self._trial_index = self._pulse_index = 0
 
@@ -352,6 +447,8 @@ class PulseTrainOutput(PulseOutput):
     def diagnostics(self):
         return {
             **super().diagnostics,
+            "timing_mode": "hardware_pulse" if self.hardware_pulse else "pc_timed",
+            "hardware_pulse_ms": self.hardware_pulse_ms,
             "trial_index": self._trial_index,
             "pulse_index": self._pulse_index,
             "pulses_per_trial": self.profile.pulse_count,
@@ -382,6 +479,56 @@ class PulseTrainOutput(PulseOutput):
             self._width_min = width if self._width_min is None else min(width, self._width_min)
             self._width_max = width if self._width_max is None else max(width, self._width_max)
 
+    def _emit_hardware_pulse(
+        self,
+        *,
+        interruptible: bool = True,
+        end_perf: float | None = None,
+    ) -> bool:
+        with self._pulse_lock:
+            if interruptible and (
+                self._stop.is_set()
+                or (end_perf is not None and time.perf_counter() >= end_perf)
+            ):
+                return False
+            rising: float | None = None
+            falling: float | None = None
+            failure: Exception | None = None
+            completed = False
+            try:
+                sent = self._write_level(self.channel, True)
+                rising = time.perf_counter() if sent is None else sent
+                self._state = "high"
+                nominal_end = rising + self.width_s
+                target = min(nominal_end, end_perf) if end_perf is not None else nominal_end
+                uninterrupted = self.wait_until(
+                    target, self._stop if interruptible else None
+                )
+                if uninterrupted and (end_perf is None or nominal_end <= end_perf):
+                    falling = nominal_end
+                    completed = True
+                else:
+                    sent = self._write_level(self.channel, False)
+                    falling = time.perf_counter() if sent is None else sent
+                    completed = False
+            except Exception as exc:
+                failure = exc
+                try:
+                    sent = self._write_level(self.channel, False)
+                    falling = time.perf_counter() if sent is None else sent
+                except Exception as low_exc:
+                    self._record_error(low_exc)
+                self._record_error(exc)
+            if rising is not None and falling is not None:
+                try:
+                    self._log_pulse("single", rising, falling)
+                except Exception as exc:
+                    failure = failure or exc
+                    self._record_error(exc)
+            if failure is not None:
+                raise failure
+            return completed
+
     def trial_train(self, *, trial_index: int, scheduled_start: float) -> dict[str, Any]:
         self._trial_index = trial_index
         first = last = None
@@ -390,12 +537,19 @@ class PulseTrainOutput(PulseOutput):
         self._state = "running"
         for index in range(1, self.profile.pulse_count + 1):
             self._pulse_index = index
-            if not self.wait_until(due, self._stop):
+            if self.hardware_pulse:
+                waited = self.wait_until(due, self._stop, spin_margin_s=0.015)
+            else:
+                waited = self.wait_until(due, self._stop)
+            if not waited:
                 break
             self._last_edges = None
             failure = None
             try:
-                completed = self._emit("single", interruptible=True)
+                if self.hardware_pulse:
+                    completed = self._emit_hardware_pulse(interruptible=True)
+                else:
+                    completed = self._emit("single", interruptible=True)
             except Exception as exc:
                 failure = exc
                 completed = False
@@ -423,20 +577,180 @@ class PulseTrainOutput(PulseOutput):
                 raise failure
             if not completed:
                 break
-            # Always preserve the requested LOW duration after an acknowledged
-            # falling edge, even if a slow reply made this pulse too long.
-            due = falling + max(0.002, self.profile.interval_s - self.width_s)
+            if self.hardware_pulse:
+                due = max(first + index * self.profile.interval_s, falling + 0.002)
+            else:
+                # Always preserve the requested LOW duration after an acknowledged
+                # falling edge, even if a slow reply made this pulse too long.
+                due = falling + max(0.002, self.profile.interval_s - self.width_s)
         completed = completed and not self._stop.is_set() and self._pulse_index == self.profile.pulse_count
         self._state = "completed" if completed else "cancelled"
         return {"completed": completed, "edges": (first, last) if first is not None else None}
+
+
+class PwmBurstOutput(PulseOutput):
+    """Hardware-timed finite PWM burst on secondary Harp Behavior DO0–DO3."""
+
+    def __init__(
+        self,
+        write_pwm: Callable[[bool], float | None],
+        profile: PwmBurstSettings,
+        *,
+        channel: str = B2_DO2,
+    ) -> None:
+        super().__init__(
+            channel,
+            write_pwm,
+            enabled=profile.enabled,
+            width_s=profile.width_ms / 1000.0,
+            marker_mode=False,
+            hardware_pwm=True,
+            pwm_frequency_hz=profile.frequency_hz,
+            pwm_duty_cycle_pct=profile.duty_cycle_pct,
+            write_pwm_state=write_pwm,
+        )
+        self.profile = profile
+        self._trial_index = 0
+        self._pulse_index = 0
+
+    @property
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            **super().diagnostics,
+            "channel": self.channel,
+            "timing_mode": "hardware_pwm_burst",
+            "port": self.profile.port,
+            "frequency_hz": self.profile.frequency_hz,
+            "duty_cycle_pct": self.profile.duty_cycle_pct,
+            "burst_ms": self.profile.burst_ms,
+            "trial_index": self._trial_index,
+            "pulse_index": self._pulse_index,
+            "pulses_per_trial": self.profile.pulse_count,
+        }
+
+    def open_log(self, path: pathlib.Path, *, t0: float) -> None:
+        self._t0 = t0
+        if self.enabled:
+            self._file = path.open("w", newline="", encoding="utf-8")
+            self._writer = csv.writer(self._file)
+            self._writer.writerow(OPTICAL_PULSE_COLUMNS)
+            self._file.flush()
+
+    def trial_burst(self, *, trial_index: int, scheduled_start: float) -> dict[str, Any]:
+        self._trial_index = trial_index
+        self._pulse_index = 0
+        self._state = "running"
+        if not self.wait_until(scheduled_start, self._stop, spin_margin_s=0.015):
+            self._state = "cancelled"
+            return {"completed": False, "edges": None}
+        rising: float | None = None
+        cancel_perf: float | None = None
+        failure: Exception | None = None
+        completed = False
+        with self._pulse_lock:
+            if self._stop.is_set():
+                self._state = "cancelled"
+                return {"completed": False, "edges": None}
+            try:
+                sent = self._write_level(True)
+                rising = time.perf_counter() if sent is None else sent
+                self._state = "high"
+                burst_end = rising + self.profile.burst_ms / 1000.0
+                uninterrupted = self.wait_until(burst_end, self._stop)
+                if uninterrupted:
+                    completed = True
+                else:
+                    sent_stop = self._write_level(False)
+                    cancel_perf = time.perf_counter() if sent_stop is None else sent_stop
+                    completed = False
+            except Exception as exc:
+                failure = exc
+                try:
+                    sent_stop = self._write_level(False)
+                    cancel_perf = time.perf_counter() if sent_stop is None else sent_stop
+                except Exception as low_exc:
+                    self._record_error(low_exc)
+                self._record_error(exc)
+
+        last_recorded_fall: float | None = None
+        try:
+            if self._writer is None or self._file is None:
+                raise RuntimeError(f"{self.label} pulse log is not open")
+            if rising is None:
+                self._writer.writerow([
+                    trial_index,
+                    1,
+                    f"{scheduled_start - self._t0:.6f}",
+                    f"{self.profile.width_ms:.3f}",
+                    f"{self.profile.interval_s:.6f}",
+                    "",
+                    "",
+                    "",
+                    "error",
+                    str(failure or ""),
+                ])
+                self._file.flush()
+            else:
+                width_s = self.profile.width_ms / 1000.0
+                interval_s = self.profile.interval_s
+                for idx in range(1, self.profile.pulse_count + 1):
+                    p_sched = scheduled_start + (idx - 1) * interval_s
+                    p_rise = rising + (idx - 1) * interval_s
+                    p_fall = p_rise + width_s
+                    if cancel_perf is not None and p_rise >= cancel_perf:
+                        break
+                    if cancel_perf is not None and p_fall > cancel_perf:
+                        p_fall = cancel_perf
+                        row_status = "error" if failure else "cancelled"
+                    else:
+                        row_status = (
+                            "error"
+                            if failure
+                            else (
+                                "completed"
+                                if (completed or (cancel_perf is not None and p_fall <= cancel_perf))
+                                else "cancelled"
+                            )
+                        )
+                    width_ms = (p_fall - p_rise) * 1000.0
+                    self._pulse_index = idx
+                    last_recorded_fall = p_fall
+                    with self._lock:
+                        self._counts["single"] += 1
+                        self._width_count += 1
+                        self._width_total += width_ms
+                        self._width_min = width_ms if self._width_min is None else min(width_ms, self._width_min)
+                        self._width_max = width_ms if self._width_max is None else max(width_ms, self._width_max)
+                    self._writer.writerow([
+                        trial_index,
+                        idx,
+                        f"{p_sched - self._t0:.6f}",
+                        f"{self.profile.width_ms:.3f}",
+                        f"{interval_s:.6f}",
+                        f"{p_rise - self._t0:.6f}",
+                        f"{p_fall - self._t0:.6f}",
+                        f"{width_ms:.3f}",
+                        row_status,
+                        str(failure or ""),
+                    ])
+                self._file.flush()
+        except Exception as exc:
+            self._record_error(exc)
+            raise
+        if failure is not None:
+            raise failure
+        self._state = "completed" if completed else "cancelled"
+        return {"completed": completed, "edges": (rising, last_recorded_fall or rising)}
 
 
 class MirroredPulseOutput(PulseOutput):
     """One timed operation and one transport command per edge for two lines."""
 
     def __init__(self, channel, write_level, *, mirror: PulseOutput, width_s: float,
-                 record_pulses: bool = True, stop_event: threading.Event | None = None):
-        super().__init__(channel, write_level, enabled=True, width_s=width_s)
+                 record_pulses: bool = True, stop_event: threading.Event | None = None,
+                 hardware_pulse: bool = False):
+        super().__init__(channel, write_level, enabled=True, width_s=width_s,
+                         hardware_pulse=hardware_pulse)
         self.mirror = mirror
         self._record_pulses = record_pulses
         if stop_event is not None:

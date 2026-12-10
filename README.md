@@ -113,7 +113,7 @@ instead uses hardware triggers and records the task data. The running indicator
 and camera metrics state whether videos are saved; trigger-rate checks remain
 active even when videos are not saved.
 
-When **Record videos** is active, **Video format** selects between
+When **Record videos** is active, FLIR acquisition sets `StreamBufferHandlingMode` to **OldestFirst** (with manual 64-buffer allocation where supported) so burst-rate frames queue instead of being overwritten, while tracking FLIR hardware `GetFrameID()` gaps in `summary` diagnostics without changing CSV schemas; standalone preview and preview-only tasks keep **NewestOnly** for low latency. The Harp controller never calls `reset_input_buffer()` during trigger stop/frequency/start transitions and drains trailing camera-pulse, Piezo, and USB3 frames before closing on Stop. When **Record videos** is active, **Video format** selects between
 **GPU H.264 NVENC (.mp4)** (default; out-of-process FFmpeg `h264_nvenc` with
 `-bf 0`, full-range `pc` luma, `constqp` QP 20, short GOP, and fragmented
 `.mp4` for DeepLabCut compatibility and crash tolerance) and
@@ -418,16 +418,39 @@ not. Each optical protocol defaults to one 100 ms pulse at zero delay, with a
 1 s interval stored for repeated pulses. DO3 defaults to 100 ms markers every
 10 s, plus start and final markers. Uncheck DO2 for optical-only trials.
 
-Optical HIGH and LOW durations must each be at least 2 ms, matching the minimum
-serial-command spacing. These are software-timed pulses: Windows scheduling,
-serial traffic, and acknowledgements can extend them. Late commands stretch the
-train while retaining its LOW gap; missed timing is never caught up with a burst
-of compressed pulses. Sub-millisecond precision and simultaneous physical edges
-are not guaranteed. **Test P2 DO pulse** and **Test P2 DIO pulse** each emit one
-immediate pulse at the displayed width while idle or previewing, without resetting
-Piezo recording. Tests ignore delay and count. Task settings and tests are locked
-while running. **Stop task** cancels future pulses and clears active optical and
-pump outputs, without a recording tail; the normal final DO3 marker is retained.
+- **B2 DO0–DO3 (Hardware PWM Burst)** (optional secondary Harp Behavior board,
+  default `COM6`, tabbed `DO0`, `DO1`, `DO2`, and `DO3` channels sharing one
+  COM port): programs `PwmFrequencyDO*` (`60`–`63`), `PwmDutyCycleDO*` (`64`–`67`),
+  `PulseDO*` (`56`–`59`), and `OutputPulseEnable` (`45`), then fires an entire
+  finite pulse train from a single `PwmStart` (`68`, mask `0x01`/`0x02`/`0x04`/`0x08`)
+  command per trial with zero inter-pulse USB/PC jitter. Supports `1–500 Hz` and
+  `1–99%` duty cycle leaving at least `2 ms` LOW between pulses (burst total
+  `<= 65,000 ms`), records `B2_DO0Pulses.csv`–`B2_DO3Pulses.csv`, stops
+  immediately via `PwmStop` (`69`) + `OutputClear` on Stop, and restores all
+  registers on cleanup. `B2 DO0`/`B2 DO1` cannot run Hardware PWM while routed
+  to trigger an enabled camera.
+- **P2 DO**, **P2 DIO**, **LED0**, and **LED1** in **Infusion + Optical Pulse**
+  each include a **Pulse timing** selector that defaults to **Hardware MCU**
+  (`PulseDOPort2` reg `48`, `PulseSupplyPort2` reg `49`, `PulseLed0` reg `50`,
+  `PulseLed1` reg `51`, paired with `OutputPulseEnable` reg `45`) and can be
+  switched individually back to **PC-timed**:
+- **Hardware MCU (`Pulse*`):** accepts whole-millisecond widths from `1–60,000 ms`
+  (`>= 2 ms` LOW gap between pulses). Each pulse sends only an acknowledged
+  `OutputSet`, and the board drives the falling edge automatically (while
+  **Stop task** or cleanup sends `OutputClear` immediately to abort an active
+  pulse). Multi-pulse onset intervals remain PC-triggered and anchored to the
+  first pulse onset.
+- **PC-timed:** software-timed `OutputSet`/`OutputClear` (`>= 2 ms` HIGH and LOW
+  durations, supporting fractional milliseconds), where Windows scheduling,
+  serial traffic, and acknowledgements can extend edges and late commands stretch
+  the train while retaining its LOW gap.
+
+**Test P2 DO pulse** and **Test P2 DIO pulse** each emit one immediate pulse at
+the displayed width while idle or previewing (`P2 DO` honors the selected
+**Pulse timing** mode), without resetting Piezo recording. Tests ignore delay
+and count. Task settings and tests are locked while running. **Stop task**
+cancels future pulses and clears active optical and pump outputs, without a
+recording tail; the normal final DO3 marker is retained.
 
 **P2 breakout wiring and firmware:** connect the LED driver's compatible TTL
 input to the breakout's DO or DIO, and share GND. P2 DO uses `DOPort2` (`0x0004`),
@@ -495,56 +518,60 @@ voltages/currents, acknowledgements, and errors.
 On launch (`run_two_camera.bat` or `python -m two_camera`), TwoCamera asks
 whether to open **Taskdesigner** before entering the main recording window. You
 can also open it at any time while idle via **Open Taskdesigner…** beside the
-**Program** selector (or from the **Taskdesigner** menu).
+**Program** selector (or from the **Taskdesigner** menu). The Taskdesigner
+dialog supports native maximize/minimize title-bar controls, a resize grip, and
+scrollable steps so both compact (`820 × 560`) and full-screen layouts remain
+easy to use.
 
-- **Step 1 — Register Harp Ports (Board Map)**: Taskdesigner opens on the
-  **1. Register Harp Ports (Board Map)** tab. Scan connected COM ports read-only
-  (`WHO_AM_I`, firmware version, serial) and assign Primary Behavior, Sound
-  Card, or Secondary Behavior ports, then click interactive board cards across
-  `DO0`, `DO1`, `P0`, `P1`, `DO2`, `DO3`, `P2 DO`, `P2 DIO`, `LED0`, `LED1`,
-  `ADC0`, and the Sound Card to register the ports for your experiment (or use
-  **Register All Ports** / **Register Only Used by Task**). Clicking `DO0` or
-  `DO1` also updates Camera 0 / Camera 1 enablement when saving back to TwoCamera,
-  and the detailed reference table shows hardware signals, Harp registers/masks,
-  FW `>= 3.4` warnings for `P2 DIO`, and live task usage.
+- **Step 1 — Hardware, Devices & Port Setup**: Taskdesigner opens on the
+  device-first **1. Hardware, Devices & Port Setup** tab so complete experiments
+  can be configured in one place:
+  - **Harp Boards & Sound Card**: Scan connected COM ports read-only (`WHO_AM_I`,
+    firmware version, board serial) and assign **Primary Behavior (B1)**, optional
+    **Secondary Behavior (B2)** (checkbox + COM port), and **Sound Card** with
+    live duplicate-COM conflict checks.
+  - **Cameras, Triggers & Save Mode**: Enable Camera 0 / Camera 1, choose
+    per-camera **Record video** or **Preview only** (plus quick **Record Both**
+    / **Preview-Only Both** buttons) and video encoder, and route each camera's
+    frame trigger strictly to a native hardware-timestamped trigger pin (`DO0`,
+    `DO1`, `B2:DO0`, or `B2:DO1`). Any `DO0`/`DO1`/`B2:DO0`/`B2:DO1` pin not
+    claimed by an enabled camera is freed as a general **5 V TTL** step output.
+  - **Interactive Port Cards, Assigned Devices & Renamable CSVs**: Click port
+    cards across both **Primary Behavior (B1) & Sound Card** (`DO0`, `DO1`,
+    `P0`, `P1`, `DO2`, `DO3`, `P2 DO`, `P2 DIO`, `LED0`, `LED1`, `ADC0`,
+    `Sound Card`) and **Secondary Behavior (B2)** (`B2:DO0`–`B2:ADC0`), label
+    each port with an **Assigned Device** name (shown on timeline blocks,
+    Step 2 dropdowns, and the reference table), and customize per-port, camera,
+    or task log (`Trials.csv`, `TaskEvents.csv`, `StateTransitions.csv`) CSV
+    filenames with automatic invalid/duplicate filename checks.
+  - **Electrical Limits & Firmware Guardrails**: Every port shows its verified
+    limits: `DO0`–`DO3`, `P2 DO`, and `P2 DIO` are **fixed 5 V TTL** (not
+    software-selectable 3.3 V; `P2 DIO` requires Behavior firmware `>= 3.4`),
+    `P0`/`P1` are **fixed 12 V / 1 A** inductive/solenoid supply lines, and only
+    `LED0`/`LED1` (`B1` & `B2`) support **adjustable 0.10–5.00 V** constant
+    current (`2–100 mA` @ `50 Ω` shunt across `A`/`K`). Non-LED ports hide
+    voltage controls and clamp pulse widths/periods to hardware limits.
 - **Step 2 — Design Experiment Protocol**: Switch via **Next: Design Experiment
-  Protocol →** (or the second tab) to build protocols filtered to the
-  registered ports (e.g., `Play sound` requires `Sound Card`, `Await response`
-  and wait lick-prolongation require `ADC0`, `Optical train` channels follow
-  `P2 DO`/`P2 DIO`/`LED0`/`LED1` with modifiable `0.10–5.00 V` laser voltage for
-  `LED0`/`LED1`, and `Reward` follows `P0`/`DO2`). Click **Build Starter Flow
-  from Registered Ports** to generate a ready-to-run protocol matching your
-  selected hardware, then customize `Wait`, `Play sound` (slots `0–31`), `Await
-  response`, `Branch`, `Reward`, `TTL pulse`, `Optical train`, `Marker`, and
-  `Repeat` steps on the interactive timeline. Each `Wait` step can enable
-  early-lick extension (**Extend wait if mouse licks**, adding
-  `prolong_min_ms..prolong_max_ms` when licked inside the remaining-time cutoff
-  window). Named trial conditions (`custom`, `go`, `nogo`, or `catch` roles)
-  can either inherit Shared Default Steps with parameter overrides or define
-  independent per-condition step flows (e.g., Go reward vs. NoGo 15 s Penalty
-  timeout vs. Catch alignment markers), scheduled in `Fixed`, `Shuffled blocks`,
-  or `Weighted random` order with a fixed seed or **New random seed each
-  session**.
-- **Load from existing programs & JSON**: Use **Templates…**
-  to start from the Starter template or any of the 7 built-in TwoCamera
-  programs (including full 3-condition Go / NoGo / Catch templates), or
-  **Import JSON…** / **Export JSON…** to read and write task JSON files
-  compatible with `Taskdesigner` `task.json` (and companion `sounds.json`
-  mappings when present).
-- **Save and run directly**: Click **Save to TwoCamera Programs** or **Save &
-  Use in Recorder →** to store custom tasks in `%LOCALAPPDATA%\two_camera\settings.json`
-  and run them from the **Program** dropdown on TwoCamera's validated Harp,
-  Sound Card, Piezo, and camera engine. In the main Recorder window's **Custom
-  Task (Taskdesigner)** panel, you can also directly edit task timing (`Trials`,
-  `Initial delay`, `Post-trial tail`, **Enable DO3 sync/markers**) and step
-  stimulation parameters (`Channel`, `Laser voltage (50 Ω)`, `Onset delay`,
-  `Frequency`, `Duty cycle`, `Duration / width`, `Pulse count`, `Pulse period`,
-  Wait ranges, or Sound slots) and run an immediate **Test \<channel\> pulse**
-  (or reward/sound test) while idle or previewing. Live **Task results**,
-  **Finish current trial**, **Manual reward (Shift+1)**, and **Test reward (P0)**
-  are available when relevant. Custom task sessions record `TaskEvents.csv`,
-  `StateTransitions.csv`, `Trials.csv`, `custom_task.json`, and any enabled
-  channel/Piezo/Sound logs inside the session folder.
+  Protocol →** (or the second tab) to view the active device summary banner and
+  build protocols filtered to registered, non-camera-trigger ports across `B1`
+  and `B2` (including `Await response` / lick-prolongation sensor selection on
+  `ADC0` or `B2:ADC0`, `Play sound` slots `0–31`, `Branch`, `Reward` on
+  `P0`/`DO2`/`B2:P0`/`B2:DO2`, `TTL pulse`, `Optical train`, `Marker`, and
+  `Repeat`). Click **Build Starter Flow from Registered Ports** to scaffold a
+  matching flow, and organize `custom`, `go`, `nogo`, or `catch` conditions with
+  `Fixed`, `Shuffled blocks`, or `Weighted random` scheduling.
+- **Load templates, import/export JSON, and sync with TwoCamera**: Use
+  **Templates…**, **Import JSON…**, or **Export JSON…** to round-trip tasks
+  (including B2 config, device names, camera trigger pins, and CSV filenames).
+  Clicking **Save & Use in Recorder →** syncs all board COM ports, camera enable/FPS/exposure/ROI/trigger/save modes, video encoder, Primary Piezo (`ADC0`),
+  Secondary Piezo (`B2:ADC0`, plotted live inside the **Piezo Detector**
+  panel), and custom tasks back to the main Recorder window.
+- **Run directly**: In the main Recorder window's **Custom Task (Taskdesigner)**
+  panel, fine-tune task/step timing or test outputs (`B1` or `B2`) while idle or
+  previewing. Custom task sessions record `TaskEvents.csv`, `StateTransitions.csv`,
+  `Trials.csv`, `custom_task.json`, `B2_PiezoTrace.csv` (when `B2:ADC0` is
+  enabled), and all enabled channel/Piezo/Sound CSVs (using custom filenames
+  when configured) on the shared session clock.
 
 ## Validated rig defaults
 
@@ -562,8 +589,25 @@ Other defaults:
 - Video format: GPU H.264 NVENC (.mp4) default (`-bf 0`, `-color_range pc`, QP 20, fragmented MP4; CPU FMP4 `.avi` fallback)
 - Trigger: Line0 / FrameStart / RisingEdge
 - Data root: `C:\Users\sippylab\Desktop\Data\Videos`
-- DO2 syringe: unchecked; delay 30 seconds, width 15 seconds
-- DO3 recording markers: checked; width 100 ms, interval 10 seconds
+- **DO3 — Recording markers:** default **100 ms width at 1.000 s interval (`1 Hz`,
+  `10%` duty)** with **DO3 timing — Hardware PWM when eligible (1–500 Hz)**
+  enabled across built-in tasks and Taskdesigner. When `do3_hardware_pwm` is
+  checked and the interval/width resolve to integer `1–500 Hz` and `1–99%` duty
+  cycle, `B1 DO3` starts at recording origin via `PwmStart` (`0x08`) and stops
+  cleanly via `PwmStop` (`0x08`) with no extra out-of-phase final stop marker
+  pulse (`DO3Pulses.csv` logs the start/scheduled cycles). For longer intervals
+  (e.g., `10 s`) or when Hardware PWM is unchecked, `DO3` falls back to
+  PC-scheduled intervals paired with MCU `PULSE_DO3` single-pulse width (when
+  whole `1–65,000 ms`), retaining start, periodic, and distinct stop markers.
+- **Single-pulse width timing (`P0`, `P1`, `DO2`, `DO3`, Taskdesigner steps):**
+  any whole-millisecond single pulse (`1–65,000 ms`, independent of preceding
+  delay—e.g., a `120 s` delay followed by a `3 s` `DO2` syringe pulse) arms the
+  MCU `Pulse*` register and `OutputPulseEnable` bit so hardware drives the
+  falling edge accurately; `DO2` (or other pulses) `> 65 s` or fractional widths
+  fall back automatically to PC-timed `OutputClear`.
+- **DO2 — Syringe pulse:** defaults to unchecked; delay `30 s`, width `15 s`
+  (when `<= 65 s`, e.g., `3 s` after a `120 s` delay, MCU `PULSE_DO2` drives
+  the pulse width).
 
 Both lines are active-high and use direct `OutputSet` / `OutputClear`
 registers 34/35 with U16 masks `0x1000` (DO2) and `0x2000` (DO3). Each pulse
@@ -629,7 +673,9 @@ C:\Users\sippylab\Desktop\Data\Videos\
         ├── CameraPulses_cam0.csv
         ├── CameraPulses_cam1.csv
         ├── PiezoTrace.csv
+        ├── B2_PiezoTrace.csv    (when Secondary Behavior B2:ADC0 is enabled)
         ├── DO2Pulses.csv
+        ├── B2_DO0Pulses.csv .. B2_DO3Pulses.csv (optical/Taskdesigner, B2 PWM selected)
         ├── DO3Pulses.csv
         ├── P1Pulses.csv          (P1 program only)
         ├── P0Pulses.csv          (random reward, P0 selected)
@@ -639,6 +685,8 @@ C:\Users\sippylab\Desktop\Data\Videos\
         ├── recording_settings.json
         └── recording_summary.json
 ```
+
+Custom Taskdesigner tasks allow overriding any port, camera, or task CSV filename cleanly inside the session folder (for example, renaming `LED0Pulses.csv` or `B2_PiezoTrace.csv`).
 
 Only selected camera channels produce camera-specific files. Selecting Camera
 1 alone still uses Harp CameraOutput1, frequency register 95, and `_cam1`
@@ -816,9 +864,11 @@ Before relying on a new installation for experiments:
 - Move and resize panels, stack them as tabs, and float a preview. Restart the
   application and confirm the arrangement returns; check **Reset panel layout**.
 - With both outputs selected, record 50 seconds at the defaults. Confirm one
-  DO2 plateau from approximately 30–45 seconds, with DO3 markers at start,
-  10, 20, 30, 40 seconds and during the final 100 ms. Compare with the separate
-  pulse CSVs.
+  DO2 plateau (e.g., `120 s` delay + `3 s` MCU-timed pulse or `30–45 s` default
+  plateau), and verify **B1 DO3** emits a steady `1 Hz` (`100 ms`) Hardware PWM
+  train (`PwmStart`/`PwmStop`) without an out-of-phase stop marker pulse, or
+  start/periodic/stop markers when set to a `10 s` PC-timed interval. Compare
+  with the separate pulse CSVs.
 - Test each output button and confirm only its named line goes high.
 - Verify P1's supply voltage/width with 12 V-rated equipment; check repeated
   P1/syringe trials with positive, zero and negative offsets.
@@ -840,12 +890,22 @@ Before relying on a new installation for experiments:
   trial completion while cameras/Piezo continue recording.
 - Test manual Stop, automatic Stop, closing during a recording, and repeated
   sessions.
-- For Infusion + Optical Pulse, measure P2 DO and DIO separately and together:
+- For Infusion + Optical Pulse, verify `Reg.PULSE_DO_PORT2` (48) read/write and
+  restoration on the physical FW 2.5 Behavior board, measure `P2 DO` on an
+  oscilloscope/DAQ at `1 ms`, `10 ms`, and `100 ms` to confirm MCU-timed widths
+  and clean return to `0 V`, and click **Stop task** during a long pulse (e.g.,
+  `5,000 ms`) to confirm `OutputClear` immediately aborts the active hardware
+  pulse. When using **B2 DO0–DO3 (Hardware PWM Burst)** on `COM6`, verify registers
+  `56`–`69` and `OutputPulseEnable` restoration on `COM6`,
+  measure the active `B2 DO*` pin on an oscilloscope/WaveSurfer to confirm exact pulse count
+  `N`, pulse width, and `0.000 ms` inter-pulse jitter across trials, and confirm
+  **Stop task** sends `PwmStop` immediately mid-burst. Measure P2 DO and DIO separately and together:
   confirm voltage/polarity and LED-driver response, pulse counts/widths/LOW gaps,
   independent delays, and positive/negative pump offsets. Leave the P2 valve
   connection unused when testing DIO mirroring. Check startup/Stop/reset/power-on
   transients, DIO remaining LOW after cleanup, DO3 alignment, real camera rates,
   and uninterrupted full-rate Piezo recording. Compare measurements with the
   host-command logs without treating those logs as physical edge measurements.
+- For dual-board Taskdesigner experiments (`B1` + `B2`), confirm distinct USB serial ports, concurrent `PiezoTrace.csv` and `B2_PiezoTrace.csv` 1 kHz streaming, cross-board native camera triggers (`DO0`/`DO1` or `B2:DO0`/`B2:DO1`) with `CameraPulses_cam*.csv` matching enabled camera rates, per-camera **Record video** vs. **Preview only** behavior, and voltage/logic safety on any freed `DO0`/`DO1` 5 V TTL pin or `B2:P2 DIO` (`FW >= 3.4`).
 - Confirm no process other than this application or SpinView holds the cameras,
   and close SpinView before recording.
