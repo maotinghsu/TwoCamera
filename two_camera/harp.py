@@ -11,6 +11,7 @@ import csv
 import dataclasses
 import enum
 import logging
+import queue
 import struct
 import threading
 import time
@@ -19,6 +20,7 @@ from typing import Any
 
 import numpy as np
 
+from .runtime_tuning import configure_serial_buffers, is_high_res_timer_active
 from .session import RecordingSession
 from .settings import (
     B2_DO0,
@@ -43,7 +45,13 @@ from .settings import (
     hw_pulse_width_ms,
     led_voltage_to_current_ma,
 )
-from .outputs import PulseOutput, MirroredPulseOutput, PulseTrainOutput, PwmBurstOutput
+from .outputs import (
+    MirroredPulseOutput,
+    PulseCancelledBeforeSend,
+    PulseOutput,
+    PulseTrainOutput,
+    PwmBurstOutput,
+)
 
 log = logging.getLogger(__name__)
 
@@ -445,12 +453,14 @@ class HarpPulseTester:
         last_error: Exception | None = None
         for attempt in range(1, attempts + 1):
             try:
-                return factory(
+                port = factory(
                     self.behavior_port,
                     baudrate=1_000_000,
                     timeout=0.1,
                     write_timeout=2.0,
                 )
+                configure_serial_buffers(port, rx_size=131_072, tx_size=16_384)
+                return port
             except Exception as exc:
                 last_error = exc
                 text = str(exc).lower()
@@ -561,6 +571,11 @@ class HarpCameraController:
         self._pause_reader = threading.Event()
         self._stop_reader = threading.Event()
         self._reader_thread: threading.Thread | None = None
+        self._keepalive_thread: threading.Thread | None = None
+        self._disk_queue: queue.Queue[list[tuple[Any, ...]] | None] = queue.Queue()
+        self._disk_writer_thread: threading.Thread | None = None
+        self._disk_cond = threading.Condition()
+        self._disk_pending = 0
         self._t0 = 0.0
         self._harp_offset: float | None = None
         self._state_lock = threading.Lock()
@@ -853,7 +868,26 @@ class HarpCameraController:
             return dict(self._pulse_counts)
 
     @property
+    def piezo_sample_count(self) -> int:
+        with self._state_lock:
+            return self._piezo_sample_count
+
+    def health_error(self) -> str:
+        """Fast lock-minimal health check for 50 Hz watchdogs (no output lock/dict copy)."""
+        self._wait_disk_briefly()
+        with self._state_lock:
+            return self._piezo_error_text_locked()
+
+    def _wait_disk_briefly(self, max_pending: int = 16, timeout_s: float = 0.005) -> None:
+        if self._disk_writer_thread is None or not self._disk_writer_thread.is_alive():
+            return
+        with self._disk_cond:
+            if 0 < self._disk_pending <= max_pending:
+                self._disk_cond.wait(timeout=timeout_s)
+
+    @property
     def diagnostics(self) -> dict[str, Any]:
+        self._wait_disk_briefly()
         with self._output_reply_lock:
             output_stats = {key: dict(stats) for key, stats in self._output_stats.items()}
         with self._state_lock:
@@ -1155,12 +1189,27 @@ class HarpCameraController:
             self._write_frames(
                 [active], reset_input=False, settle_s=0.02
             )
+            if self.session is not None and (
+                self._pulse_files or self._piezo_file is not None
+            ):
+                self._disk_writer_thread = threading.Thread(
+                    target=self._disk_writer_loop,
+                    name=f"harp-disk-writer-{self.board_id}",
+                    daemon=True,
+                )
+                self._disk_writer_thread.start()
             self._reader_thread = threading.Thread(
                 target=self._read_loop,
                 name="harp-camera-events",
                 daemon=True,
             )
             self._reader_thread.start()
+            self._keepalive_thread = threading.Thread(
+                target=self._keepalive_loop,
+                name=f"harp-keepalive-{self.board_id}",
+                daemon=True,
+            )
+            self._keepalive_thread.start()
             optical_channels = tuple(c for c in OPTICAL_CHANNELS if self._outputs[c].enabled)
             if optical_channels:
                 hw_channels = tuple(
@@ -1467,6 +1516,8 @@ class HarpCameraController:
                     (channel, 3), active, stop_event=primary._stop,
                 )
                 if active:
+                    with mirror._lock:
+                        mirror._started_pulses += 1
                     mirror._state = "high"
                 return sent
             delivery = MirroredPulseOutput(
@@ -1563,7 +1614,8 @@ class HarpCameraController:
         pulse_count: int,
     ) -> dict[str, Any]:
         primary = self._outputs[channel]
-        if not PulseOutput.wait_until(scheduled_start, primary._stop, spin_margin_s=0.015):
+        margin = 0.003 if is_high_res_timer_active() else 0.015
+        if not PulseOutput.wait_until(scheduled_start, primary._stop, spin_margin_s=margin):
             return {"completed": False, "edges": None}
         freq_f = 1.0 / interval_s if interval_s > 0 else 0.0
         freq = int(round(freq_f))
@@ -1655,6 +1707,8 @@ class HarpCameraController:
                 (channel, 3) if sync else (channel,), active, stop_event=delivery._stop,
             )
             if active:
+                with mirror._lock:
+                    mirror._started_pulses += 1
                 mirror._state = "high"
             return sent
         delivery = MirroredPulseOutput(
@@ -1780,6 +1834,10 @@ class HarpCameraController:
                 (stop_event is not None and stop_event.is_set())
                 or any(not self._outputs[channel].rising_permitted() for channel in channels)
             ):
+                if attempt == 0:
+                    raise PulseCancelledBeforeSend(
+                        f"{label} HIGH cancelled before send"
+                    )
                 raise IOError(f"{label} HIGH cancelled before confirmation; forcing LOW")
 
         for attempt in range(3 if verify else 1):
@@ -2344,7 +2402,15 @@ class HarpCameraController:
                     hardware_pulse_channels=(str(channel),) if use_hw_pulse else (),
                     hardware_pulse_widths_ms={str(channel): hw_ms} if use_hw_pulse and hw_ms is not None else None,
                 )
-            rising = self._write_output_level(channel, True, stop_event=stop_event)
+            try:
+                rising = self._write_output_level(channel, True, stop_event=stop_event)
+            except PulseCancelledBeforeSend:
+                return {
+                    "requested_width_s": width,
+                    "actual_width_s": 0.0,
+                    "completed": False,
+                    "cancelled_before_start": True,
+                }
             completed = PulseOutput.wait_until(rising + wait_width, stop_event)
             if use_hw_pulse and completed:
                 falling = rising + wait_width
@@ -2685,11 +2751,15 @@ class HarpCameraController:
         except Exception:
             log.exception("Could not restore Harp pulse configuration")
         self._p1_prepared = False
-        # Stop the keepalive reader before writing Standby so it cannot
-        # immediately re-assert Active mode after cleanup.
+        # Stop the keepalive and reader threads before writing Standby so
+        # keepalive cannot immediately re-assert Active mode after cleanup.
         self._stop_reader.set()
+        if self._keepalive_thread is not None:
+            self._keepalive_thread.join(timeout=2.0)
+            self._keepalive_thread = None
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=2.0)
+        self._stop_disk_writer()
         if self._serial is not None:
             try:
                 standby = build_harp_message(
@@ -2727,12 +2797,14 @@ class HarpCameraController:
         last_error: Exception | None = None
         for attempt in range(1, attempts + 1):
             try:
-                return factory(
+                port = factory(
                     self.behavior_port,
                     baudrate=1_000_000,
                     timeout=0.1,
                     write_timeout=2.0,
                 )
+                configure_serial_buffers(port, rx_size=131_072, tx_size=16_384)
+                return port
             except Exception as exc:
                 last_error = exc
                 text = str(exc).lower()
@@ -2788,27 +2860,133 @@ class HarpCameraController:
             if pause_reader:
                 self._pause_reader.clear()
 
+    def _keepalive_loop(self) -> None:
+        # Match the rig-validated streaming reader: re-assert Active
+        # immediately after open, then keep the ~3 s board watchdog alive
+        # from a dedicated thread so TX FlushFileBuffers never blocks RX.
+        sent_initial = False
+        while not self._stop_reader.is_set():
+            if self._pause_reader.is_set():
+                self._stop_reader.wait(0.005)
+                continue
+            try:
+                self._write_active_keepalive()
+                sent_initial = True
+            except Exception as exc:
+                self.reader_error = str(exc)
+                log.warning("Harp Active keepalive failed: %s", exc)
+            if self._stop_reader.wait(
+                self._heartbeat_interval_s if sent_initial else 0.02
+            ):
+                break
+
+    def _enqueue_disk_batch(self, batch: list[tuple[Any, ...]]) -> None:
+        if not batch:
+            return
+        if self._disk_writer_thread is None:
+            for item in batch:
+                self._write_disk_record(item)
+            return
+        with self._disk_cond:
+            self._disk_pending += len(batch)
+        self._disk_queue.put(batch)
+
+    def _stop_disk_writer(self) -> None:
+        thread = self._disk_writer_thread
+        if thread is None:
+            return
+        self._disk_queue.put(None)
+        thread.join(timeout=5.0)
+        self._disk_writer_thread = None
+
+    def _disk_writer_loop(self) -> None:
+        try:
+            while True:
+                batch = self._disk_queue.get()
+                if batch is None:
+                    self._disk_queue.task_done()
+                    break
+                try:
+                    for item in batch:
+                        self._write_disk_record(item)
+                finally:
+                    with self._disk_cond:
+                        self._disk_pending = max(0, self._disk_pending - len(batch))
+                        if self._disk_pending == 0:
+                            self._disk_cond.notify_all()
+                    self._disk_queue.task_done()
+        finally:
+            for fh in list(self._pulse_files.values()):
+                try:
+                    fh.flush()
+                except Exception:
+                    pass
+            if self._piezo_file is not None:
+                try:
+                    self._piezo_file.flush()
+                except Exception:
+                    pass
+            if self._raw_piezo_file is not None:
+                try:
+                    self._raw_piezo_file.flush()
+                except Exception:
+                    pass
+
+    def _write_disk_record(self, item: tuple[Any, ...]) -> None:
+        kind = item[0]
+        if kind == "cam":
+            _, channel, elapsed = item
+            pulse_writer = self._pulse_writers.get(channel)
+            fh = self._pulse_files.get(channel)
+            if pulse_writer is None or fh is None:
+                return
+            pulse_writer.writerow([f"{elapsed:.6f}"])
+            now = time.perf_counter()
+            if now - self._last_flush.get(channel, 0.0) >= 1.0:
+                fh.flush()
+                self._last_flush[channel] = now
+            return
+        if kind == "piezo":
+            _, elapsed, voltage_v, raw_payload = item
+            writer = self._piezo_writer
+            fh = self._piezo_file
+            if writer is None or fh is None:
+                return
+            try:
+                if self._raw_piezo_file is not None and raw_payload is not None:
+                    self._raw_piezo_file.write(
+                        struct.pack("<d", elapsed) + raw_payload
+                    )
+                writer.writerow(
+                    [
+                        f"{elapsed:.6f}",
+                        f"{voltage_v:.6f}",
+                    ]
+                )
+                now = time.perf_counter()
+                if now - self._piezo_last_flush >= 1.0:
+                    fh.flush()
+                    if self._raw_piezo_file is not None:
+                        self._raw_piezo_file.flush()
+                    self._piezo_last_flush = now
+            except Exception as exc:
+                with self._state_lock:
+                    self._piezo_error = str(exc)
+                log.warning("Piezo CSV write failed: %s", exc)
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                self._piezo_file = None
+                self._piezo_writer = None
+
     def _read_loop(self) -> None:
         serial_port = self._serial
         buffer = bytearray()
-        # Match the rig-validated streaming reader: re-assert Active
-        # immediately after the reader starts.  On this Behavior firmware the
-        # first OperationControl write made during setup is acknowledged, but
-        # camera event delivery does not begin reliably until this follow-up
-        # write.  Subsequent writes keep the ~3 s board watchdog alive.
-        last_heartbeat = 0.0
         while not self._stop_reader.is_set():
             if self._pause_reader.is_set():
                 time.sleep(0.002)
                 continue
-            now = time.perf_counter()
-            if now - last_heartbeat >= self._heartbeat_interval_s:
-                try:
-                    self._write_active_keepalive()
-                    last_heartbeat = now
-                except Exception as exc:
-                    self.reader_error = str(exc)
-                    log.warning("Harp Active keepalive failed: %s", exc)
             try:
                 count = max(1, int(getattr(serial_port, "in_waiting", 0)))
                 chunk = serial_port.read(count)
@@ -2859,6 +3037,7 @@ class HarpCameraController:
         """Parse complete frames in-place and delete consumed prefix once."""
         pos = 0
         n = len(buf)
+        disk_batch: list[tuple[Any, ...]] = []
         try:
             while True:
                 if n - pos < 2:
@@ -2889,10 +3068,12 @@ class HarpCameraController:
                     continue
                 frame = bytes(buf[pos : pos + total])
                 pos += total
-                self._handle_frame(frame)
+                self._handle_frame(frame, _disk_batch=disk_batch)
         finally:
             if pos > 0:
                 del buf[:pos]
+            if disk_batch:
+                self._enqueue_disk_batch(disk_batch)
 
     @staticmethod
     def _find_complete_frame_start(
@@ -2913,7 +3094,12 @@ class HarpCameraController:
                 return index
         return None
 
-    def _handle_frame(self, frame: bytes) -> None:
+    def _handle_frame(
+        self,
+        frame: bytes,
+        *,
+        _disk_batch: list[tuple[Any, ...]] | None = None,
+    ) -> None:
         if len(frame) < 6:
             return
         address = int(frame[2])
@@ -2958,6 +3144,7 @@ class HarpCameraController:
                 harp_time=harp_time,
                 host_elapsed=host_elapsed,
                 count_address=address,
+                _disk_batch=_disk_batch,
             )
             return
 
@@ -2987,19 +3174,17 @@ class HarpCameraController:
             pulse_index = self._pulse_counts[channel]
             self._pulse_counts[channel] = pulse_index + 1
 
-        pulse_writer.writerow(
-            [f"{elapsed:.6f}"]
-        )
         if pulse_index == 0:
             log.info(
                 "First Harp Camera%d pulse received at %.6f s",
                 channel,
                 elapsed,
             )
-        now = time.perf_counter()
-        if now - self._last_flush[channel] >= 1.0:
-            self._pulse_files[channel].flush()
-            self._last_flush[channel] = now
+        record = ("cam", channel, elapsed)
+        if _disk_batch is not None:
+            _disk_batch.append(record)
+        else:
+            self._enqueue_disk_batch([record])
 
     def _handle_piezo_sample(
         self,
@@ -3009,6 +3194,7 @@ class HarpCameraController:
         harp_time: float | None = None,
         host_elapsed: float | None = None,
         count_address: int | None = None,
+        _disk_batch: list[tuple[Any, ...]] | None = None,
     ) -> None:
         if not self.piezo.enabled or len(payload) < 2:
             if count_address is not None:
@@ -3072,34 +3258,17 @@ class HarpCameraController:
                 if gap_ms > 2.0:
                     self._piezo_gap_count += 1
 
-        writer = self._piezo_writer
-        fh = self._piezo_file
-        if writer is not None and fh is not None:
-            try:
-                if self._raw_piezo_file is not None:
-                    self._raw_piezo_file.write(struct.pack("<d", elapsed) + payload[:channel_count * 2])
-                writer.writerow(
-                    [
-                        f"{elapsed:.6f}",
-                        f"{voltage_v:.6f}",
-                    ]
-                )
-                now = time.perf_counter()
-                if now - self._piezo_last_flush >= 1.0:
-                    fh.flush()
-                    if self._raw_piezo_file is not None:
-                        self._raw_piezo_file.flush()
-                    self._piezo_last_flush = now
-            except Exception as exc:
-                with self._state_lock:
-                    self._piezo_error = str(exc)
-                log.warning("Piezo CSV write failed: %s", exc)
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-                self._piezo_file = None
-                self._piezo_writer = None
+        if self._piezo_writer is not None and self._piezo_file is not None:
+            raw_bytes = (
+                payload[: channel_count * 2]
+                if self._raw_piezo_file is not None
+                else None
+            )
+            record = ("piezo", elapsed, voltage_v, raw_bytes)
+            if _disk_batch is not None:
+                _disk_batch.append(record)
+            else:
+                self._enqueue_disk_batch([record])
         callback = self.on_piezo_sample
         if callback is not None and not self._piezo_error:
             callback(elapsed, voltage_v)

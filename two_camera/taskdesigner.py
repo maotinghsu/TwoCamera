@@ -19,6 +19,7 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import Mapping
 from typing import Any
 
+from .runtime_tuning import collect_gc_iti, pause_gc_window
 from .settings import (
     LED0,
     LED1,
@@ -2881,18 +2882,26 @@ class CustomTaskRunner:
         )
 
     def _health_error(self) -> str:
-        diag = self.harp.diagnostics
-        error = diag.get("reader_error") or (
-            diag.get("piezo", {}).get("error") if self.settings.piezo.enabled else ""
-        )
-        if not error and self.secondary_harp is not None:
-            sec_diag = self.secondary_harp.diagnostics
-            sec_piezo = getattr(self.settings, "secondary_piezo", None)
-            error = sec_diag.get("reader_error") or (
-                sec_diag.get("piezo", {}).get("error")
-                if (sec_piezo is not None and sec_piezo.enabled)
-                else ""
+        health_fn = getattr(self.harp, "health_error", None)
+        if callable(health_fn):
+            error = health_fn()
+        else:
+            diag = self.harp.diagnostics
+            error = diag.get("reader_error") or (
+                diag.get("piezo", {}).get("error") if self.settings.piezo.enabled else ""
             )
+        if not error and self.secondary_harp is not None:
+            sec_health_fn = getattr(self.secondary_harp, "health_error", None)
+            if callable(sec_health_fn):
+                error = sec_health_fn()
+            else:
+                sec_diag = self.secondary_harp.diagnostics
+                sec_piezo = getattr(self.settings, "secondary_piezo", None)
+                error = sec_diag.get("reader_error") or (
+                    sec_diag.get("piezo", {}).get("error")
+                    if (sec_piezo is not None and sec_piezo.enabled)
+                    else ""
+                )
         if not error and self.sound is not None:
             error = self.sound.diagnostics.get("error", "")
         if error:
@@ -3198,6 +3207,8 @@ class CustomTaskRunner:
                     if step.kind == "Wait":
                         lower = f"{step.name} {step.id}".casefold()
                         is_iti = "iti" in lower
+                        if is_iti:
+                            collect_gc_iti(0)
                         is_penalty = "penalty" in lower or "timeout" in lower
                         state_label = "Penalty" if (is_penalty and not is_iti) else "ITI"
                         self._log_state(trial, state_label)
@@ -3301,11 +3312,12 @@ class CustomTaskRunner:
                         self._log_state(trial, resp_state)
                         sensor = _normalize_sensor_name(getattr(step, "sensor", "ADC0"))
                         active_det = self.secondary_detector if sensor == "B2:ADC0" else self.detector
-                        stamp = active_det.wait(
-                            self.task.lick_threshold_v,
-                            duration_ms / 1000.0,
-                            self.check,
-                        )
+                        with pause_gc_window():
+                            stamp = active_det.wait(
+                                self.task.lick_threshold_v,
+                                duration_ms / 1000.0,
+                                self.check,
+                            )
                         response = stamp is not None
                         if role == "nogo":
                             last_outcome = "FalseAlarm" if response else "CorrectRejection"

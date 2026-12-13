@@ -4,6 +4,7 @@ import time
 from typing import Optional
 from .events import EventType
 from .gonogo_records import Response, TrialRecord, TrialType
+from ..runtime_tuning import pause_gc_window
 
 class TrialPhases:
     def __init__(self, params, hw, session, bus, t0):
@@ -137,32 +138,34 @@ class TrialPhases:
 
         # --- 3. Stimulus + response window ---------------------------------
         if rec.trial_type == TrialType.GO:
-            if not rec.is_catch:
-                self._present_stimulus(trial, self.p.go_sound_index, "Go")
-            else:
-                self._state(trial, "CatchTrial", self._elapsed())
-                self._play_alignment_tone(trial)
-                # Emit a STIMULUS event (no sound index) so the GUI counts this
-                # as a catch trial. Catch trials play no Go/NoGo tone, but the
-                # live panel still needs to tally them. (Go-vs-NoGo of the catch
-                # trial stays recoverable from ResponseStat.csv `trial_type`.)
-                self.bus.emit_type(EventType.STIMULUS, trial=trial,
-                                   sound_index=None, label="CatchTrial",
-                                   t=self._elapsed())
+            with pause_gc_window():
+                if not rec.is_catch:
+                    self._present_stimulus(trial, self.p.go_sound_index, "Go")
+                else:
+                    self._state(trial, "CatchTrial", self._elapsed())
+                    self._play_alignment_tone(trial)
+                    # Emit a STIMULUS event (no sound index) so the GUI counts this
+                    # as a catch trial. Catch trials play no Go/NoGo tone, but the
+                    # live panel still needs to tally them. (Go-vs-NoGo of the catch
+                    # trial stays recoverable from ResponseStat.csv `trial_type`.)
+                    self.bus.emit_type(EventType.STIMULUS, trial=trial,
+                                       sound_index=None, label="CatchTrial",
+                                       t=self._elapsed())
 
-            t_resp = self._wait_for_response(self.p.go_response_window)
-            self._classify_go_response(trial, rec, t_resp)
+                t_resp = self._wait_for_response(self.p.go_response_window)
+                self._classify_go_response(trial, rec, t_resp)
         else:
-            if not rec.is_catch:
-                self._present_stimulus(trial, self.p.nogo_sound_index, "NoGo")
-            else:
-                self._state(trial, "CatchTrial", self._elapsed())
-                self._play_alignment_tone(trial)
-                self.bus.emit_type(EventType.STIMULUS, trial=trial,
-                                   sound_index=None, label="CatchTrial",
-                                   t=self._elapsed())
+            with pause_gc_window():
+                if not rec.is_catch:
+                    self._present_stimulus(trial, self.p.nogo_sound_index, "NoGo")
+                else:
+                    self._state(trial, "CatchTrial", self._elapsed())
+                    self._play_alignment_tone(trial)
+                    self.bus.emit_type(EventType.STIMULUS, trial=trial,
+                                       sound_index=None, label="CatchTrial",
+                                       t=self._elapsed())
 
-            t_resp = self._wait_for_response(self.p.nogo_response_window)
+                t_resp = self._wait_for_response(self.p.nogo_response_window)
             self._classify_nogo_response(trial, rec, t_resp)
 
         return rec

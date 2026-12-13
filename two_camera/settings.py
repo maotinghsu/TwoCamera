@@ -130,6 +130,12 @@ SOUND_DO3_MODES = {
     SOUND_DO3_MARKERS: "Recording markers (alignment)",
     SOUND_DO3_SOUND: "Sound playback TTL",
 }
+ITI_MODE_END_TO_START = "end_to_start"
+ITI_MODE_ONSET_TO_ONSET = "onset_to_onset"
+RANDOM_REWARD_ITI_MODES = {
+    ITI_MODE_END_TO_START: "End-to-start (after pulse ends)",
+    ITI_MODE_ONSET_TO_ONSET: "Onset-to-onset (fixed rhythm)",
+}
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -301,6 +307,7 @@ class RandomRewardSettings:
     iti_min_s: float = 5.0
     iti_max_s: float = 7.0
     post_trial_s: float = 5.0
+    iti_mode: str = ITI_MODE_END_TO_START
 
     @property
     def channel(self) -> int:
@@ -330,6 +337,20 @@ class RandomRewardSettings:
             errors.append("P0 pulse width must be between 1 and 60,000 ms.")
         if not math.isfinite(self.do2_width_s) or not 0.001 <= self.do2_width_s <= 86_400:
             errors.append("DO2 pulse width must be between 0.001 and 86,400 seconds.")
+        if self.iti_mode not in RANDOM_REWARD_ITI_MODES:
+            errors.append("ITI timing mode must be end_to_start or onset_to_onset.")
+        elif (
+            self.iti_mode == ITI_MODE_ONSET_TO_ONSET
+            and isinstance(self.total_trials, int)
+            and not isinstance(self.total_trials, bool)
+            and self.total_trials > 1
+            and math.isfinite(self.iti_min_s)
+            and math.isfinite(self.width_s)
+            and self.iti_min_s < self.width_s + 0.002 - 1e-12
+        ):
+            errors.append(
+                "Onset-to-onset ITI minimum must exceed the pulse width by at least 2 ms."
+            )
         return errors
 
 

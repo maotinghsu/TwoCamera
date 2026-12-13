@@ -175,8 +175,24 @@ def test_raster_bars_lick_overlay_live_growth_and_rendering(tmp_path):
         dashboard.show_result(live)
         assert dashboard.state_items["ITI"].opts["x1"] == [1]
         assert dashboard.raster.getAxis("left")._tickLevels == [[(1, "1")]]
+        rebuilds_before = dashboard._full_rebuild_count
+        # Advancing elapsed_s within the same open state uses the active-bar fast path
         dashboard.show_result({**live, "elapsed_s": 32})
         assert dashboard.state_items["ITI"].opts["x1"] == [2]
+        assert dashboard._full_rebuild_count == rebuilds_before
+        dashboard.show_result({**live, "elapsed_s": 32.5})
+        assert dashboard.state_items["ITI"].opts["x1"] == [2.5]
+        assert dashboard._full_rebuild_count == rebuilds_before
+        # Structural change (new lick event) triggers a full rebuild
+        dashboard.show_result({
+            **live,
+            "states": [
+                dict(trial=1, state="ITI", t=30),
+                dict(trial=1, state="Lick", t=32.1),
+            ],
+            "elapsed_s": 32.5,
+        })
+        assert dashboard._full_rebuild_count == rebuilds_before + 1
     finally:
         dashboard.close()
         app.processEvents()

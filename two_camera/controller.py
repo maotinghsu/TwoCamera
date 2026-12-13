@@ -14,8 +14,10 @@ from typing import Any
 
 from PySide6 import QtCore
 
+from .camera_process import SubprocessCameraRecorder
 from .cameras import CameraSpec, SpinnakerRecorder
 from .harp import HarpCameraController, HarpPulseTester, PULSE_WIDTH_REGISTERS, output_label
+from .runtime_tuning import RuntimeTuningScope
 from .session import RecordingSession
 from .settings import (
     B2_DO2,
@@ -33,6 +35,7 @@ from .settings import (
     PiezoSettings,
     PwmBurstSettings,
     RecorderSettings,
+    config_path,
     do3_pwm_params,
     hw_pulse_width_ms,
 )
@@ -80,6 +83,7 @@ class RecordingController(QtCore.QObject):
         pulse_test_factory: PulseTestFactory = HarpPulseTester,
         session_factory: SessionFactory = RecordingSession,
         sound_factory: Callable[..., SoundCard] = SoundCard,
+        use_camera_subprocess: bool = True,
         parent: QtCore.QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -88,6 +92,8 @@ class RecordingController(QtCore.QObject):
         self._pulse_test_factory = pulse_test_factory
         self._session_factory = session_factory
         self._sound_factory = sound_factory
+        self._use_camera_subprocess = bool(use_camera_subprocess)
+        self._runtime_tuning = RuntimeTuningScope()
         self._sound: SoundCard | None = None
         self._trials: TrialCoordinator | BehavioralRunner | CustomTaskRunner | None = None
         self._commands: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -97,6 +103,7 @@ class RecordingController(QtCore.QObject):
         self._harp: HarpCameraController | None = None
         self._secondary_harp: HarpCameraController | None = None
         self._session: RecordingSession | None = None
+        self._session_t0: float | None = None
         self._recording_started_perf: float | None = None
         self._recording_started_wall: dt.datetime | None = None
         self._auto_stop_timer: threading.Timer | None = None
@@ -233,6 +240,24 @@ class RecordingController(QtCore.QObject):
                 "volts": (),
                 "error": "Could not read Piezo trace",
             }
+
+    def piezo_sample_count(self) -> int | None:
+        """Return the current primary Piezo sample count without copying trace arrays."""
+        with self._state_lock:
+            harp = self._harp
+        if harp is None:
+            return None
+        count = getattr(harp, "piezo_sample_count", None)
+        return int(count) if isinstance(count, int) else None
+
+    def secondary_piezo_sample_count(self) -> int | None:
+        """Return the current secondary Piezo sample count without copying trace arrays."""
+        with self._state_lock:
+            secondary_harp = self._secondary_harp
+        if secondary_harp is None:
+            return None
+        count = getattr(secondary_harp, "piezo_sample_count", None)
+        return int(count) if isinstance(count, int) else None
 
     def piezo_snapshot(self, *, max_points: int | None = None) -> dict[str, Any]:
         """Return a bounded live primary Piezo trace without blocking the GUI."""
@@ -1018,6 +1043,7 @@ class RecordingController(QtCore.QObject):
 
             # Validated, sequence-sensitive rig order.
             check_start()
+            self._runtime_tuning.enter()
             harp.open(t0=t0)
             if secondary_harp is not None:
                 check_start()
@@ -1147,6 +1173,7 @@ class RecordingController(QtCore.QObject):
                 self._secondary_harp = secondary_harp
                 self._capture = capture
                 self._automatic_stop_perf = automatic_stop_perf
+                self._session_t0 = t0
                 self._recording_started_perf = recording_started_perf
                 self._recording_started_wall = dt.datetime.now()
             self._set_state(ControllerState.RECORDING)
@@ -1243,11 +1270,13 @@ class RecordingController(QtCore.QObject):
                     harp.close()
                 except Exception:
                     log.exception("Could not release Harp after startup failure")
+            self._runtime_tuning.exit()
             with self._state_lock:
                 self._harp = None
                 self._secondary_harp = None
                 self._trials = None
                 self._sound = None
+                self._session_t0 = None
             if session is not None:
                 try:
                     harp_diag = dict(getattr(harp, "diagnostics", None) or {}) if harp is not None else {}
@@ -1323,6 +1352,10 @@ class RecordingController(QtCore.QObject):
             "pixel_format": settings.pixel_format,
             "save_video": save_video,
         }
+        if self._use_camera_subprocess and self._camera_factory is SpinnakerRecorder:
+            kwargs["video_encoder"] = settings.video_encoder
+            kwargs["log_path"] = str(config_path().with_name("camera_worker.log"))
+            return SubprocessCameraRecorder(specs, **kwargs)  # type: ignore[return-value]
         parameters = inspect.signature(self._camera_factory).parameters
         if "video_encoder" in parameters or any(
             parameter.kind == inspect.Parameter.VAR_KEYWORD
@@ -1385,6 +1418,7 @@ class RecordingController(QtCore.QObject):
             harp = self._harp
             secondary_harp = self._secondary_harp
             session = self._session
+            session_t0 = self._session_t0
             started_perf = self._recording_started_perf
             started_wall = self._recording_started_wall
 
@@ -1517,6 +1551,11 @@ class RecordingController(QtCore.QObject):
             ),
             "ended_at": dt.datetime.now().isoformat(timespec="seconds"),
             "duration_s": round(duration, 6),
+            "recording_start_host_elapsed_s": (
+                round(max(0.0, started_perf - session_t0), 6)
+                if started_perf is not None and session_t0 is not None
+                else None
+            ),
             "save_video": (
                 any(
                     session.settings.camera_saves_video(c)
@@ -1696,8 +1735,10 @@ class RecordingController(QtCore.QObject):
             self._trials = None
             self._sound = None
             self._automatic_stop_perf = None
+            self._session_t0 = None
             self._recording_started_perf = None
             self._recording_started_wall = None
+        self._runtime_tuning.exit()
         if finalize and session is not None:
             session.finish(summary)
         return summary

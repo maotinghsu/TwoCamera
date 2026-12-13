@@ -596,3 +596,67 @@ def test_trigger_lifecycle_never_resets_serial_and_drains_trailing_events(tmp_pa
     assert controller.pulse_counts[1] == 1
     assert controller.diagnostics["piezo"]["sample_count"] == 1
 
+
+def test_serial_buffer_enlarged_and_decoupled_disk_writer_flushes_burst(tmp_path):
+    """Harp enlarges Windows serial RX/TX buffers and flushes high-rate bursts without loss."""
+    buffer_calls: list[tuple[int, int]] = []
+
+    class BufferedSerial(FakeSerial):
+        def set_buffer_size(self, rx_size=None, tx_size=None):
+            buffer_calls.append((int(rx_size), int(tx_size)))
+
+    fake = BufferedSerial()
+    session = make_session(tmp_path, channels=(0,))
+    controller = HarpCameraController(
+        "COM5",
+        {0},
+        session,
+        piezo=PiezoSettings(enabled=True),
+        serial_factory=lambda *args, **kwargs: fake,
+    )
+    controller.open(t0=time.perf_counter())
+    try:
+        assert buffer_calls == [(131_072, 16_384)]
+        # Push a burst of 1,500 Piezo frames + 150 camera pulses in large chunks
+        payload = bytearray()
+        for i in range(1, 1_501):
+            sec, tick = divmod(i * 31, 31_250)
+            payload.extend(timestamped_analog_event(10 + sec, tick, (i % 1000, 0, 0)))
+            if i % 10 == 0:
+                payload.extend(timestamped_camera_event(0, 10 + sec, tick))
+        fake.push(bytes(payload))
+        wait_until(lambda: controller.piezo_sample_count == 1_500 and controller.pulse_counts.get(0) == 150)
+    finally:
+        controller.close()
+
+    piezo_rows = session.piezo_trace_path().read_text(encoding="utf-8").strip().splitlines()
+    cam_rows = session.camera_pulses_path(0).read_text(encoding="utf-8").strip().splitlines()
+    assert len(piezo_rows) == 1_501  # header + 1,500 samples
+    assert len(cam_rows) == 151  # header + 150 pulses
+
+
+def test_health_error_is_lightweight_and_does_not_block_on_output_lock(tmp_path):
+    """health_error() reports errors promptly without contending with _output_reply_lock."""
+    fake = FakeSerial()
+    session = make_session(tmp_path, channels=())
+    controller = HarpCameraController(
+        "COM5",
+        set(),
+        session,
+        piezo=PiezoSettings(enabled=True),
+        camera_events=False,
+        serial_factory=lambda *args, **kwargs: fake,
+    )
+    controller.open(t0=time.perf_counter())
+    try:
+        with controller._output_reply_lock:
+            assert controller.health_error() == ""
+            controller.reader_error = "simulated disconnect"
+            assert controller.health_error() == "simulated disconnect"
+            controller.reader_error = ""
+            controller._piezo_error = "disk full"
+            assert controller.health_error() == "disk full"
+    finally:
+        controller.close()
+
+

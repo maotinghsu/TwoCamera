@@ -80,6 +80,8 @@ class SpinnakerRecorder:
         pyspin: Any | None = None,
         cv2_module: Any | None = None,
         nvenc_writer_factory: Any | None = None,
+        on_configured: Any | None = None,
+        on_channel_update: Any | None = None,
     ) -> None:
         ordered = tuple(sorted(specs, key=lambda spec: spec.channel))
         channels = [spec.channel for spec in ordered]
@@ -97,6 +99,9 @@ class SpinnakerRecorder:
         self._cv2 = cv2_module
         self._cv2_injected = cv2_module is not None
         self._nvenc_writer_factory = nvenc_writer_factory
+        self._on_configured = on_configured
+        self._on_channel_update = on_channel_update
+        self._channel_shapes: dict[int, tuple[int, int, int]] = {}
         self._resolved_encoder = (
             self.video_encoder if self.save_video else "preview"
         )
@@ -211,6 +216,10 @@ class SpinnakerRecorder:
                     )
                 self._initialize_with_retry(camera, spec, triggered)
                 self._cameras[spec.channel] = camera
+                w = int(camera.Width.GetValue())
+                h = int(camera.Height.GetValue())
+                ch_depth = 1 if self.pixel_format.lower() == "mono8" else 3
+                self._channel_shapes[spec.channel] = (h, w, ch_depth)
 
             saving_specs = [s for s in self.specs if self._spec_saves_video(s)]
             if saving_specs:
@@ -232,6 +241,9 @@ class SpinnakerRecorder:
                     self._ensure_cv2()
                 for spec in saving_specs:
                     self._open_outputs(spec, session)
+
+            if self._on_configured is not None:
+                self._on_configured(dict(self._channel_shapes))
 
             for spec in self.specs:
                 channel = spec.channel
@@ -418,6 +430,34 @@ class SpinnakerRecorder:
         for item in snapshot.values():
             item.pop("frame", None)
         return snapshot
+
+    @property
+    def channel_shapes(self) -> dict[int, tuple[int, int, int]]:
+        return dict(self._channel_shapes)
+
+    def _notify_channel_update(
+        self, channel: int, frame: Any | None = None
+    ) -> None:
+        cb = self._on_channel_update
+        if cb is None:
+            return
+        with self._metrics_lock:
+            metrics = {
+                "frame_version": self._latest_frame_counts.get(channel, 0),
+                "captured": self._captured_frames.get(channel, 0),
+                "saved": self._saved_frames.get(channel, 0),
+                "dropped": self._dropped_frames.get(channel, 0),
+                "timeouts": self._timeouts.get(channel, 0),
+                "frame_id_gaps": self._frame_id_gaps.get(channel, 0),
+                "missed_hardware_frames": self._missed_hardware_frames.get(channel, 0),
+                "fps_host": self._measured_fps_host.get(channel, 0.0),
+                "fps_camera": self._measured_fps_camera.get(channel, 0.0),
+                "error": self._errors.get(channel, ""),
+            }
+        try:
+            cb(channel, frame, metrics)
+        except Exception:
+            log.debug("Camera %d update callback failed", channel, exc_info=True)
 
     def _ensure_cv2(self) -> None:
         if self._cv2 is None:
@@ -740,6 +780,10 @@ class SpinnakerRecorder:
         frame_index = 0
         consecutive_timeouts = 0
         last_report = time.perf_counter()
+        last_gap_log = 0.0
+        gap_log_count = 0
+        suppressed_gaps = 0
+        suppressed_missed = 0
         preview_target_hz = 50.0 if channel == 0 else 30.0
         stride = max(
             1, int(round(float(spec.frame_rate_hz) / preview_target_hz))
@@ -760,6 +804,7 @@ class SpinnakerRecorder:
                             "No frames arriving; check Harp trigger output, "
                             "wiring, and Line0 trigger configuration."
                         )
+                self._notify_channel_update(channel, None)
                 if (
                     consecutive_timeouts in (1, 3)
                     or time.perf_counter() - last_report > 5.0
@@ -790,6 +835,7 @@ class SpinnakerRecorder:
             array = image.GetNDArray().copy() if (want_preview or want_save) else None
             image.Release()
 
+            gap_warning: tuple[int, int, int] | None = None
             with self._metrics_lock:
                 self._update_fps_locked(channel, host_elapsed, camera_timestamp)
                 self._captured_frames[channel] = frame_index + 1
@@ -800,17 +846,36 @@ class SpinnakerRecorder:
                         missed = frame_id - prev_id - 1
                         self._frame_id_gaps[channel] += 1
                         self._missed_hardware_frames[channel] += missed
-                        log.warning(
-                            "Camera %d hardware FrameID gap: %d -> %d (%d missed frame(s))",
-                            channel,
-                            prev_id,
-                            frame_id,
-                            missed,
-                        )
+                        gap_warning = (prev_id, frame_id, missed)
                     self._last_frame_id[channel] = frame_id
                 if want_preview and array is not None:
                     self._latest_frames[channel] = array
                     self._latest_frame_counts[channel] += 1
+
+            if gap_warning is not None:
+                prev_id, cur_id, missed = gap_warning
+                now_gap = time.perf_counter()
+                gap_log_count += 1
+                if gap_log_count <= 3 or (now_gap - last_gap_log >= 5.0):
+                    extra = (
+                        f" (+{suppressed_gaps} suppressed gap(s), {suppressed_missed} missed frame(s))"
+                        if suppressed_gaps
+                        else ""
+                    )
+                    log.warning(
+                        "Camera %d hardware FrameID gap: %d -> %d (%d missed frame(s))%s",
+                        channel,
+                        prev_id,
+                        cur_id,
+                        missed,
+                        extra,
+                    )
+                    last_gap_log = now_gap
+                    suppressed_gaps = 0
+                    suppressed_missed = 0
+                else:
+                    suppressed_gaps += 1
+                    suppressed_missed += missed
 
             if want_save and array is not None:
                 try:
@@ -830,6 +895,9 @@ class SpinnakerRecorder:
                         channel,
                         frame_index,
                     )
+            self._notify_channel_update(
+                channel, array if want_preview else None
+            )
             frame_index += 1
 
     def _save_loop(
@@ -864,9 +932,11 @@ class SpinnakerRecorder:
                         last_flush = now
                     with self._metrics_lock:
                         self._saved_frames[channel] += 1
+                    self._notify_channel_update(channel, None)
                 except Exception as exc:
                     with self._metrics_lock:
                         self._errors[channel] = f"Video write failed: {exc}"
+                    self._notify_channel_update(channel, None)
                     log.exception("Camera %d video write failed", channel)
         finally:
             try:

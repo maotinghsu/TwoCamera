@@ -38,18 +38,42 @@
   (`video_writer.py`: direct-`nv12` with static `0x80` UV plane, `-bf 0`,
   `-color_range pc`, `constqp` QP `20`, short GOP) for DeepLabCut compatibility,
   with selectable `CPU FMP4 (.avi)` (`OpenCvVideoWriter`) and automatic fallback
-  when FFmpeg/NVENC is unavailable or an ROI is below `160 × 128`. Live camera
-  previews render directly via `QImage` at 50 Hz (Cam 0) / 30 Hz (Cam 1), the
-  live Piezo trace plots continuous session-elapsed timestamps at 50 Hz (10 Hz /
-  0.1 s quantized scrolling X-axis with cached axes) using peak-preserving
-  min/max downsampling (`<= 1,000` points) backed by a NumPy ring buffer while saving the full 1,000 Hz `PiezoTrace.csv`/`.bin` stream
-  unchanged, status/metrics labels refresh at 10 Hz, and
-  `VideoTimestamps_cam*.csv` flushes at 1 Hz plus on Stop. Dock layouts
-  (positions, sizes, tab groups, and floating panels) persist independently per
-  program—including `custom:*` tasks—in `layout.json` across program switches
-  and restarts (`Reset panel layout` resets only the active program).
-- Software verification on 2026-11-19 passed all 396 simulated-device tests in
-  `rig` using the workspace-local pytest temp directory below.
+  when FFmpeg/NVENC is unavailable or an ROI is below `160 × 128`. Real FLIR
+  capture runs in an isolated worker subprocess (`camera_process.py`:
+  `SubprocessCameraRecorder`, `camera_worker.log`) publishing live frames via
+  double-buffered seqlock `multiprocessing.shared_memory`, while the GUI paints
+  zero-copy `QImage` previews at 50 Hz (Cam 0) / 30 Hz (Cam 1). During active
+  recordings, `runtime_tuning.py` (`RuntimeTuningScope`) sets Windows timer
+  resolution to `1 ms` (`winmm.timeBeginPeriod(1)`), elevates process priority
+  to `ABOVE_NORMAL`, raises GC thresholds (with `pause_gc_window()` around
+  response windows and `collect_gc_iti(0)` during ITIs), and enlarges serial RX
+  buffers to 128 KB. `harp.py` decouples 1 Hz keepalives and Piezo/camera-pulse
+  CSV/`.bin` disk writes onto dedicated worker threads; `outputs.py` batches DO3
+  Hardware PWM cycle logging on Stop. The live Piezo trace plots continuous
+  session-elapsed timestamps at 50 Hz (10 Hz / 0.1 s quantized scrolling X-axis
+  with cached axes) using peak-preserving min/max downsampling (`<= 1,000` points)
+  backed by a NumPy ring buffer while saving the full 1,000 Hz
+  `PiezoTrace.csv`/`.bin` stream unchanged, behavioral rasters use a 4 Hz
+  active-bar fast path, status/metrics labels refresh at 10 Hz, and
+  `VideoTimestamps_cam*.csv` keeps its exact 2-column schema
+  (`host_elapsed_s,camera_timestamp_ns`) flushing at 1 Hz plus on Stop. Random
+  reward/infusion supports `end_to_start` (default) and `onset_to_onset` ITI
+  modes, shows `(HIGH — #N)` immediately on rising edges, and
+  `recording_summary.json` records `recording_start_host_elapsed_s`. Dock
+  layouts (positions, sizes, tab groups, and floating panels) persist
+  independently per program—including `custom:*` tasks—in `layout.json` across
+  program switches and restarts (`Reset panel layout` resets only the active
+  program).
+- Software verification on 2026-12-13 passed all 434 simulated-device tests in
+  `rig` using the workspace-local pytest temp directory below. On-rig
+  verification on 2026-12-13 (with FTDI `LatencyTimer = 1 ms` on `COM3`/`COM5`/
+  `COM6` and Harp `COM5`/`COM6` isolated on the Renesas USB 3.0 PCIe controller
+  while FLIR cameras stayed on Intel USB 3.1) confirmed `0` Harp parser errors,
+  exact 1-to-1 frame agreement across `CameraPulses_cam*.csv`,
+  `VideoTimestamps_cam*.csv`, and `.mp4` (`38,238` @ `200.005 Hz` Cam 0,
+  `11,472` @ `60.004 Hz` Cam 1), `1,000.00 Hz` Piezo, `~0.19 ms` STD
+  PC-to-Harp/WaveSurfer jitter, and `~11–16 µs` STD Harp-to-camera hardware
+  trigger lock.
 - Before experimental use, verify camera rates, continuous Piezo recording
   during rewards, P0/DO3 edge alignment, and Sound Card slots and levels.
   See the [rig checklist](README.md#required-on-rig-checks) and
@@ -115,12 +139,17 @@
 - `controller.py`: serialized lifecycle worker, preview/task transitions,
   output tests, stopping, and resource cleanup. Its recording lifecycle also
   runs tasks whose cameras are preview-only.
-- `cameras.py` and `video_writer.py`: camera configuration, acquisition, preview,
-  optional GPU `h264_nvenc` (`.mp4`) and OpenCV `FMP4` (`.avi`) video writers,
-  automatic fallback for `< 160 × 128` ROIs or missing NVENC, and 1 Hz-flushed
+- `cameras.py`, `camera_process.py`, and `video_writer.py`: camera
+  configuration, acquisition, isolated subprocess capture with double-buffered
+  seqlock `shared_memory` preview (`SubprocessCameraRecorder`), optional GPU
+  `h264_nvenc` (`.mp4`) and OpenCV `FMP4` (`.avi`) video writers, automatic
+  fallback for `< 160 × 128` ROIs or missing NVENC, and 1 Hz-flushed 2-column
   video frame timestamps.
-- `harp.py` and `outputs.py`: board protocol, streaming, acknowledged output
-  commands, pulse timing, cancellation, and pulse logs.
+- `runtime_tuning.py`: ref-counted Windows `1 ms` timer (`winmm`), process
+  priority elevation, serial RX/TX buffer sizing, and GC window helpers.
+- `harp.py` and `outputs.py`: board protocol, decoupled RX/disk-writer/keepalive
+  threads, acknowledged output commands, pulse timing, pre-send cancellation
+  (`PulseCancelledBeforeSend`), batched DO3 PWM logging, and pulse logs.
 - `trials.py` schedules infusion, optical, and random delivery trials. `sound.py` handles
   acknowledged Sound Card commands. `behavior/runner.py` connects the Go/NoGo
   and Auditory Response engines to Harp, sound, rewards, and session logs. The
@@ -134,6 +163,8 @@
   `test_optical.py` covers P2/LED scheduling, firmware checks, and cleanup.
   `test_taskdesigner.py` covers port registration, templates, JSON I/O, and
   custom-task execution.
+  `test_camera_process.py` covers real `spawn` camera subprocess preview,
+  recording, `shared_memory` transport, and `runtime_tuning.py`.
 
 ## Behavior to preserve
 
@@ -190,6 +221,33 @@
 - Keep CSV schemas and shared-clock semantics compatible unless the requested
   change explicitly requires a migration. Host command timestamps are not
   measurements of physical output edges.
+
+## Cross-clock alignment (Harp / PC / NI WaveSurfer)
+
+- **Clock domains:**
+  - **Harp board clock (`harp_elapsed_s`, 32 µs ticks):** `CameraPulses_cam*.csv`,
+    `PiezoTrace.csv` (and `B2_PiezoTrace.csv` / `.bin`). Re-anchored once to
+    `t0` on the first received Harp packet (creating a small constant startup
+    offset plus ~30–40 ppm crystal drift vs. `host_elapsed_s`).
+  - **PC clock (`host_elapsed_s`, `time.perf_counter() - t0`):**
+    `VideoTimestamps_cam*.csv` (col 1), `DO2Pulses.csv`, `DO3Pulses.csv`,
+    `P0/P1/P2/LED/B2_DO*Pulses.csv`, `Trials.csv`, `SoundPlayback.csv`,
+    `TaskEvents.csv`, `StateTransitions.csv`.
+  - **FLIR camera clock (`camera_timestamp_ns`):** `VideoTimestamps_cam*.csv`
+    (col 2; best for inter-frame interval verification).
+  - **NI / WaveSurfer clock:** `*.h5` recordings (captures physical DO3/DO2 TTL
+    edges at 20 kHz).
+- **Recommended alignment workflow:**
+  1. Verify `CameraPulses_cam*.csv` row count equals `VideoTimestamps_cam*.csv`
+     row count and `.mp4` frame count (`dropped == 0`).
+  2. Fit a linear regression between WaveSurfer DO3 rising edges (`Harp`
+     channel) and `DO3Pulses.csv` (`rising_host_elapsed_s`) to map NI/WaveSurfer
+     onto `host_elapsed_s` (directly aligning WaveSurfer, DO2/Trials, and
+     `VideoTimestamps_cam*.csv` col 1 with `~0.2 ms` STD and zero drift).
+  3. To include `PiezoTrace.csv` (or map onto `harp_elapsed_s`), fit a second
+     linear regression between `CameraPulses_cam0.csv` (`harp_elapsed_s`) and
+     `VideoTimestamps_cam0.csv` (`host_elapsed_s`), removing both the initial
+     anchor offset and PC-vs-Harp crystal drift.
 
 ## Validation and delivery
 

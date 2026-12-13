@@ -10,9 +10,11 @@ import time
 from typing import Any
 
 from .outputs import PulseOutput
+from .runtime_tuning import collect_gc_iti
 from .settings import (
     B2_PWM_CHANNELS,
     B2_PWM_LABELS,
+    ITI_MODE_ONSET_TO_ONSET,
     OPTICAL_CHANNELS,
     P2_DIO,
     P2_DO,
@@ -408,8 +410,16 @@ class TrialCoordinator:
                     break
                 if index + 1 < len(self._schedule):
                     preceding_iti = self._uniform(self.profile.iti_min_s, self.profile.iti_max_s)
-                    due = end + preceding_iti
+                    if (
+                        self.settings.program == PROGRAM_RANDOM_REWARD
+                        and getattr(self.profile, "iti_mode", None) == ITI_MODE_ONSET_TO_ONSET
+                        and start is not None
+                    ):
+                        due = max(start + preceding_iti, end + 0.002)
+                    else:
+                        due = end + preceding_iti
                     self._update(state="iti")
+                    collect_gc_iti(0)
             if not self._cancel.is_set():
                 self._update(state="post_trial")
                 self._on_tail(end + self.profile.post_trial_s)

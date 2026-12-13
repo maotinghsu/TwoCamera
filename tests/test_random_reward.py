@@ -370,3 +370,131 @@ def test_random_iti_draws_and_tail_are_based_on_completed_pulse_edges(tmp_path):
     trials = rows(tmp_path / "Trials.csv")
     assert [float(r["preceding_iti_s"]) for r in trials] == [0, 0.012, 0.027]
     assert tails[0] - t0 == pytest.approx(float(trials[-1]["end_host_elapsed_s"]), abs=0.000001)
+
+
+def test_onset_to_onset_iti_validation_and_persistence(tmp_path):
+    from two_camera.settings import ITI_MODE_END_TO_START, ITI_MODE_ONSET_TO_ONSET
+
+    assert RandomRewardSettings().iti_mode == ITI_MODE_END_TO_START
+    # Legacy config dict without iti_mode defaults to end_to_start
+    assert RandomRewardSettings.from_dict({"output": "do2"}).iti_mode == ITI_MODE_END_TO_START
+
+    # Invalid mode rejected
+    bad_mode = reward_settings(tmp_path, iti_mode="invalid")
+    assert bad_mode.validate()
+
+    # Onset-to-onset rejects ITI <= pulse width when total_trials > 1
+    too_short = reward_settings(
+        tmp_path,
+        output="do2",
+        do2_width_s=3.0,
+        total_trials=3,
+        iti_min_s=3.0,
+        iti_max_s=5.0,
+        iti_mode=ITI_MODE_ONSET_TO_ONSET,
+    )
+    assert too_short.validate()
+
+    # Valid onset-to-onset passes and round-trips through JSON
+    valid = reward_settings(
+        tmp_path,
+        output="do2",
+        do2_width_s=0.06,
+        total_trials=3,
+        iti_min_s=0.12,
+        iti_max_s=0.12,
+        iti_mode=ITI_MODE_ONSET_TO_ONSET,
+    )
+    assert not valid.validate()
+    save_settings(valid, tmp_path / "settings.json")
+    assert load_settings(tmp_path / "settings.json") == valid
+
+
+def test_onset_to_onset_iti_keeps_fixed_rhythm_and_records_startup_offset(tmp_path):
+    from two_camera.settings import ITI_MODE_ONSET_TO_ONSET
+
+    wire = DeliveryWire()
+    controller, _ = controller_for(wire)
+    settings = reward_settings(
+        tmp_path,
+        output="do2",
+        initial_delay_s=0.03,
+        total_trials=3,
+        do2_width_s=0.06,
+        iti_min_s=0.12,
+        iti_max_s=0.12,
+        post_trial_s=0.03,
+        iti_mode=ITI_MODE_ONSET_TO_ONSET,
+    )
+    try:
+        assert controller.start_recording(settings)
+        wait_state(controller, ControllerState.RECORDING, timeout=4)
+        folder, summary = wait_finished(controller, tmp_path)
+        assert summary["result"] == "completed"
+        assert summary["trials"]["completed_trials"] == 3
+        assert summary["trials"]["requested"]["iti_mode"] == ITI_MODE_ONSET_TO_ONSET
+        assert isinstance(summary["recording_start_host_elapsed_s"], float)
+        assert summary["recording_start_host_elapsed_s"] >= 0.0
+        rises = [t for c, high, t in wire.edges if c == 2 and high]
+        assert len(rises) == 3
+        # Onset-to-onset spacing is ~0.12 s, NOT 0.12 + 0.06 = 0.18 s
+        assert rises[1] - rises[0] == pytest.approx(0.12, abs=0.035)
+        assert rises[2] - rises[1] == pytest.approx(0.12, abs=0.035)
+    finally:
+        controller.shutdown()
+
+
+def test_gui_random_reward_shows_rising_edge_high_and_iti_mode_control(tmp_path):
+    from PySide6 import QtWidgets
+    from two_camera.gui import MainWindow
+    from two_camera.settings import ITI_MODE_END_TO_START, ITI_MODE_ONSET_TO_ONSET
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    wire = DeliveryWire()
+    controller, _ = controller_for(wire)
+    initial = reward_settings(tmp_path, output="do2", do2_width_s=3.0, iti_min_s=10.0, iti_max_s=10.0)
+    window = MainWindow(
+        controller=controller,
+        initial_settings=initial,
+        settings_path=tmp_path / "settings.json",
+        layout_path_override=tmp_path / "layout.json",
+    )
+    try:
+        assert window._reward_iti_mode.currentData() == ITI_MODE_END_TO_START
+        assert "pulse ends" in window._trial_note.text()
+        idx = window._reward_iti_mode.findData(ITI_MODE_ONSET_TO_ONSET)
+        assert idx >= 0
+        window._reward_iti_mode.setCurrentIndex(idx)
+        assert "pulse onset" in window._trial_note.text()
+        collected = window._collect_settings()
+        assert collected.random_reward.iti_mode == ITI_MODE_ONSET_TO_ONSET
+
+        # Simulate active HIGH delivery pulse before falling edge increments pulse_total
+        window._controller._state = ControllerState.RECORDING
+        fake_harp_snap = {
+            "pulse_counts": {},
+            "trials": {
+                "program": PROGRAM_RANDOM_REWARD,
+                "current_trial": 1,
+                "total_trials": 5,
+                "state": "active",
+                "requested": {"output": "do2"},
+            },
+            "do2": {"enabled": True, "state": "high", "pulse_total": 0, "started_pulses": 1},
+            "do3": {"enabled": True, "state": "high", "pulse_total": 0, "started_pulses": 1},
+        }
+        window._controller.harp_snapshot = lambda: fake_harp_snap
+        window._refresh()
+        assert "DO2: 0 pulses (HIGH — #1)" in window._program_status.text()
+
+        # Once pulse falls, counter increments and HIGH badge clears
+        fake_harp_snap["do2"] = {"enabled": True, "state": "completed", "pulse_total": 1, "started_pulses": 1}
+        fake_harp_snap["do3"] = {"enabled": True, "state": "completed", "pulse_total": 1, "started_pulses": 1}
+        window._refresh()
+        assert "DO2: 1 pulses | DO3 alignment: 1 pulses" in window._program_status.text()
+        assert "HIGH" not in window._program_status.text()
+    finally:
+        window.close()
+        app.processEvents()
+        controller.shutdown()
+

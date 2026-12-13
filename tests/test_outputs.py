@@ -891,3 +891,70 @@ def test_do3_non_pwm_interval_falls_back_to_pc_intervals_with_mcu_pulse_width(tm
     markers = read_pulses(session, 3)
     assert markers[0]["pulse_type"] == "start" and markers[-1]["pulse_type"] == "stop"
 
+
+def test_do3_hardware_pwm_finish_batches_large_cycle_log_fast(tmp_path):
+    """Logging 10,000+ DO3 Hardware PWM cycles on Stop runs via single batched writerows/flush."""
+    from two_camera.outputs import PulseOutput
+
+    out = PulseOutput(
+        3,
+        lambda ch, active: time.perf_counter(),
+        enabled=True,
+        width_s=0.1,
+        interval_s=1.0,
+        marker_mode=True,
+        hardware_pwm=True,
+    )
+    csv_path = tmp_path / "DO3Pulses.csv"
+    t0 = time.perf_counter()
+    out.open_log(csv_path, t0=t0)
+    try:
+        # Simulate a 3-hour (10,800 s) 1 Hz PWM run
+        start_perf = t0 + 1.0
+        out._pwm_active = True
+        out._pwm_start_perf = start_perf
+        out._log_pulse("start", start_perf, start_perf + 0.1)
+        out._state = "running"
+        t_begin = time.perf_counter()
+        out._log_pwm_periodic_cycles(start_perf, start_perf + 10_800.05, period_s=1.0)
+        elapsed_log_s = time.perf_counter() - t_begin
+        assert elapsed_log_s < 0.5
+    finally:
+        out.close()
+
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    # 1 start row + 10,800 periodic rows (cycles 1..10,800)
+    assert len(rows) == 10_801
+    assert rows[0]["pulse_type"] == "start"
+    assert rows[1]["pulse_type"] == "periodic"
+    assert rows[-1]["pulse_type"] == "periodic"
+    assert out.diagnostics["pulse_total"] == 10_801
+    assert out.diagnostics["pulse_counts"] == {"start": 1, "periodic": 10_800, "stop": 0}
+
+
+def test_started_pulses_increments_immediately_on_rising_edge(tmp_path):
+    """started_pulses increments on rising edge before pulse_total increments on falling edge."""
+    wire = WireSerial()
+    harp, _, session, _ = open_harp(
+        tmp_path,
+        serial=wire,
+        do2_enabled=True,
+        do3_enabled=False,
+        do2_single_delay_s=0.0,
+        do2_single_width_s=0.25,
+    )
+    try:
+        harp.start_recording_outputs(recording_start_perf=time.perf_counter())
+        wait_until(lambda: harp.diagnostics["do2"]["state"] == "high")
+        during = harp.diagnostics["do2"]
+        assert during["started_pulses"] == 1
+        assert during["pulse_total"] == 0
+        wait_until(lambda: harp.diagnostics["do2"]["single_status"] == "completed")
+        after = harp.diagnostics["do2"]
+        assert after["started_pulses"] == 1
+        assert after["pulse_total"] == 1
+    finally:
+        harp.close()
+
+

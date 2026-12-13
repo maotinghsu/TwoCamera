@@ -44,6 +44,9 @@ from .taskdesigner import (
 from .taskdesigner_gui import TaskdesignerDialog, prompt_taskdesigner_on_startup
 from .settings import (
     CameraSettings,
+    ITI_MODE_END_TO_START,
+    ITI_MODE_ONSET_TO_ONSET,
+    RANDOM_REWARD_ITI_MODES,
     RecorderSettings,
     TrialSettings,
     RandomRewardSettings,
@@ -100,14 +103,19 @@ class AspectImage(QtWidgets.QLabel):
         self.setText(placeholder)
         self._image: QtGui.QImage | None = None
         self._pixmap: QtGui.QPixmap | None = None
+        self._backing: Any = None
 
-    def set_frame(self, frame: QtGui.QImage | QtGui.QPixmap) -> None:
+    def set_frame(
+        self, frame: QtGui.QImage | QtGui.QPixmap, *, backing: Any = None
+    ) -> None:
         if isinstance(frame, QtGui.QImage):
             self._image = frame
             self._pixmap = None
+            self._backing = backing
         else:
             self._pixmap = frame
             self._image = None
+            self._backing = None
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -501,13 +509,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self._reward_p0_width.setSuffix(" ms")
         self._reward_p0_width.setValue(self._initial.random_reward.p0_width_ms)
         self._reward_do2_width = self._seconds_control(0.001, 86_400, self._initial.random_reward.do2_width_s)
+        self._reward_iti_mode = QtWidgets.QComboBox()
+        self._reward_iti_mode.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._reward_iti_mode.setMinimumContentsLength(14)
+        for key, label in RANDOM_REWARD_ITI_MODES.items():
+            self._reward_iti_mode.addItem(label, key)
+        self._reward_iti_mode.setCurrentIndex(
+            max(0, self._reward_iti_mode.findData(self._initial.random_reward.iti_mode))
+        )
+        self._reward_iti_mode.setToolTip(
+            "End-to-start waits ITI after the pulse ends (default). "
+            "Onset-to-onset paces pulse onsets at a fixed rhythm without adding pulse width."
+        )
         self._reward_form.addRow("Delivery output", self._reward_output)
         self._reward_form.addRow("P0 pulse width", self._reward_p0_width)
         self._reward_form.addRow("DO2 pulse width", self._reward_do2_width)
+        self._reward_form.addRow("ITI timing", self._reward_iti_mode)
         reward_note = QtWidgets.QLabel("DO3 mirrors every delivery pulse with the same width.\nNo independent recording markers are sent.")
         reward_note.setWordWrap(True)
         self._reward_form.addRow(reward_note)
         self._reward_output.currentIndexChanged.connect(self._update_delivery_controls)
+        self._reward_iti_mode.currentIndexChanged.connect(self._update_trial_note)
         self._update_delivery_controls()
         self._p1_box = QtWidgets.QGroupBox("P1 — 12 V supply output")
         p1_form = QtWidgets.QFormLayout(self._p1_box)
@@ -1168,6 +1192,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 do2_width_s=self._reward_do2_width.value(), initial_delay_s=self._trial_delay.value(),
                 total_trials=self._trial_count.value(), iti_min_s=self._iti_min.value(),
                 iti_max_s=self._iti_max.value(), post_trial_s=self._post_trial.value(),
+                iti_mode=self._reward_iti_mode.currentData() or ITI_MODE_END_TO_START,
             )
         elif self._shown_program == PROGRAM_OPTICAL:
             self._program_profiles[PROGRAM_OPTICAL] = OpticalSettings(
@@ -1232,6 +1257,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._reward_output.setCurrentIndex(self._reward_output.findData(profile.output))
                 self._reward_p0_width.setValue(profile.p0_width_ms)
                 self._reward_do2_width.setValue(profile.do2_width_s)
+                self._reward_iti_mode.setCurrentIndex(
+                    max(0, self._reward_iti_mode.findData(profile.iti_mode))
+                )
             else:
                 self._syringe_offset.setValue(profile.syringe_offset_s)
                 self._do2_single_width.setValue(profile.syringe_width_s)
@@ -1244,9 +1272,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._load_custom_task_controls(custom_task)
         self._trial_box.setVisible(is_trial)
         self._trial_box.setTitle("Delivery trials" if is_reward else "Paired trials")
-        self._trial_note.setText(("ITI: pulse ends → next pulse starts." if is_reward else
-                                 "ITI: both activities finish → next trial starts.") +
-                                "\nEqual bounds give a fixed interval.")
+        self._update_trial_note()
         self._reward_box.setVisible(is_reward)
         self._syringe_offset.setVisible(not is_reward)
         self._trial_form.labelForField(self._syringe_offset).setVisible(not is_reward)
@@ -1358,6 +1384,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._secondary_piezo_threshold_line.setValue(value)
         except (TypeError, ValueError):
             pass
+
+    def _update_trial_note(self, *_args) -> None:
+        is_reward = self._program.currentData() == PROGRAM_RANDOM_REWARD
+        if is_reward:
+            if self._reward_iti_mode.currentData() == ITI_MODE_ONSET_TO_ONSET:
+                text = "ITI: pulse onset → next pulse onset (fixed rhythm)."
+            else:
+                text = "ITI: pulse ends → next pulse starts."
+        else:
+            text = "ITI: both activities finish → next trial starts."
+        self._trial_note.setText(text + "\nEqual bounds give a fixed interval.")
 
     def _update_delivery_controls(self, *_args) -> None:
         is_p0 = self._reward_output.currentData() == "p0"
@@ -2234,8 +2271,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(str)
     def _on_recording_started(self, folder: str) -> None:
-        self._behavior_dashboard._last_key = None
-        self._behavior_dashboard._last_perf_key = None
+        self._behavior_dashboard.reset_cache()
         self._behavior_dashboard.show_result({})
         self._last_output_folder = folder
         self._output.setText(f"Output: {folder}")
@@ -2405,15 +2441,21 @@ class MainWindow(QtWidgets.QMainWindow):
             )
 
         snapshot = self._controller.capture_snapshot()
-        piezo = self._controller.piezo_snapshot(max_points=1000)
-        self._refresh_piezo(piezo, update_text=update_text)
+        piezo_cnt_fn = getattr(self._controller, "piezo_sample_count", None)
+        piezo_cnt = piezo_cnt_fn() if callable(piezo_cnt_fn) else None
+        if update_text or piezo_cnt is None or piezo_cnt != self._last_piezo_sample_count:
+            piezo = self._controller.piezo_snapshot(max_points=1000)
+            self._refresh_piezo(piezo, update_text=update_text)
         if (
             self._secondary_piezo_panel.isVisible()
             or self._secondary_piezo_selected_for_run
             or self._secondary_piezo_panel.isChecked()
         ):
-            sec_piezo = self._controller.secondary_piezo_snapshot(max_points=1000)
-            self._refresh_secondary_piezo(sec_piezo, update_text=update_text)
+            sec_cnt_fn = getattr(self._controller, "secondary_piezo_sample_count", None)
+            sec_cnt = sec_cnt_fn() if callable(sec_cnt_fn) else None
+            if update_text or sec_cnt is None or sec_cnt != self._last_secondary_piezo_sample_count:
+                sec_piezo = self._controller.secondary_piezo_snapshot(max_points=1000)
+                self._refresh_secondary_piezo(sec_piezo, update_text=update_text)
         selected = {
             channel
             for channel, controls in self._camera_controls.items()
@@ -2442,8 +2484,21 @@ class MainWindow(QtWidgets.QMainWindow):
                             if harp.get(c, {}).get("enabled"))
                     elif trials.get("program") == PROGRAM_RANDOM_REWARD:
                         selected_output = trials.get("requested", {}).get("output", "p0")
-                        activity = (f"{selected_output.upper()}: {harp.get(selected_output, {}).get('pulse_total', 0)} pulses | "
-                                    f"DO3 alignment: {harp.get('do3', {}).get('pulse_total', 0)} pulses")
+                        out_diag = harp.get(selected_output, {})
+                        do3_diag = harp.get("do3", {})
+                        done_pulses = int(out_diag.get("pulse_total", 0))
+                        started_pulses = max(done_pulses, int(out_diag.get("started_pulses", 0)))
+                        do3_done = int(do3_diag.get("pulse_total", 0))
+                        if out_diag.get("state") == "high":
+                            activity = (
+                                f"{selected_output.upper()}: {done_pulses} pulses (HIGH — #{started_pulses}) | "
+                                f"DO3 alignment: {do3_done} pulses"
+                            )
+                        else:
+                            activity = (
+                                f"{selected_output.upper()}: {done_pulses} pulses | "
+                                f"DO3 alignment: {do3_done} pulses"
+                            )
                     elif trials.get("program") == PROGRAM_SOUND:
                         sound_state = harp.get("sound", {}).get("state", "off")
                         current_id = trials.get("current_sound_id")
@@ -2621,9 +2676,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 and version != self._last_frame_versions.get(channel)
             ):
                 self._last_frame_versions[channel] = version
-                image = self._array_to_image(frame)
+                image, backing = self._array_to_image_zero_copy(frame)
                 if image is not None:
-                    self._views[channel].set_frame(image)
+                    self._views[channel].set_frame(image, backing=backing)
 
             if not update_text:
                 continue
@@ -2968,7 +3023,8 @@ class MainWindow(QtWidgets.QMainWindow):
         return QtCore.QRect(x, y, width, height)
 
     @staticmethod
-    def _array_to_image(array: Any) -> QtGui.QImage | None:
+    def _array_to_image_zero_copy(array: Any) -> tuple[QtGui.QImage | None, Any]:
+        """Build a QImage backed directly by a contiguous NumPy buffer (no extra memcpy)."""
         try:
             contiguous = np.ascontiguousarray(array)
             if contiguous.ndim == 2:
@@ -2982,7 +3038,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     else QtGui.QImage.Format_RGBA8888
                 )
             else:
-                return None
+                return None, None
             image = QtGui.QImage(
                 contiguous.data,
                 width,
@@ -2990,10 +3046,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 contiguous.strides[0],
                 image_format,
             )
-            return image.copy()
+            return image, contiguous
         except Exception:
             log.exception("Could not convert camera frame for Qt")
-            return None
+            return None, None
+
+    @staticmethod
+    def _array_to_image(array: Any) -> QtGui.QImage | None:
+        image, _backing = MainWindow._array_to_image_zero_copy(array)
+        return image.copy() if image is not None else None
 
     @classmethod
     def _array_to_pixmap(cls, array: Any) -> QtGui.QPixmap | None:

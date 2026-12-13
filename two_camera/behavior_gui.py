@@ -220,6 +220,11 @@ class BehavioralDashboard(QtWidgets.QWidget):
         self.raster.setLabel("bottom", "Time from ITI start", units="s")
         self.raster.setLabel("left", "Trial")
         self.raster.showGrid(x=True, y=False, alpha=0.15)
+        self.raster.enableAutoRange(x=False, y=False)
+        for axis_name in ("left", "bottom"):
+            self.raster.getPlotItem().getAxis(axis_name).setCacheMode(
+                QtWidgets.QGraphicsItem.DeviceCoordinateCache
+            )
         self.raster.setToolTip("Each row starts at that trial's ITI (0 s). Colored bars show state duration; "
                                "short vertical bars mark transitions/outcomes. Yellow dots are licks.")
         # Keep the legend out of the data area, including very small dock panels.
@@ -275,37 +280,157 @@ class BehavioralDashboard(QtWidgets.QWidget):
         layout.addWidget(self.tabs)
         self.setMinimumSize(200, 160)
         self._last_key = None
+        self._last_struct_key = None
+        self._last_elapsed_bucket = None
+        self._last_trials_ticks = None
+        self._last_raster_xrange = None
+        self._last_raster_yrange = None
+        self._active_bar_state = None
+        self._last_perf_key = None
+        self._full_rebuild_count = 0
+
+    def reset_cache(self):
+        self._last_key = None
+        self._last_struct_key = None
+        self._last_elapsed_bucket = None
+        self._last_trials_ticks = None
+        self._last_raster_xrange = None
+        self._last_raster_yrange = None
+        self._active_bar_state = None
         self._last_perf_key = None
 
     def _resize_dview(self):
         self.dview.setGeometry(self.performance.getViewBox().sceneBoundingRect())
         self.dview.linkedViewChanged(self.performance.getViewBox(), self.dview.XAxis)
 
+    def _update_raster_ranges(self, trials, max_x):
+        if trials:
+            y_lo = float(trials[0]) - 0.6
+            y_hi = float(trials[-1]) + 0.6
+        else:
+            y_lo, y_hi = 0.0, 1.0
+        y_range = (y_lo, y_hi)
+        if y_range != self._last_raster_yrange:
+            self.raster.setYRange(y_lo, y_hi, padding=0)
+            self._last_raster_yrange = y_range
+        x_hi = max(1.0, float(max_x) * 1.05)
+        # Quantize upward to 0.5 s buckets to avoid rescaling every tick.
+        x_hi_q = max(1.0, int(x_hi * 2.0 + 0.999999) / 2.0)
+        x_range = (-0.2, x_hi_q)
+        if x_range != self._last_raster_xrange:
+            self.raster.setXRange(x_range[0], x_range[1], padding=0)
+            self._last_raster_xrange = x_range
+
     def show_result(self, result):
+        if self._last_key is None:
+            self._last_struct_key = None
+            self._last_elapsed_bucket = None
+            self._active_bar_state = None
         states = result.get("states", [])
-        key = (result.get("current_trial"), result.get("completed_trials"), result.get("manual_rewards"),
-               tuple(states[-1].items()) if states else (), result.get("state"), tuple(result.get("counts", {}).items()),
-               round(result.get("elapsed_s", 0), 2))
+        bounds = result.get("trial_bounds", {})
+        cur_trial = result.get("current_trial")
+        cur_bound = bounds.get(cur_trial, bounds.get(str(cur_trial), {})) if cur_trial is not None else {}
+        struct_key = (
+            cur_trial,
+            result.get("completed_trials"),
+            result.get("manual_rewards"),
+            len(states),
+            tuple(states[-1].items()) if states else (),
+            result.get("state"),
+            tuple(result.get("counts", {}).items()),
+            cur_bound.get("end") is not None if isinstance(cur_bound, dict) else False,
+        )
+        elapsed_raw = result.get("elapsed_s")
+        elapsed_bucket = int(round(float(elapsed_raw) * 4.0)) if elapsed_raw is not None else None
+        key = (struct_key, elapsed_bucket)
         if key == self._last_key:
             return
         self._last_key = key
-        self.counts.setText(" | ".join(f"{k}: {v}" for k, v in result.get("counts", {}).items())
-                           + f" | Manual rewards: {result.get('manual_rewards', 0)}")
-        spans, points = raster_geometry(result)
-        trials = sorted({trial for events in points.values() for _, trial in events})
-        self.raster.getAxis("left").setTicks([[(trial, str(int(trial))) for trial in trials]])
-        for state, item in self.state_items.items():
-            selected = spans.get(state, [])
-            item.setOpts(x0=[s[0] for s in selected], x1=[s[1] for s in selected], y=[s[2] for s in selected])
-        for state, item in self.event_items.items():
-            selected = points.get(state, [])
-            item.setData([p[0] for p in selected], [p[1] for p in selected])
+
         perf = result.get("performance", [])
         self.tabs.setTabVisible(1, result.get("program") == "gonogo" or bool(perf))
         perf_key = (len(perf), perf[-1].get("trial") if perf else None)
         if perf_key != self._last_perf_key:
             self._last_perf_key = perf_key
             self.set_performance(perf)
+
+        # Fast-path: only elapsed_s advanced on an open active trial bar.
+        if (
+            struct_key == self._last_struct_key
+            and self._active_bar_state is not None
+            and elapsed_raw is not None
+        ):
+            state_name, trial_start, x0_list, x1_list, y_list, trials_list, prev_max_x = self._active_bar_state
+            new_end = float(elapsed_raw) - float(trial_start)
+            if new_end > x0_list[-1]:
+                new_x1 = list(x1_list)
+                new_x1[-1] = new_end
+                self.state_items[state_name].setOpts(x0=x0_list, x1=new_x1, y=y_list)
+                new_max = max(prev_max_x, new_end)
+                self._active_bar_state = (state_name, trial_start, x0_list, new_x1, y_list, trials_list, new_max)
+                self._update_raster_ranges(trials_list, new_max)
+            self._last_elapsed_bucket = elapsed_bucket
+            return
+
+        self._last_struct_key = struct_key
+        self._last_elapsed_bucket = elapsed_bucket
+        self._full_rebuild_count += 1
+        self.counts.setText(" | ".join(f"{k}: {v}" for k, v in result.get("counts", {}).items())
+                           + f" | Manual rewards: {result.get('manual_rewards', 0)}")
+        spans, points = raster_geometry(result)
+        trials = sorted({trial for events in points.values() for _, trial in events})
+        if trials != self._last_trials_ticks:
+            self._last_trials_ticks = list(trials)
+            self.raster.getAxis("left").setTicks([[(trial, str(int(trial))) for trial in trials]])
+        max_x = 0.0
+        for state, item in self.state_items.items():
+            selected = spans.get(state, [])
+            x0s = [s[0] for s in selected]
+            x1s = [s[1] for s in selected]
+            ys = [s[2] for s in selected]
+            item.setOpts(x0=x0s, x1=x1s, y=ys)
+            if x1s:
+                local_max = max(x1s)
+                if local_max > max_x:
+                    max_x = local_max
+        for state, item in self.event_items.items():
+            selected = points.get(state, [])
+            xs = [p[0] for p in selected]
+            ys = [p[1] for p in selected]
+            item.setData(xs, ys)
+            if xs:
+                local_max = max(xs)
+                if local_max > max_x:
+                    max_x = local_max
+        self._update_raster_ranges(trials, max_x)
+
+        # Cache metadata for fast active-bar growth without full raster rebuild.
+        self._active_bar_state = None
+        if trials and states and elapsed_raw is not None:
+            latest_trial = trials[-1]
+            latest_bound = bounds.get(latest_trial, bounds.get(str(latest_trial), {}))
+            if not isinstance(latest_bound, dict) or latest_bound.get("end") is None:
+                trial_events = [e for e in states if e.get("trial") == latest_trial]
+                trial_start = (
+                    latest_bound.get("start")
+                    if isinstance(latest_bound, dict) and latest_bound.get("start") is not None
+                    else next((e["t"] for e in trial_events if e.get("state") == "ITI"), None)
+                )
+                phases = [e for e in trial_events if e.get("state") not in ("Lick", "ManualReward")]
+                if trial_start is not None and phases:
+                    active_state = phases[-1].get("state")
+                    if active_state in self.state_items:
+                        selected = spans.get(active_state, [])
+                        if selected and selected[-1][2] == latest_trial:
+                            self._active_bar_state = (
+                                active_state,
+                                float(trial_start),
+                                [s[0] for s in selected],
+                                [s[1] for s in selected],
+                                [s[2] for s in selected],
+                                list(trials),
+                                max_x,
+                            )
 
     def set_performance(self, points):
         for item, key in ((self.hit, "hit_rate_pct"), (self.fa, "false_alarm_rate_pct"), (self.dprime, "d_prime")):

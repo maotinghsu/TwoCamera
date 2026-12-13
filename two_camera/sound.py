@@ -9,6 +9,7 @@ from typing import Any
 
 from .harp import MSG_WRITE, MSG_ERROR_FLAG, PayloadType, build_harp_message, HarpCameraController
 from .outputs import PulseOutput
+from .runtime_tuning import configure_serial_buffers
 
 SOUND_COLUMNS = ["sound_id", "start_host_elapsed_s", "stop_host_elapsed_s", "status"]
 
@@ -20,7 +21,7 @@ class SoundCard:
         self._reply_timeout = reply_timeout_s
         self._serial = None
         self._lock = threading.Lock()
-        self._buffer = b""
+        self._buffer = bytearray()
         self._last_write = 0.0
         self._file = None
         self._writer = None
@@ -97,6 +98,7 @@ class SoundCard:
                 import serial
                 factory = serial.Serial
             self._serial = factory(self.port, baudrate=1_000_000, timeout=0.01, write_timeout=2.0)
+            configure_serial_buffers(self._serial, rx_size=16_384, tx_size=4_096)
             self.stop()
         except Exception:
             self.close()
@@ -117,23 +119,25 @@ class SoundCard:
             sent = self._last_write = time.perf_counter()
             deadline = sent + self._reply_timeout
             while time.perf_counter() < deadline:
-                self._buffer += self._serial.read(max(1, int(self._serial.in_waiting)))
+                chunk = self._serial.read(max(1, int(self._serial.in_waiting)))
+                if chunk:
+                    self._buffer.extend(chunk)
                 while len(self._buffer) >= 2:
                     length = self._buffer[1] + 2
                     if self._buffer[0] not in (1, 2, 3, 9, 10) or not 6 <= length <= 128:
-                        self._buffer = self._buffer[1:]
+                        del self._buffer[:1]
                         continue
                     if len(self._buffer) < length:
                         recovered = HarpCameraController._find_complete_frame_start(self._buffer)
                         if recovered is not None:
-                            self._buffer = self._buffer[recovered:]
+                            del self._buffer[:recovered]
                             continue
                         break
-                    reply = self._buffer[:length]
+                    reply = bytes(self._buffer[:length])
                     if sum(reply[:-1]) & 0xFF != reply[-1]:
-                        self._buffer = self._buffer[1:]
+                        del self._buffer[:1]
                         continue
-                    self._buffer = self._buffer[length:]
+                    del self._buffer[:length]
                     offset = 11 if reply[4] & 0x10 else 5
                     if (reply[0] & ~MSG_ERROR_FLAG) != MSG_WRITE or reply[2] != address:
                         continue
@@ -142,7 +146,8 @@ class SoundCard:
                     if reply[0] & MSG_ERROR_FLAG:
                         raise IOError(f"Sound Card rejected register {address}")
                     return sent
-                time.sleep(0.001)
+                if not chunk:
+                    time.sleep(0.001)
         raise IOError(f"Sound Card did not acknowledge register {address}")
 
     def stop(self) -> float:

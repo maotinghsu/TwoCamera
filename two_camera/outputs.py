@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from .runtime_tuning import is_high_res_timer_active
 from .settings import (
     B2_DO0,
     B2_DO1,
@@ -30,6 +31,10 @@ PULSE_COLUMNS = [
     "pulse_type", "rising_host_elapsed_s",
     "falling_host_elapsed_s", "actual_width_ms",
 ]
+
+
+class PulseCancelledBeforeSend(Exception):
+    """Raised when a rising edge is cancelled before any byte is written."""
 
 
 class PulseOutput:
@@ -84,6 +89,7 @@ class PulseOutput:
         self._counts = {"single": 0} if not self.marker_mode else {
             "start": 0, "periodic": 0, "stop": 0,
         }
+        self._started_pulses = 0
         self._width_count = 0
         self._width_total = 0.0
         self._width_min: float | None = None
@@ -107,6 +113,7 @@ class PulseOutput:
                 "marker_mode": self.marker_mode,
                 "pulse_counts": dict(self._counts),
                 "pulse_total": sum(self._counts.values()),
+                "started_pulses": self._started_pulses,
                 "state": self._state,
                 "single_status": self._state if self.channel == 2 else None,
                 "error": self._error,
@@ -216,15 +223,11 @@ class PulseOutput:
                     sent_stop = self._write_pwm_state(False)
                     stop_perf = time.perf_counter() if sent_stop is None else sent_stop
                     if self._pwm_start_perf is not None and self.pwm_frequency_hz:
-                        period_s = 1.0 / float(self.pwm_frequency_hz)
-                        index = 1
-                        while True:
-                            rise = self._pwm_start_perf + index * period_s
-                            if rise >= stop_perf - 1e-6:
-                                break
-                            fall = min(rise + self.width_s, stop_perf)
-                            self._log_pulse("periodic", rise, fall)
-                            index += 1
+                        self._log_pwm_periodic_cycles(
+                            self._pwm_start_perf,
+                            stop_perf,
+                            period_s=1.0 / float(self.pwm_frequency_hz),
+                        )
                 except Exception as exc:
                     self._record_error(exc)
                 finally:
@@ -335,6 +338,8 @@ class PulseOutput:
             try:
                 sent = self._write_level(self.channel, True)
                 rising = time.perf_counter() if sent is None else sent
+                with self._lock:
+                    self._started_pulses += 1
                 if not self.marker_mode:
                     self._state = "high"
                 nominal_end = rising + self.width_s
@@ -349,6 +354,8 @@ class PulseOutput:
                     completed = uninterrupted and (
                         end_perf is None or nominal_end <= end_perf
                     )
+            except PulseCancelledBeforeSend:
+                return False
             except Exception as exc:
                 failure = exc
                 try:
@@ -387,6 +394,64 @@ class PulseOutput:
             self._width_max = width_ms if self._width_max is None else max(self._width_max, width_ms)
         log.info("%s %s pulse %d at %.6f s (%.3f ms)",
                  self.label, pulse_type, index, rising - self._t0, width_ms)
+
+    def _log_pwm_periodic_cycles(
+        self,
+        start_perf: float,
+        stop_perf: float,
+        *,
+        period_s: float,
+    ) -> None:
+        """Batch-write reconstructed hardware PWM cycles with one flush and one log entry."""
+        if self._writer is None or self._file is None:
+            raise RuntimeError(f"{self.label} pulse log is not open")
+        rows: list[list[str]] = []
+        width_total = 0.0
+        width_min: float | None = None
+        width_max: float | None = None
+        last_edges: tuple[float, float] | None = None
+        index = 1
+        while True:
+            rise = start_perf + index * period_s
+            if rise >= stop_perf - 1e-6:
+                break
+            fall = min(rise + self.width_s, stop_perf)
+            width_ms = (fall - rise) * 1000.0
+            rows.append([
+                "periodic",
+                f"{rise - self._t0:.6f}",
+                f"{fall - self._t0:.6f}",
+                f"{width_ms:.3f}",
+            ])
+            width_total += width_ms
+            width_min = width_ms if width_min is None else min(width_min, width_ms)
+            width_max = width_ms if width_max is None else max(width_max, width_ms)
+            last_edges = (rise, fall)
+            index += 1
+        if not rows:
+            return
+        self._writer.writerows(rows)
+        self._file.flush()
+        self._last_edges = last_edges
+        count = len(rows)
+        with self._lock:
+            self._counts["periodic"] += count
+            self._width_count += count
+            self._width_total += width_total
+            if width_min is not None:
+                self._width_min = (
+                    width_min if self._width_min is None else min(self._width_min, width_min)
+                )
+            if width_max is not None:
+                self._width_max = (
+                    width_max if self._width_max is None else max(self._width_max, width_max)
+                )
+        log.info(
+            "%s hardware PWM logged %d periodic pulse(s) through %.6f s",
+            self.label,
+            count,
+            stop_perf - self._t0,
+        )
 
     def _record_error(self, exc: Exception) -> None:
         with self._lock:
@@ -498,6 +563,8 @@ class PulseTrainOutput(PulseOutput):
             try:
                 sent = self._write_level(self.channel, True)
                 rising = time.perf_counter() if sent is None else sent
+                with self._lock:
+                    self._started_pulses += 1
                 self._state = "high"
                 nominal_end = rising + self.width_s
                 target = min(nominal_end, end_perf) if end_perf is not None else nominal_end
@@ -511,6 +578,8 @@ class PulseTrainOutput(PulseOutput):
                     sent = self._write_level(self.channel, False)
                     falling = time.perf_counter() if sent is None else sent
                     completed = False
+            except PulseCancelledBeforeSend:
+                return False
             except Exception as exc:
                 failure = exc
                 try:
@@ -538,7 +607,8 @@ class PulseTrainOutput(PulseOutput):
         for index in range(1, self.profile.pulse_count + 1):
             self._pulse_index = index
             if self.hardware_pulse:
-                waited = self.wait_until(due, self._stop, spin_margin_s=0.015)
+                margin = 0.003 if is_high_res_timer_active() else 0.015
+                waited = self.wait_until(due, self._stop, spin_margin_s=margin)
             else:
                 waited = self.wait_until(due, self._stop)
             if not waited:
@@ -640,7 +710,8 @@ class PwmBurstOutput(PulseOutput):
         self._trial_index = trial_index
         self._pulse_index = 0
         self._state = "running"
-        if not self.wait_until(scheduled_start, self._stop, spin_margin_s=0.015):
+        margin = 0.003 if is_high_res_timer_active() else 0.015
+        if not self.wait_until(scheduled_start, self._stop, spin_margin_s=margin):
             self._state = "cancelled"
             return {"completed": False, "edges": None}
         rising: float | None = None
@@ -654,6 +725,8 @@ class PwmBurstOutput(PulseOutput):
             try:
                 sent = self._write_level(True)
                 rising = time.perf_counter() if sent is None else sent
+                with self._lock:
+                    self._started_pulses += 1
                 self._state = "high"
                 burst_end = rising + self.profile.burst_ms / 1000.0
                 uninterrupted = self.wait_until(burst_end, self._stop)

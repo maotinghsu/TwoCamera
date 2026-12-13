@@ -13,6 +13,7 @@ from .gonogo_engine import TrialPhases as GoNoGoPhases
 from .auditory_engine import TrialPhases as AuditoryPhases
 from .performance import RollingPerformance, PERFORMANCE_CSV_HEADER, performance_csv_filename, normalize_performance_png_filename
 from ..behavior_settings import parse_sound_spec
+from ..runtime_tuning import collect_gc_iti
 from ..trials import TRIAL_COLUMNS
 
 
@@ -28,6 +29,8 @@ class PiezoDetector:
         self.received_perf = 0.0
         self.last_accepted = -float("inf")
         self.debounce_s = debounce_ms / 1000
+        self._waiters = 0
+        self._wait_threshold = float("inf")
 
     def sample(self, elapsed, voltage):
         with self.condition:
@@ -37,24 +40,35 @@ class PiezoDetector:
             deflection = voltage - self.baseline
             if abs(deflection) > abs(self.peak):
                 self.peak, self.peak_time = deflection, elapsed
-            self.condition.notify_all()
+            if self._waiters > 0 and abs(self.peak) > self._wait_threshold:
+                self.condition.notify_all()
 
     def wait(self, threshold, timeout, check):
+        abs_thresh = abs(threshold)
         with self.condition:
             self.baseline, self.peak = self.value, 0.0
+            self._waiters += 1
+            prev_thresh = self._wait_threshold
+            self._wait_threshold = min(prev_thresh, abs_thresh)
         deadline = time.perf_counter() + timeout
-        while time.perf_counter() < deadline:
+        try:
+            while time.perf_counter() < deadline:
+                check()
+                with self.condition:
+                    if abs(self.peak) > abs_thresh:
+                        stamp = self.peak_time
+                        self.peak = 0.0  # discard ringing even if inside debounce
+                        if stamp - self.last_accepted >= self.debounce_s:
+                            self.last_accepted = stamp
+                            return stamp
+                    self.condition.wait(min(0.02, max(0.0, deadline - time.perf_counter())))
             check()
+            return None
+        finally:
             with self.condition:
-                if abs(self.peak) > abs(threshold):
-                    stamp = self.peak_time
-                    self.peak = 0.0  # discard ringing even if inside debounce
-                    if stamp - self.last_accepted >= self.debounce_s:
-                        self.last_accepted = stamp
-                        return stamp
-                self.condition.wait(min(0.02, max(0.0, deadline - time.perf_counter())))
-        check()
-        return None
+                self._waiters = max(0, self._waiters - 1)
+                if self._waiters == 0:
+                    self._wait_threshold = float("inf")
 
 
 class BehavioralLog:
@@ -202,8 +216,12 @@ class BehavioralRunner:
             self._stats.update(values)
 
     def _health_error(self):
-        diag = self.harp.diagnostics
-        error = diag.get("reader_error") or diag.get("piezo", {}).get("error") or self.sound.diagnostics.get("error")
+        health_fn = getattr(self.harp, "health_error", None)
+        if callable(health_fn):
+            error = health_fn() or self.sound.diagnostics.get("error")
+        else:
+            diag = self.harp.diagnostics
+            error = diag.get("reader_error") or diag.get("piezo", {}).get("error") or self.sound.diagnostics.get("error")
         if error:
             return str(error)
         now = time.perf_counter()
@@ -326,6 +344,8 @@ class BehavioralRunner:
                 elif trial >= len(self.sounds):
                     break
                 trial += 1
+                if trial > 1:
+                    collect_gc_iti(0)
                 self._update(current_trial=trial)
                 trial_start = time.perf_counter()
                 rec = (self.engine._run_one_trial(trial) if self.settings.program == "gonogo"
