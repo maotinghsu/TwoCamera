@@ -14,14 +14,14 @@ class TrialPhases:
         return time.perf_counter() - self._t0
 
     # ---- event + logging helpers -----------------------------------------
-    def _state(self, trial: int, label: str, t: float) -> None:
-        """Log a state transition to the session CSV and emit a STATE event."""
-        # Harp board clock for this transition (latest collected board timestamp,
-        # like Bonsai's WithLatestTimestamp); None on backends without a board.
-        harp_t = None
+    def _latest_harp_elapsed(self) -> Optional[float]:
         getter = getattr(self.hw, "latest_harp_elapsed", None)
-        if callable(getter):
-            harp_t = getter()
+        return getter() if callable(getter) else None
+
+    def _state(self, trial: int, label: str, t: float, *, harp_t: Optional[float] = None) -> None:
+        """Log a state transition to the session CSV and emit a STATE event."""
+        if harp_t is None:
+            harp_t = self._latest_harp_elapsed()
         self.session.log_state(trial, label, t, harp_elapsed_s=harp_t)
         self.bus.emit_type(EventType.STATE, trial=trial, state=label, t=t)
 
@@ -39,9 +39,10 @@ class TrialPhases:
         """Equivalent to the ``StimulusPresentation`` GroupWorkflow."""
         self.hw.check()
         t = self._elapsed()
-        self._state(trial, label, t)        # "Go" / "NoGo"
+        harp_t = self._latest_harp_elapsed()
+        self._state(trial, label, t, harp_t=harp_t)        # "Go" / "NoGo"
         self.hw.play_sound(sound_index)
-        self.session.log_sound(sound_index, t)
+        self.session.log_sound(sound_index, t, harp_elapsed_s=harp_t)
         self.bus.emit_type(EventType.STIMULUS, trial=trial,
                            sound_index=sound_index, label=label, t=t)
         return t
@@ -54,15 +55,17 @@ class TrialPhases:
         """
         self.hw.check()
         t = self._elapsed()
+        harp_t = self._latest_harp_elapsed()
         self.hw.play_sound(self.p.alignment_tone_index)
-        self.session.log_sound(self.p.alignment_tone_index, t)
+        self.session.log_sound(self.p.alignment_tone_index, t, harp_elapsed_s=harp_t)
 
     def _play_punishment_tone(self, trial: int) -> None:
         """Play and log the configured punishment sound for a FalseAlarm."""
         self.hw.check()
         t = self._elapsed()
+        harp_t = self._latest_harp_elapsed()
         self.hw.play_sound(self.p.punishment_sound_index)
-        self.session.log_sound(self.p.punishment_sound_index, t)
+        self.session.log_sound(self.p.punishment_sound_index, t, harp_elapsed_s=harp_t)
 
     # ---- one full trial --------------------------------------------------
     def _run_one_trial(self, trial: int) -> TrialRecord:
@@ -125,6 +128,7 @@ class TrialPhases:
             iti_duration=actual_iti_duration,
             penalty_duration=accumulated_penalty,
             timestamp=self._elapsed(),
+            harp_elapsed_s=self._latest_harp_elapsed(),
         )
 
         self.hw.check()

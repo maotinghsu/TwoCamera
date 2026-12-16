@@ -36,7 +36,7 @@ class BehavioralSettings:
     iti_upper_threshold: float = 0.1
     lick_debounce_ms: float = 75.0
     reward_pulse_period_ms: int = 10
-    reward_sync_pulse_enabled: bool = True
+    reward_sync_pulse_enabled: bool = False
     reward_sync_do: int = 3
     sound_attenuation_db: float = 0.0
     sound_idle_mute: bool = False
@@ -52,6 +52,7 @@ class BehavioralSettings:
         values = {k: v for k, v in raw.items() if k in fields}
         if values.get("reward_sync_do") == 2:
             values["reward_sync_do"] = 3
+        values["reward_sync_pulse_enabled"] = False
         return cls(**values)
 
     def validate(self) -> list[str]:

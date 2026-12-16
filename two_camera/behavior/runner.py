@@ -14,7 +14,7 @@ from .auditory_engine import TrialPhases as AuditoryPhases
 from .performance import RollingPerformance, PERFORMANCE_CSV_HEADER, performance_csv_filename, normalize_performance_png_filename
 from ..behavior_settings import parse_sound_spec
 from ..runtime_tuning import collect_gc_iti
-from ..trials import TRIAL_COLUMNS
+from ..trials import TRIAL_COLUMNS, _format_harp_time
 
 
 class PiezoDetector:
@@ -84,11 +84,11 @@ class BehavioralLog:
         try:
             self.states = self.open("GoTone_StateTransitions.csv" if self.gonogo else "StateTransitions.csv",
                                     ["trial", "state_id", "elapsed_time_s", "harp_elapsed_s"])
-            self.sounds = self.open("sounds.csv", ["sound_index", "elapsed_time_s"])
+            self.sounds = self.open("sounds.csv", ["sound_index", "elapsed_time_s", "harp_elapsed_s"])
             self.trials = self.open("Trials.csv", TRIAL_COLUMNS)
             if self.gonogo:
                 self.responses = self.open("ResponseStat.csv", ["trial", "trial_type", "is_catch", "response",
-                    "reaction_time_s", "iti_s", "penalty_s", "timestamp_s"])
+                    "reaction_time_s", "iti_s", "penalty_s", "timestamp_s", "harp_elapsed_s"])
                 self.performance_writer = self.open(performance_csv_filename(self.profile.performance_plot_filename), PERFORMANCE_CSV_HEADER)
             values = {**dataclasses.asdict(self.profile), "stream_mode": True,
                       "behavior_port": session.settings.behavior_port,
@@ -119,13 +119,16 @@ class BehavioralLog:
         self.write(self.states, [trial, state, f"{elapsed:.6f}",
                                "" if harp_elapsed_s is None else f"{harp_elapsed_s:.6f}"])
 
-    def log_sound(self, index, elapsed):
-        self.write(self.sounds, [index, f"{elapsed:.6f}"])
+    def log_sound(self, index, elapsed, harp_elapsed_s=None):
+        self.write(self.sounds, [index, f"{elapsed:.6f}",
+                                 "" if harp_elapsed_s is None else f"{harp_elapsed_s:.6f}"])
 
     def response(self, rec):
+        harp_t = getattr(rec, "harp_elapsed_s", None)
         self.write(self.responses, [rec.trial_index, rec.trial_type.value, int(rec.is_catch), rec.response.value,
             "" if rec.reaction_time_s is None else f"{rec.reaction_time_s:.4f}",
-            f"{rec.iti_duration:.3f}", f"{rec.penalty_duration:.3f}", f"{rec.timestamp:.4f}"])
+            f"{rec.iti_duration:.3f}", f"{rec.penalty_duration:.3f}", f"{rec.timestamp:.4f}",
+            "" if harp_t is None else f"{harp_t:.6f}"])
         point = self.performance.add_response(trial=rec.trial_index, trial_type=rec.trial_type.value,
             outcome=rec.response.value, is_catch=rec.is_catch)
         if point is not None:
@@ -356,8 +359,11 @@ class BehavioralRunner:
                     outcome = rec.response.value
                 else:
                     outcome = f"Sound {rec.sound_id}"
+                trial_end = time.perf_counter()
                 self.log.write(self.log.trials, [f"{trial_start - self._t0:.6f}",
-                    f"{time.perf_counter() - self._t0:.6f}", f"{rec.iti_duration:.6f}", "completed"])
+                    f"{trial_end - self._t0:.6f}", f"{rec.iti_duration:.6f}", "completed",
+                    _format_harp_time(self.harp, trial_start),
+                    _format_harp_time(self.harp, trial_end)])
                 trial_start = None
                 with self._lock:
                     self._trial_bounds[trial]["end"] = time.perf_counter() - self._t0
@@ -378,8 +384,11 @@ class BehavioralRunner:
         except Exception as exc:
             if trial_start is not None:
                 try:
+                    trial_end = time.perf_counter()
                     self.log.write(self.log.trials, [f"{trial_start - self._t0:.6f}",
-                        f"{time.perf_counter() - self._t0:.6f}", "", "error" if self._failed or not isinstance(exc, InterruptedError) else "aborted"])
+                        f"{trial_end - self._t0:.6f}", "", "error" if self._failed or not isinstance(exc, InterruptedError) else "aborted",
+                        _format_harp_time(self.harp, trial_start),
+                        _format_harp_time(self.harp, trial_end)])
                 except Exception as log_exc:
                     exc = log_exc
                 with self._lock:

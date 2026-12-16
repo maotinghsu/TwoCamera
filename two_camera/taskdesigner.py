@@ -60,9 +60,9 @@ ALL_TASK_OUTPUT_CHANNELS = TASK_OUTPUT_CHANNELS + SECONDARY_TASK_OUTPUT_CHANNELS
 REWARD_OUTPUT_CHANNELS = ("P0", "DO2")
 ALL_REWARD_OUTPUT_CHANNELS = ("P0", "DO2", "B2:P0", "B2:DO2")
 OPTICAL_OUTPUT_CHANNELS = ("P2 DO", "P2 DIO", "LED0", "LED1")
-TRAIN_OUTPUT_CHANNELS = OPTICAL_OUTPUT_CHANNELS + ("DO0", "DO1", "DO2", "DO3")
+TRAIN_OUTPUT_CHANNELS = OPTICAL_OUTPUT_CHANNELS + ("DO0", "DO1", "DO2")
 ALL_OPTICAL_OUTPUT_CHANNELS = TRAIN_OUTPUT_CHANNELS + tuple(
-    f"B2:{ch}" for ch in TRAIN_OUTPUT_CHANNELS
+    f"B2:{ch}" for ch in (*TRAIN_OUTPUT_CHANNELS, "DO3")
 )
 LED_OUTPUT_CHANNELS = ("LED0", "LED1")
 ALL_LED_OUTPUT_CHANNELS = ("LED0", "LED1", "B2:LED0", "B2:LED1")
@@ -378,10 +378,7 @@ DO3_MODE_MIRROR_REWARD = "mirror_reward"
 DO3_MODE_MIRROR_SOUND = "mirror_sound"
 DO3_MODE_STEP_ONLY = "step_only"
 DO3_TASK_MODES = {
-    DO3_MODE_MARKERS: "Periodic recording markers (DO3)",
-    DO3_MODE_MIRROR_REWARD: "Mirror Reward pulses on DO3",
-    DO3_MODE_MIRROR_SOUND: "Mirror Sound playback on DO3",
-    DO3_MODE_STEP_ONLY: "Explicit DO3 steps only",
+    DO3_MODE_MARKERS: "Periodic alignment markers (DO3)",
 }
 TRIAL_ORDERS = ("Fixed", "Shuffled blocks", "Weighted random")
 TRIAL_ROLES = ("custom", "go", "nogo", "catch")
@@ -464,6 +461,7 @@ DEFAULT_CSV_FILENAMES: dict[str, str] = {
     "B2:LED0": "B2_LED0Pulses.csv",
     "B2:LED1": "B2_LED1Pulses.csv",
     "B2:ADC0": "B2_PiezoTrace.csv",
+    "B2:P2DI": "B2_P2DI_Events.csv",
     "Sound Card": "SoundPlayback.csv",
     "cam0_pulses": "CameraPulses_cam0.csv",
     "cam1_pulses": "CameraPulses_cam1.csv",
@@ -576,7 +574,9 @@ def allowed_channels_for_kind(
         base = ALL_OPTICAL_OUTPUT_CHANNELS
     else:
         base = ALL_TASK_OUTPUT_CHANNELS
-    return tuple(ch for ch in base if ch in ports and ch not in triggers)
+    return tuple(
+        ch for ch in base if ch in ports and ch not in triggers and ch != "DO3"
+    )
 
 
 OVERRIDE_PARAMETERS = (
@@ -1028,22 +1028,15 @@ class CustomTaskDefinition:
 
     @property
     def uses_independent_do3_markers(self) -> bool:
-        return (
-            self.do3_enabled
-            and self.do3_mode == DO3_MODE_MARKERS
-            and 3 not in self.used_channels
-        )
+        return bool(self.do3_enabled)
 
     @property
     def uses_direct_do3(self) -> bool:
-        return (3 in self.used_channels) or (
-            self.do3_enabled
-            and self.do3_mode in (DO3_MODE_MIRROR_REWARD, DO3_MODE_MIRROR_SOUND)
-        )
+        return False
 
     @property
     def task_do3_enabled(self) -> bool:
-        return self.uses_independent_do3_markers or self.uses_direct_do3
+        return self.uses_independent_do3_markers
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1134,7 +1127,7 @@ class CustomTaskDefinition:
             post_trial_s=float(raw.get("post_trial_s", 5.0)),
             trial_order=str(raw.get("trial_order", "Fixed")),
             do3_enabled=bool(raw.get("do3_enabled", True)),
-            do3_mode=str(raw.get("do3_mode", DO3_MODE_MARKERS)),
+            do3_mode=DO3_MODE_MARKERS,
             do3_pulse_width_ms=int(raw.get("do3_pulse_width_ms", 100)),
             do3_interval_s=float(raw.get("do3_interval_s", 1.0)),
             do3_hardware_pwm=bool(raw.get("do3_hardware_pwm", True)),
@@ -1287,7 +1280,11 @@ class CustomTaskDefinition:
                                 f"{step.name}: {step.output} pulse must be between {int(cap.min_pulse_ms)} and {upper:,} ms."
                             )
             elif step.kind == "TTL pulse":
-                if step.output not in ALL_TASK_OUTPUT_CHANNELS:
+                if step.output == "DO3":
+                    errors.append(
+                        f"{step.name}: B1 DO3 is reserved for alignment pulses; choose another output such as DO2, P2 DO, or B2:DO3."
+                    )
+                elif step.output not in ALL_TASK_OUTPUT_CHANNELS:
                     errors.append(
                         f"{step.name}: output must be a supported Harp output channel."
                     )
@@ -1330,7 +1327,11 @@ class CustomTaskDefinition:
                 if not _is_finite(step.delay_ms) or not 0 <= float(step.delay_ms) <= 3_600_000:
                     errors.append(f"{step.name}: onset delay must be 0–3,600,000 ms.")
             elif step.kind == "Optical train":
-                if step.output not in ALL_OPTICAL_OUTPUT_CHANNELS:
+                if step.output == "DO3":
+                    errors.append(
+                        f"{step.name}: B1 DO3 is reserved for alignment pulses; choose another output such as P2 DO, DO2, or B2:DO3."
+                    )
+                elif step.output not in ALL_OPTICAL_OUTPUT_CHANNELS:
                     errors.append(
                         f"{step.name}: optical train output must be P2 DO, P2 DIO, LED0, LED1, or DO0–DO3 (B1 or B2)."
                     )
@@ -1414,10 +1415,6 @@ class CustomTaskDefinition:
             or not 0 <= self.sound_attenuation_db <= 130
         ):
             errors.append("Sound attenuation must be 0–130 dB.")
-        if 3 in self.used_channels and self.do3_enabled and self.do3_mode != DO3_MODE_STEP_ONLY:
-            errors.append(
-                "Set DO3 mode to 'Explicit DO3 steps only' or disable automatic DO3 when a step drives DO3 directly."
-            )
         if self.uses_independent_do3_markers:
             if (
                 isinstance(self.do3_pulse_width_ms, bool)
@@ -1737,11 +1734,6 @@ def template_from_program(
                     },
                 ),
             )
-        do3_mode = (
-            DO3_MODE_MIRROR_SOUND
-            if settings.sound_do3_mode == "sound"
-            else DO3_MODE_MARKERS
-        )
         return CustomTaskDefinition(
             id="tpl_sound_infusion",
             name="Acute infusion + Sound (custom)",
@@ -1750,7 +1742,7 @@ def template_from_program(
             post_trial_s=float(profile.post_trial_s),
             trial_order=trial_order,
             do3_enabled=settings.do3_enabled,
-            do3_mode=do3_mode,
+            do3_mode=DO3_MODE_MARKERS,
             do3_pulse_width_ms=settings.do3_pulse_width_ms,
             do3_interval_s=settings.do3_interval_s,
             steps=tuple(steps),
@@ -1771,8 +1763,10 @@ def template_from_program(
             trials=profile.total_trials,
             initial_delay_s=float(profile.initial_delay_s),
             post_trial_s=float(profile.post_trial_s),
-            do3_enabled=True,
-            do3_mode=DO3_MODE_MIRROR_REWARD,
+            do3_enabled=settings.do3_enabled,
+            do3_mode=DO3_MODE_MARKERS,
+            do3_pulse_width_ms=settings.do3_pulse_width_ms,
+            do3_interval_s=settings.do3_interval_s,
             steps=(
                 TaskStep(
                     id="delivery",
@@ -1959,8 +1953,8 @@ def template_from_program(
             initial_delay_s=0.0,
             post_trial_s=float(profile.post_session_capture_s),
             trial_order="Weighted random",
-            do3_enabled=profile.reward_sync_pulse_enabled,
-            do3_mode=DO3_MODE_MIRROR_REWARD if profile.reward_sync_pulse_enabled else DO3_MODE_STEP_ONLY,
+            do3_enabled=True,
+            do3_mode=DO3_MODE_MARKERS,
             lick_threshold_v=float(profile.lick_threshold),
             lick_debounce_ms=float(profile.lick_debounce_ms),
             sound_attenuation_db=float(profile.sound_attenuation_db),
@@ -1991,8 +1985,8 @@ def template_from_program(
             initial_delay_s=0.0,
             post_trial_s=float(profile.post_session_capture_s),
             trial_order="Shuffled blocks",
-            do3_enabled=profile.reward_sync_pulse_enabled,
-            do3_mode=DO3_MODE_MIRROR_SOUND if profile.reward_sync_pulse_enabled else DO3_MODE_MARKERS,
+            do3_enabled=True,
+            do3_mode=DO3_MODE_MARKERS,
             lick_threshold_v=float(profile.lick_threshold),
             lick_debounce_ms=float(profile.lick_debounce_ms),
             sound_attenuation_db=float(profile.sound_attenuation_db),
@@ -2408,14 +2402,7 @@ def describe_task_port_mapping(
         elif base_port == "P0":
             used = output_steps.get(full_port, [])
             if used:
-                mirror = (
-                    " + DO3 mirror"
-                    if board_id == BOARD_PRIMARY
-                    and task.do3_enabled
-                    and task.do3_mode == DO3_MODE_MIRROR_REWARD
-                    else ""
-                )
-                task_usage = f"Steps: {', '.join(dict.fromkeys(used))}{mirror}"
+                task_usage = f"Steps: {', '.join(dict.fromkeys(used))}"
                 status = "Active"
             elif board_id == BOARD_PRIMARY:
                 task_usage = "Manual reward button only"
@@ -2461,22 +2448,19 @@ def describe_task_port_mapping(
                 status = "Standby"
         elif base_port == "DO3":
             direct = output_steps.get(full_port, [])
-            if direct:
+            if board_id == BOARD_PRIMARY:
+                if task.do3_enabled or task.uses_secondary_board:
+                    task_usage = (
+                        f"Alignment pulses ({task.do3_pulse_width_ms} ms every {task.do3_interval_s:g} s)"
+                    )
+                    status = "Active"
+                else:
+                    task_usage = "Disabled (alignment pulses off)"
+            elif direct:
                 task_usage = f"Direct steps: {', '.join(dict.fromkeys(direct))}"
                 status = "Active"
-            elif board_id == BOARD_PRIMARY and task.do3_enabled and task.do3_mode == DO3_MODE_MARKERS:
-                task_usage = (
-                    f"Periodic markers ({task.do3_pulse_width_ms} ms every {task.do3_interval_s:g} s)"
-                )
-                status = "Active"
-            elif board_id == BOARD_PRIMARY and task.do3_enabled and task.do3_mode == DO3_MODE_MIRROR_REWARD:
-                task_usage = "Mirrors P0 / DO2 reward edges"
-                status = "Active"
-            elif board_id == BOARD_PRIMARY and task.do3_enabled and task.do3_mode == DO3_MODE_MIRROR_SOUND:
-                task_usage = "Mirrors Sound Card Play edges"
-                status = "Active"
             else:
-                task_usage = "Disabled / step-only"
+                task_usage = "Unused"
         elif base_port == "ADC0":
             req_here = (
                 task.requires_secondary_piezo
@@ -2663,11 +2647,10 @@ def scaffold_task_from_registered_ports(
         steps.extend(output_steps)
 
     steps.append(TaskStep(id="end_trial", name="Trial end marker", kind="Marker"))
-    has_do3 = "DO3" in ports
     return dataclasses.replace(
         task,
-        do3_enabled=has_do3,
-        do3_mode=DO3_MODE_MARKERS if has_do3 else DO3_MODE_STEP_ONLY,
+        do3_enabled=True,
+        do3_mode=DO3_MODE_MARKERS,
         steps=tuple(steps),
         trial_types=(),
     )
@@ -2831,11 +2814,7 @@ class CustomTaskRunner:
     ) -> None:
         t = (time.perf_counter() - self._t0) if elapsed is None else elapsed
         if harp_elapsed_s is None:
-            harp_elapsed_s = (
-                self.detector.latest
-                if self.detector.latest is not None
-                else self.secondary_detector.latest
-            )
+            harp_elapsed_s = self.detector.latest
         self._write_csv(
             self._states_writer,
             [
@@ -2861,11 +2840,7 @@ class CustomTaskRunner:
         value: Any = "",
     ) -> None:
         t = time.perf_counter() - self._t0
-        harp_elapsed = (
-            self.detector.latest
-            if self.detector.latest is not None
-            else self.secondary_detector.latest
-        )
+        harp_elapsed = self.detector.latest
         self._write_csv(
             self._events_writer,
             [
@@ -3005,27 +2980,20 @@ class CustomTaskRunner:
         target_harp = self._harp_for_board(board_id)
         if is_led_port(output_name):
             target_harp.set_led_voltage(str(channel), float(voltage_v))
-        mirror_do3 = bool(
-            is_reward
-            and board_id == BOARD_PRIMARY
-            and self.task.do3_enabled
-            and self.task.do3_mode == DO3_MODE_MIRROR_REWARD
-            and channel in (0, 2)
-        )
         if board_id == BOARD_PRIMARY and channel == 0:
             while not self._reward_lock.acquire(timeout=0.02):
                 self.check()
             try:
                 self.check()
                 result = target_harp.custom_pulse(
-                    channel, duration_s, mirror_do3=mirror_do3
+                    channel, duration_s, mirror_do3=False
                 )
             finally:
                 self._reward_lock.release()
         else:
             self.check()
             result = target_harp.custom_pulse(
-                channel, duration_s, mirror_do3=mirror_do3
+                channel, duration_s, mirror_do3=False
             )
         if not result.get("completed", False):
             raise InterruptedError(f"{output_name} pulse cancelled")
@@ -3284,18 +3252,14 @@ class CustomTaskRunner:
                             f"slot_{slot}",
                             round(duration_ms, 3),
                         )
-                        mirror_do3 = bool(
-                            self.task.do3_enabled
-                            and self.task.do3_mode == DO3_MODE_MIRROR_SOUND
-                        )
                         result = play_sound_with_optional_do3(
                             self.sound,
                             self.harp,
                             sound_id=slot,
                             duration_s=duration_ms / 1000.0,
                             cancel=self._cancel,
-                            mirror_do3=mirror_do3,
-                            record_do3=True,
+                            mirror_do3=False,
+                            record_do3=False,
                         )
                         if not result.get("completed", False):
                             raise InterruptedError("Sound playback cancelled")
@@ -3481,6 +3445,8 @@ class CustomTaskRunner:
                     index += 1
 
                 trial_end = time.perf_counter()
+                from .trials import _format_harp_time
+
                 self._write_csv(
                     self._trials_writer,
                     [
@@ -3488,6 +3454,8 @@ class CustomTaskRunner:
                         f"{trial_end - self._t0:.6f}",
                         f"{preceding_iti:.6f}",
                         "completed",
+                        _format_harp_time(self.harp, trial_start),
+                        _format_harp_time(self.harp, trial_end),
                     ],
                 )
                 self._log_event(
@@ -3533,13 +3501,18 @@ class CustomTaskRunner:
                         if self._failed or not isinstance(exc, InterruptedError)
                         else "aborted"
                     )
+                    trial_end = time.perf_counter()
+                    from .trials import _format_harp_time
+
                     self._write_csv(
                         self._trials_writer,
                         [
                             f"{trial_start - self._t0:.6f}",
-                            f"{time.perf_counter() - self._t0:.6f}",
+                            f"{trial_end - self._t0:.6f}",
                             "",
                             status,
+                            _format_harp_time(self.harp, trial_start),
+                            _format_harp_time(self.harp, trial_end),
                         ],
                     )
                 except Exception as log_exc:

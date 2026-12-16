@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from .alignment import HarpEdgeRecord
 from .runtime_tuning import is_high_res_timer_active
 from .settings import (
     B2_DO0,
@@ -30,6 +31,7 @@ log = logging.getLogger(__name__)
 PULSE_COLUMNS = [
     "pulse_type", "rising_host_elapsed_s",
     "falling_host_elapsed_s", "actual_width_ms",
+    "rising_harp_elapsed_s", "falling_harp_elapsed_s",
 ]
 
 
@@ -49,6 +51,7 @@ class PulseOutput:
         pwm_frequency_hz: int | None = None,
         pwm_duty_cycle_pct: int | None = None,
         write_pwm_state: Callable[[bool], float | None] | None = None,
+        resolve_harp_time: Callable[[int | str, bool, float], float | None] | None = None,
     ) -> None:
         self.channel = channel
         self.label = {
@@ -71,12 +74,14 @@ class PulseOutput:
         self.pwm_duty_cycle_pct = int(pwm_duty_cycle_pct) if pwm_duty_cycle_pct is not None else None
         self._write_level = write_level
         self._write_pwm_state = write_pwm_state
+        self._resolve_harp_time = resolve_harp_time
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._pulse_lock = threading.Lock()
         self._file: Any = None
         self._writer: Any = None
+        self.log_path: pathlib.Path | None = None
         self._t0 = 0.0
         self._origin = 0.0
         self._deadline: float | None = None
@@ -84,7 +89,10 @@ class PulseOutput:
         self._final_attempted = False
         self._error = ""
         self._last_edges: tuple[float, float] | None = None
+        self._last_harp_edges: tuple[float | None, float | None] = (None, None)
         self._pwm_start_perf: float | None = None
+        self._pwm_start_harp: float | None = None
+        self._alignment_edges: list[HarpEdgeRecord] = []
         self._state = "not_reached" if channel == 2 else "idle"
         self._counts = {"single": 0} if not self.marker_mode else {
             "start": 0, "periodic": 0, "stop": 0,
@@ -129,6 +137,36 @@ class PulseOutput:
                 diag["pwm_duty_cycle_pct"] = self.pwm_duty_cycle_pct
             return diag
 
+    def _resolve_harp(self, channel: int | str, active: bool, perf: float) -> float | None:
+        if self._resolve_harp_time is None:
+            return None
+        try:
+            return self._resolve_harp_time(channel, active, perf)
+        except Exception:
+            return None
+
+    @property
+    def alignment_edges(self) -> list[HarpEdgeRecord]:
+        with self._lock:
+            return list(self._alignment_edges)
+
+    def _record_alignment_edge(
+        self,
+        edge: str,
+        harp_elapsed_s: float | None,
+        host_perf: float,
+    ) -> None:
+        if not self.marker_mode or harp_elapsed_s is None:
+            return
+        with self._lock:
+            self._alignment_edges.append(
+                HarpEdgeRecord(
+                    edge=edge,
+                    harp_elapsed_s=float(harp_elapsed_s),
+                    host_elapsed_s=float(host_perf - self._t0),
+                )
+            )
+
     def open_log(self, path: pathlib.Path, *, t0: float) -> None:
         self._t0 = t0
         if not self.enabled:
@@ -138,6 +176,7 @@ class PulseOutput:
             self._writer = csv.writer(self._file)
             self._writer.writerow(PULSE_COLUMNS)
             self._file.flush()
+            self.log_path = path
         except Exception as exc:
             self._record_error(exc)
             raise
@@ -157,9 +196,21 @@ class PulseOutput:
         if self.marker_mode and self.hardware_pwm and self._write_pwm_state is not None:
             sent = self._write_pwm_state(True)
             rising = time.perf_counter() if sent is None else sent
+            rising_harp = self._resolve_harp(self.channel, True, rising)
             self._pwm_start_perf = rising
+            self._pwm_start_harp = rising_harp
             self._state = "running"
-            self._log_pulse("start", rising, rising + self.width_s)
+            falling_harp = (
+                rising_harp + self.width_s if rising_harp is not None else None
+            )
+            self._log_pulse(
+                "start",
+                rising,
+                rising + self.width_s,
+                rising_harp=rising_harp,
+                falling_harp=falling_harp,
+            )
+            self._record_alignment_edge("rising", rising_harp, rising)
             return
         if self.marker_mode:
             # The complete start marker is part of atomic recording startup.
@@ -222,11 +273,24 @@ class PulseOutput:
                         self.wait_until(deadline)
                     sent_stop = self._write_pwm_state(False)
                     stop_perf = time.perf_counter() if sent_stop is None else sent_stop
+                    stop_harp = self._resolve_harp(self.channel, False, stop_perf)
+                    if self._pwm_start_harp is not None:
+                        start_fall_harp = min(
+                            self._pwm_start_harp + self.width_s,
+                            stop_harp if stop_harp is not None else (self._pwm_start_harp + self.width_s),
+                        )
+                        start_fall_perf = min(
+                            (self._pwm_start_perf or stop_perf) + self.width_s,
+                            stop_perf,
+                        )
+                        self._record_alignment_edge("falling", start_fall_harp, start_fall_perf)
                     if self._pwm_start_perf is not None and self.pwm_frequency_hz:
                         self._log_pwm_periodic_cycles(
                             self._pwm_start_perf,
                             stop_perf,
                             period_s=1.0 / float(self.pwm_frequency_hz),
+                            start_harp=self._pwm_start_harp,
+                            stop_harp=stop_harp,
                         )
                 except Exception as exc:
                     self._record_error(exc)
@@ -333,11 +397,14 @@ class PulseOutput:
                 return False
             rising: float | None = None
             falling: float | None = None
+            rising_harp: float | None = None
+            falling_harp: float | None = None
             failure: Exception | None = None
             completed = False
             try:
                 sent = self._write_level(self.channel, True)
                 rising = time.perf_counter() if sent is None else sent
+                rising_harp = self._resolve_harp(self.channel, True, rising)
                 with self._lock:
                     self._started_pulses += 1
                 if not self.marker_mode:
@@ -347,10 +414,14 @@ class PulseOutput:
                 uninterrupted = self.wait_until(target, self._stop if interruptible else None)
                 if self.hardware_pulse and uninterrupted and (end_perf is None or nominal_end <= end_perf):
                     falling = nominal_end
+                    falling_harp = (
+                        rising_harp + self.width_s if rising_harp is not None else None
+                    )
                     completed = True
                 else:
                     sent = self._write_level(self.channel, False)
                     falling = time.perf_counter() if sent is None else sent
+                    falling_harp = self._resolve_harp(self.channel, False, falling)
                     completed = uninterrupted and (
                         end_perf is None or nominal_end <= end_perf
                     )
@@ -361,12 +432,21 @@ class PulseOutput:
                 try:
                     sent = self._write_level(self.channel, False)
                     falling = time.perf_counter() if sent is None else sent
+                    falling_harp = self._resolve_harp(self.channel, False, falling)
                 except Exception as low_exc:
                     self._record_error(low_exc)
                 self._record_error(exc)
             if rising is not None and falling is not None:
                 try:
-                    self._log_pulse(pulse_type, rising, falling)
+                    self._log_pulse(
+                        pulse_type,
+                        rising,
+                        falling,
+                        rising_harp=rising_harp,
+                        falling_harp=falling_harp,
+                    )
+                    self._record_alignment_edge("rising", rising_harp, rising)
+                    self._record_alignment_edge("falling", falling_harp, falling)
                 except Exception as exc:
                     failure = failure or exc
                     self._record_error(exc)
@@ -374,7 +454,15 @@ class PulseOutput:
                 raise failure
             return completed
 
-    def _log_pulse(self, pulse_type: str, rising: float, falling: float) -> None:
+    def _log_pulse(
+        self,
+        pulse_type: str,
+        rising: float,
+        falling: float,
+        *,
+        rising_harp: float | None = None,
+        falling_harp: float | None = None,
+    ) -> None:
         if self._writer is None or self._file is None:
             raise RuntimeError(f"{self.label} pulse log is not open")
         width_ms = (falling - rising) * 1000
@@ -383,9 +471,12 @@ class PulseOutput:
         self._writer.writerow([
             pulse_type, f"{rising - self._t0:.6f}",
             f"{falling - self._t0:.6f}", f"{width_ms:.3f}",
+            "" if rising_harp is None else f"{rising_harp:.6f}",
+            "" if falling_harp is None else f"{falling_harp:.6f}",
         ])
         self._file.flush()
         self._last_edges = (rising, falling)
+        self._last_harp_edges = (rising_harp, falling_harp)
         with self._lock:
             self._counts[pulse_type] += 1
             self._width_count += 1
@@ -401,33 +492,91 @@ class PulseOutput:
         stop_perf: float,
         *,
         period_s: float,
+        start_harp: float | None = None,
+        stop_harp: float | None = None,
     ) -> None:
         """Batch-write reconstructed hardware PWM cycles with one flush and one log entry."""
         if self._writer is None or self._file is None:
             raise RuntimeError(f"{self.label} pulse log is not open")
         rows: list[list[str]] = []
+        new_edges: list[HarpEdgeRecord] = []
         width_total = 0.0
         width_min: float | None = None
         width_max: float | None = None
         last_edges: tuple[float, float] | None = None
         index = 1
+        use_harp_bounds = start_harp is not None and stop_harp is not None
         while True:
             rise = start_perf + index * period_s
-            if rise >= stop_perf - 1e-6:
-                break
-            fall = min(rise + self.width_s, stop_perf)
-            width_ms = (fall - rise) * 1000.0
+            if use_harp_bounds:
+                rise_harp = float(start_harp) + index * period_s
+                if rise_harp >= float(stop_harp) - 1e-6:
+                    break
+                fall_harp = min(rise_harp + self.width_s, float(stop_harp))
+                dur_s = max(0.0, fall_harp - rise_harp)
+                fall = rise + dur_s
+                width_ms = dur_s * 1000.0
+                rise_harp_str = f"{rise_harp:.6f}"
+                fall_harp_str = f"{fall_harp:.6f}"
+                if self.marker_mode:
+                    new_edges.append(
+                        HarpEdgeRecord(
+                            edge="rising",
+                            harp_elapsed_s=rise_harp,
+                            host_elapsed_s=rise - self._t0,
+                        )
+                    )
+                    new_edges.append(
+                        HarpEdgeRecord(
+                            edge="falling",
+                            harp_elapsed_s=fall_harp,
+                            host_elapsed_s=fall - self._t0,
+                        )
+                    )
+            else:
+                if rise >= stop_perf - 1e-6:
+                    break
+                fall = min(rise + self.width_s, stop_perf)
+                width_ms = (fall - rise) * 1000.0
+                if start_harp is not None:
+                    rise_harp = float(start_harp) + index * period_s
+                    fall_harp = rise_harp + self.width_s
+                    rise_harp_str = f"{rise_harp:.6f}"
+                    fall_harp_str = f"{fall_harp:.6f}"
+                    if self.marker_mode:
+                        new_edges.append(
+                            HarpEdgeRecord(
+                                edge="rising",
+                                harp_elapsed_s=rise_harp,
+                                host_elapsed_s=rise - self._t0,
+                            )
+                        )
+                        new_edges.append(
+                            HarpEdgeRecord(
+                                edge="falling",
+                                harp_elapsed_s=fall_harp,
+                                host_elapsed_s=fall - self._t0,
+                            )
+                        )
+                else:
+                    rise_harp_str = ""
+                    fall_harp_str = ""
             rows.append([
                 "periodic",
                 f"{rise - self._t0:.6f}",
                 f"{fall - self._t0:.6f}",
                 f"{width_ms:.3f}",
+                rise_harp_str,
+                fall_harp_str,
             ])
             width_total += width_ms
             width_min = width_ms if width_min is None else min(width_min, width_ms)
             width_max = width_ms if width_max is None else max(width_max, width_ms)
             last_edges = (rise, fall)
             index += 1
+        if new_edges:
+            with self._lock:
+                self._alignment_edges.extend(new_edges)
         if not rows:
             return
         self._writer.writerows(rows)
@@ -481,6 +630,7 @@ OPTICAL_PULSE_COLUMNS = [
     "trial_index", "pulse_index", "scheduled_host_elapsed_s",
     "requested_width_ms", "requested_interval_s", "rising_host_elapsed_s",
     "falling_host_elapsed_s", "host_width_ms", "status", "error",
+    "rising_harp_elapsed_s", "falling_harp_elapsed_s",
 ]
 
 
@@ -494,6 +644,7 @@ class PulseTrainOutput(PulseOutput):
         profile: PulseTrainSettings,
         *,
         hardware_pulse: bool = False,
+        resolve_harp_time: Callable[[int | str, bool, float], float | None] | None = None,
     ):
         self.hardware_pulse = bool(hardware_pulse)
         self.hardware_pulse_ms = int(round(profile.width_ms)) if self.hardware_pulse else None
@@ -504,7 +655,8 @@ class PulseTrainOutput(PulseOutput):
         )
         super().__init__(channel, write_level, enabled=profile.enabled,
                          width_s=width_s, marker_mode=False,
-                         hardware_pulse=self.hardware_pulse)
+                         hardware_pulse=self.hardware_pulse,
+                         resolve_harp_time=resolve_harp_time)
         self.profile = profile
         self._trial_index = self._pulse_index = 0
 
@@ -532,10 +684,20 @@ class PulseTrainOutput(PulseOutput):
             self._writer = csv.writer(self._file)
             self._writer.writerow(OPTICAL_PULSE_COLUMNS)
             self._file.flush()
+            self.log_path = path
 
-    def _log_pulse(self, pulse_type, rising, falling):
+    def _log_pulse(
+        self,
+        pulse_type,
+        rising,
+        falling,
+        *,
+        rising_harp: float | None = None,
+        falling_harp: float | None = None,
+    ):
         # The train writes the row after _emit returns its completion status.
         self._last_edges = (rising, falling)
+        self._last_harp_edges = (rising_harp, falling_harp)
         width = (falling - rising) * 1000
         with self._lock:
             self._counts["single"] += 1
@@ -558,11 +720,14 @@ class PulseTrainOutput(PulseOutput):
                 return False
             rising: float | None = None
             falling: float | None = None
+            rising_harp: float | None = None
+            falling_harp: float | None = None
             failure: Exception | None = None
             completed = False
             try:
                 sent = self._write_level(self.channel, True)
                 rising = time.perf_counter() if sent is None else sent
+                rising_harp = self._resolve_harp(self.channel, True, rising)
                 with self._lock:
                     self._started_pulses += 1
                 self._state = "high"
@@ -573,10 +738,14 @@ class PulseTrainOutput(PulseOutput):
                 )
                 if uninterrupted and (end_perf is None or nominal_end <= end_perf):
                     falling = nominal_end
+                    falling_harp = (
+                        rising_harp + self.width_s if rising_harp is not None else None
+                    )
                     completed = True
                 else:
                     sent = self._write_level(self.channel, False)
                     falling = time.perf_counter() if sent is None else sent
+                    falling_harp = self._resolve_harp(self.channel, False, falling)
                     completed = False
             except PulseCancelledBeforeSend:
                 return False
@@ -585,12 +754,19 @@ class PulseTrainOutput(PulseOutput):
                 try:
                     sent = self._write_level(self.channel, False)
                     falling = time.perf_counter() if sent is None else sent
+                    falling_harp = self._resolve_harp(self.channel, False, falling)
                 except Exception as low_exc:
                     self._record_error(low_exc)
                 self._record_error(exc)
             if rising is not None and falling is not None:
                 try:
-                    self._log_pulse("single", rising, falling)
+                    self._log_pulse(
+                        "single",
+                        rising,
+                        falling,
+                        rising_harp=rising_harp,
+                        falling_harp=falling_harp,
+                    )
                 except Exception as exc:
                     failure = failure or exc
                     self._record_error(exc)
@@ -614,6 +790,7 @@ class PulseTrainOutput(PulseOutput):
             if not waited:
                 break
             self._last_edges = None
+            self._last_harp_edges = (None, None)
             failure = None
             try:
                 if self.hardware_pulse:
@@ -624,6 +801,7 @@ class PulseTrainOutput(PulseOutput):
                 failure = exc
                 completed = False
             rising, falling = self._last_edges or (None, None)
+            rising_harp, falling_harp = self._last_harp_edges
             status = "error" if failure else "completed" if completed else "cancelled"
             try:
                 if self._writer is None:
@@ -635,6 +813,8 @@ class PulseTrainOutput(PulseOutput):
                     f"{falling - self._t0:.6f}" if falling is not None else "",
                     f"{(falling - rising) * 1000:.3f}" if rising is not None else "",
                     status, str(failure or ""),
+                    f"{rising_harp:.6f}" if rising_harp is not None else "",
+                    f"{falling_harp:.6f}" if falling_harp is not None else "",
                 ])
                 self._file.flush()
             except Exception as exc:
@@ -667,6 +847,7 @@ class PwmBurstOutput(PulseOutput):
         profile: PwmBurstSettings,
         *,
         channel: str = B2_DO2,
+        resolve_harp_time: Callable[[int | str, bool, float], float | None] | None = None,
     ) -> None:
         super().__init__(
             channel,
@@ -678,6 +859,7 @@ class PwmBurstOutput(PulseOutput):
             pwm_frequency_hz=profile.frequency_hz,
             pwm_duty_cycle_pct=profile.duty_cycle_pct,
             write_pwm_state=write_pwm,
+            resolve_harp_time=resolve_harp_time,
         )
         self.profile = profile
         self._trial_index = 0
@@ -705,6 +887,7 @@ class PwmBurstOutput(PulseOutput):
             self._writer = csv.writer(self._file)
             self._writer.writerow(OPTICAL_PULSE_COLUMNS)
             self._file.flush()
+            self.log_path = path
 
     def trial_burst(self, *, trial_index: int, scheduled_start: float) -> dict[str, Any]:
         self._trial_index = trial_index
@@ -715,7 +898,9 @@ class PwmBurstOutput(PulseOutput):
             self._state = "cancelled"
             return {"completed": False, "edges": None}
         rising: float | None = None
+        rising_harp: float | None = None
         cancel_perf: float | None = None
+        cancel_harp: float | None = None
         failure: Exception | None = None
         completed = False
         with self._pulse_lock:
@@ -725,6 +910,7 @@ class PwmBurstOutput(PulseOutput):
             try:
                 sent = self._write_level(True)
                 rising = time.perf_counter() if sent is None else sent
+                rising_harp = self._resolve_harp(self.channel, True, rising)
                 with self._lock:
                     self._started_pulses += 1
                 self._state = "high"
@@ -735,12 +921,14 @@ class PwmBurstOutput(PulseOutput):
                 else:
                     sent_stop = self._write_level(False)
                     cancel_perf = time.perf_counter() if sent_stop is None else sent_stop
+                    cancel_harp = self._resolve_harp(self.channel, False, cancel_perf)
                     completed = False
             except Exception as exc:
                 failure = exc
                 try:
                     sent_stop = self._write_level(False)
                     cancel_perf = time.perf_counter() if sent_stop is None else sent_stop
+                    cancel_harp = self._resolve_harp(self.channel, False, cancel_perf)
                 except Exception as low_exc:
                     self._record_error(low_exc)
                 self._record_error(exc)
@@ -761,6 +949,8 @@ class PwmBurstOutput(PulseOutput):
                     "",
                     "error",
                     str(failure or ""),
+                    "",
+                    "",
                 ])
                 self._file.flush()
             else:
@@ -772,8 +962,10 @@ class PwmBurstOutput(PulseOutput):
                     p_fall = p_rise + width_s
                     if cancel_perf is not None and p_rise >= cancel_perf:
                         break
+                    truncated_fall = False
                     if cancel_perf is not None and p_fall > cancel_perf:
                         p_fall = cancel_perf
+                        truncated_fall = True
                         row_status = "error" if failure else "cancelled"
                     else:
                         row_status = (
@@ -785,6 +977,16 @@ class PwmBurstOutput(PulseOutput):
                                 else "cancelled"
                             )
                         )
+                    if rising_harp is not None:
+                        p_rise_harp: float | None = rising_harp + (idx - 1) * interval_s
+                        p_fall_harp: float | None = (
+                            cancel_harp
+                            if (truncated_fall and cancel_harp is not None)
+                            else (p_rise_harp + (p_fall - p_rise))
+                        )
+                    else:
+                        p_rise_harp = None
+                        p_fall_harp = None
                     width_ms = (p_fall - p_rise) * 1000.0
                     self._pulse_index = idx
                     last_recorded_fall = p_fall
@@ -805,6 +1007,8 @@ class PwmBurstOutput(PulseOutput):
                         f"{width_ms:.3f}",
                         row_status,
                         str(failure or ""),
+                        f"{p_rise_harp:.6f}" if p_rise_harp is not None else "",
+                        f"{p_fall_harp:.6f}" if p_fall_harp is not None else "",
                     ])
                 self._file.flush()
         except Exception as exc:
@@ -814,44 +1018,3 @@ class PwmBurstOutput(PulseOutput):
             raise failure
         self._state = "completed" if completed else "cancelled"
         return {"completed": completed, "edges": (rising, last_recorded_fall or rising)}
-
-
-class MirroredPulseOutput(PulseOutput):
-    """One timed operation and one transport command per edge for two lines."""
-
-    def __init__(self, channel, write_level, *, mirror: PulseOutput, width_s: float,
-                 record_pulses: bool = True, stop_event: threading.Event | None = None,
-                 hardware_pulse: bool = False):
-        super().__init__(channel, write_level, enabled=True, width_s=width_s,
-                         hardware_pulse=hardware_pulse)
-        self.mirror = mirror
-        self._record_pulses = record_pulses
-        if stop_event is not None:
-            self._stop = stop_event
-
-    def trial_pulse(self) -> dict[str, Any]:
-        try:
-            return super().trial_pulse()
-        finally:
-            self.mirror._state = self._state
-
-    def _log_pulse(self, pulse_type: str, rising: float, falling: float) -> None:
-        if not self._record_pulses:
-            self._last_edges = (rising, falling)
-            return
-        # Both logs describe the same serial transactions, not two schedulers.
-        # Attempt both writes even if one disk write fails.
-        failure = None
-        for output in (self, self.mirror):
-            if not output.enabled:
-                continue
-            try:
-                PulseOutput._log_pulse(output, pulse_type, rising, falling)
-            except Exception as exc:
-                failure = failure or exc
-        if failure is not None:
-            raise failure
-
-    def _record_error(self, exc: Exception) -> None:
-        super()._record_error(exc)
-        self.mirror._record_error(exc)

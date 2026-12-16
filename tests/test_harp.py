@@ -34,7 +34,9 @@ class FakeSerial:
         self.closed = False
         self.reset_count = 0
         self.registers: dict[int, int] = {
+            int(Reg.DIGITAL_INPUT_STATE): 0,
             int(Reg.OUTPUT_PULSE_ENABLE): 0x3018,
+            int(Reg.ENABLE_ENCODERS): 0,
             **{r: 500 for r in range(int(Reg.PULSE_DO_PORT0), int(Reg.PULSE_DO3) + 1)},
             **{r: 3000 for r in range(int(Reg.PWM_FREQUENCY_DO0), int(Reg.PWM_FREQUENCY_DO3) + 1)},
             **{r: 50 for r in range(int(Reg.PWM_DUTY_CYCLE_DO0), int(Reg.PWM_DUTY_CYCLE_DO3) + 1)},
@@ -60,7 +62,10 @@ class FakeSerial:
         if addr in (int(Reg.OUTPUT_SET), int(Reg.OUTPUT_CLEAR)):
             self.push(frame)
         elif addr in self.registers:
-            is_u8 = addr in range(int(Reg.PWM_DUTY_CYCLE_DO0), int(Reg.PWM_DUTY_CYCLE_DO3) + 1)
+            is_u8 = (
+                addr in range(int(Reg.PWM_DUTY_CYCLE_DO0), int(Reg.PWM_DUTY_CYCLE_DO3) + 1)
+                or addr in (int(Reg.DIGITAL_INPUT_STATE), int(Reg.ENABLE_ENCODERS))
+            )
             ptype = PayloadType.U8 if is_u8 else PayloadType.U16
             if frame[0] == MSG_WRITE:
                 self.registers[addr] = frame[5] if is_u8 else int.from_bytes(frame[5:7], "little")

@@ -5,9 +5,9 @@
 - TwoCamera has seven programs. Acute infusion, Acute infusion + Whisker
   Stimulus, Acute infusion + Sound, Random reward/infusion, Go/NoGo, Auditory
   Response, and Infusion + Optical Pulse share camera modes and the task lifecycle.
-- Acute infusion + Sound supports control trials without infusion and a choice
-  of DO3 recording markers or sound playback TTL. `Trials.csv` records the sound
-  ID, playback command times, and infusion status.
+- Acute infusion + Sound supports control trials without infusion and uses
+  pure B1 DO3 alignment markers (DO3 sound TTL mirroring is disabled).
+  `Trials.csv` records the sound ID, playback command times, and infusion status.
 - Infusion + Optical Pulse saves independent P2 DO, P2 DIO, LED0, and LED1
   protocols with DO2 infusion and DO3 alignment markers, configurable delay,
   frequency (Hz), and duty cycle (%). LED0 and LED1 (`0x0040`/`0x0080`, Reg
@@ -55,8 +55,10 @@
   backed by a NumPy ring buffer while saving the full 1,000 Hz
   `PiezoTrace.csv`/`.bin` stream unchanged, behavioral rasters use a 4 Hz
   active-bar fast path, status/metrics labels refresh at 10 Hz, and
-  `VideoTimestamps_cam*.csv` keeps its exact 2-column schema
-  (`host_elapsed_s,camera_timestamp_ns`) flushing at 1 Hz plus on Stop. Random
+  `VideoTimestamps_cam*.csv` writes live 2-column rows
+  (`host_elapsed_s,camera_timestamp_ns`) flushing at 1 Hz plus on Stop, and
+  `align_session_outputs()` appends a 3rd B1-aligned `harp_elapsed_s` column
+  on Stop (1-to-1 from `CameraPulses_cam*.csv` or via robust host-to-Harp fit). Random
   reward/infusion supports `end_to_start` (default) and `onset_to_onset` ITI
   modes, shows `(HIGH — #N)` immediately on rising edges, and
   `recording_summary.json` records `recording_start_host_elapsed_s`. Dock
@@ -147,9 +149,11 @@
   video frame timestamps.
 - `runtime_tuning.py`: ref-counted Windows `1 ms` timer (`winmm`), process
   priority elevation, serial RX/TX buffer sizing, and GC window helpers.
-- `harp.py` and `outputs.py`: board protocol, decoupled RX/disk-writer/keepalive
-  threads, acknowledged output commands, pulse timing, pre-send cancellation
-  (`PulseCancelledBeforeSend`), batched DO3 PWM logging, and pulse logs.
+- `harp.py`, `outputs.py`, and `alignment.py`: board protocol, decoupled
+  RX/disk-writer/keepalive threads, acknowledged output commands with decoded
+  Harp reply timestamps, pulse timing, pre-send cancellation
+  (`PulseCancelledBeforeSend`), batched DO3 PWM logging, B2 `P2DI` sync event
+  logging (`B2_P2DI_Events.csv`), and post-recording B2→B1 Harp clock alignment.
 - `trials.py` schedules infusion, optical, and random delivery trials. `sound.py` handles
   acknowledged Sound Card commands. `behavior/runner.py` connects the Go/NoGo
   and Auditory Response engines to Harp, sound, rewards, and session logs. The
@@ -201,17 +205,20 @@
   coordinate.
 - Behavioral **Stop task** cancels the active trial and pending rewards without
   a tail. **Finish current trial** lets the trial finish and records its tail.
-  Serialize manual and automatic P0 rewards, and keep optional reward sync on
-  the same P0/DO3 Set and Clear commands. Behavioral sound Play commands require
-  acknowledgement and are sent once.
+  Serialize manual and automatic P0 rewards; all DO3 mirroring modes (reward
+  sync, sound TTL, Random reward mirror, and Taskdesigner DO3 steps/mirroring)
+  are permanently disabled so B1 DO3 stays strictly pure alignment pulses.
+  Behavioral sound Play commands require acknowledgement and are sent once.
 - P0/P1 are supply outputs (`0x0008`/`0x0010`), not Port0/Port1 digital pins.
   DO2 and DO3 are `0x1000` and `0x2000`. LED0 (`0x0040`) and LED1 (`0x0080`)
   program `2–100 mA` via registers `73–76` for `0.10–5.00 V` across a `50 Ω`
-  shunt across `A`/`K`; never short `K` to `GND`. Random reward/infusion sends
-  combined Set/Clear masks so delivery and DO3 share each edge command.
+  shunt across `A`/`K`; never short `K` to `GND`. Random reward/infusion pulses
+  only the selected delivery output (P0 or DO2) while B1 DO3 runs independent
+  periodic alignment markers.
 - Custom tasks (`custom:*`) run through `CustomTaskRunner` on the same Harp,
   Sound Card, Piezo, and camera startup/cleanup pipeline, honoring Stop, Finish
-  current trial, manual reward, and registered-port safety constraints.
+  current trial, manual reward, and registered-port safety constraints. B1
+  `DO3` is reserved strictly for alignment pulses (`B2:DO3` remains usable).
 - Preserve acknowledgement matching, bounded retries, cancellation before
   further HIGH attempts, output clearing, and restoration of board settings.
 - Keep the serial reader active while waiting for output acknowledgements.
@@ -222,32 +229,41 @@
   change explicitly requires a migration. Host command timestamps are not
   measurements of physical output edges.
 
-## Cross-clock alignment (Harp / PC / NI WaveSurfer)
+## Cross-clock alignment (B1 Harp / B2 Harp / PC / NI WaveSurfer)
 
-- **Clock domains:**
-  - **Harp board clock (`harp_elapsed_s`, 32 µs ticks):** `CameraPulses_cam*.csv`,
-    `PiezoTrace.csv` (and `B2_PiezoTrace.csv` / `.bin`). Re-anchored once to
-    `t0` on the first received Harp packet (creating a small constant startup
-    offset plus ~30–40 ppm crystal drift vs. `host_elapsed_s`).
-  - **PC clock (`host_elapsed_s`, `time.perf_counter() - t0`):**
-    `VideoTimestamps_cam*.csv` (col 1), `DO2Pulses.csv`, `DO3Pulses.csv`,
-    `P0/P1/P2/LED/B2_DO*Pulses.csv`, `Trials.csv`, `SoundPlayback.csv`,
-    `TaskEvents.csv`, `StateTransitions.csv`.
+- **Physical topology:** `B1 DO3` is tee'd to both `B2 P2DI` (Port 2 DI,
+  `Reg 32` bit `0x04`) and WaveSurfer `AI19` (`Harp` channel). B1 `DO3` runs
+  strictly as pure periodic alignment pulses across all 7 built-in programs and
+  Taskdesigner (`task_do3_enabled` is forced `True` whenever B2 is active).
+- **Clock domains & alignment behavior:**
+  - **Canonical B1 Harp clock (`harp_elapsed_s`, 32 µs ticks):** `CameraPulses_cam*.csv`,
+    `VideoTimestamps_cam*.csv` (`harp_elapsed_s` col 3 appended on Stop from
+    `CameraPulses_cam*.csv` 1-to-1 or robust `host_to_harp_fit`), `PiezoTrace.csv`,
+    `B2_P2DI_Events.csv` (`harp_elapsed_s`), aligned B2 streams (`B2_PiezoTrace.csv`,
+    B2 `CameraPulses_cam*.csv`), `harp_elapsed_s` in `ResponseStat.csv`/`sounds.csv`/
+    `*StateTransitions.csv`/`TaskEvents.csv`, and appended `*_harp_elapsed_s` columns in
+    `DO*/P*/Optical/B2_DO*/Trials/SoundPlayback` CSVs.
+    - **B1-only (`secondary_harp is None`):** `clock_alignment.mode = "b1_only"`;
+      no board-to-board alignment runs, no `B2_P2DI_Events.csv` is written, and
+      B1's Harp clock is used directly.
+    - **B2-enabled (`secondary_harp` active):** `clock_alignment.mode = "b1_b2_do3_p2di"`;
+      B2 saves & clears `ENABLE_ENCODERS` (`Reg 82`) bit `4` on `open()` (restoring
+      it on `close()`, so B2 Port 2 cannot simultaneously act as a quadrature
+      encoder), enables `PortDI` events (`Reg 77 |= 0x01`), logs `B2_P2DI_Events.csv`
+      (`edge,state,harp_elapsed_s,b2_harp_elapsed_s,host_elapsed_s`), and on Stop
+      fits `t_B1 = slope * t_B2 + intercept_s` (`alignment.py`) to align all B2
+      outputs onto B1's Harp clock (`~9–14 µs` residuals, zero drift).
+  - **PC clock (`host_elapsed_s` / `elapsed_time_s` / `timestamp_s`, `time.perf_counter() - t0`):**
+    `VideoTimestamps_cam*.csv` (col 1), `sounds.csv` (`elapsed_time_s`),
+    `ResponseStat.csv` (`timestamp_s`), `*StateTransitions.csv` (`elapsed_time_s`),
+    and existing `*_host_elapsed_s` columns in pulse/trial CSVs remain intact for
+    `FP_wavesurfer_viewer` compatibility.
   - **FLIR camera clock (`camera_timestamp_ns`):** `VideoTimestamps_cam*.csv`
     (col 2; best for inter-frame interval verification).
-  - **NI / WaveSurfer clock:** `*.h5` recordings (captures physical DO3/DO2 TTL
-    edges at 20 kHz).
-- **Recommended alignment workflow:**
-  1. Verify `CameraPulses_cam*.csv` row count equals `VideoTimestamps_cam*.csv`
-     row count and `.mp4` frame count (`dropped == 0`).
-  2. Fit a linear regression between WaveSurfer DO3 rising edges (`Harp`
-     channel) and `DO3Pulses.csv` (`rising_host_elapsed_s`) to map NI/WaveSurfer
-     onto `host_elapsed_s` (directly aligning WaveSurfer, DO2/Trials, and
-     `VideoTimestamps_cam*.csv` col 1 with `~0.2 ms` STD and zero drift).
-  3. To include `PiezoTrace.csv` (or map onto `harp_elapsed_s`), fit a second
-     linear regression between `CameraPulses_cam0.csv` (`harp_elapsed_s`) and
-     `VideoTimestamps_cam0.csv` (`host_elapsed_s`), removing both the initial
-     anchor offset and PC-vs-Harp crystal drift.
+  - **NI / WaveSurfer clock:** `*.h5` recordings remain unchanged (20 kHz
+    `AI19 = Harp`). Align WaveSurfer `AI19` edges directly against `DO3Pulses.csv`
+    (`rising_harp_elapsed_s` for B1 Harp clock or `rising_host_elapsed_s` for
+    legacy `FP_wavesurfer_viewer`) or `B2_P2DI_Events.csv` (`harp_elapsed_s`).
 
 ## Validation and delivery
 

@@ -169,8 +169,9 @@ def test_hit_target_reward_masks_and_continuous_stream(tmp_path, sync):
         assert len(rows(folder / "ResponseStat.csv")) == 3
         assert len(rows(folder / "P0Pulses.csv")) == 3
         highs = [int.from_bytes(w[5:7], "little") for w in wire.writes if w[2] == Reg.OUTPUT_SET]
-        assert highs == [0x2008 if sync else 8] * 3
-        assert (folder / "DO3Pulses.csv").exists() == sync
+        assert highs == [8] * 3
+        assert (folder / "DO3Pulses.csv").exists()
+        assert all(r["pulse_type"] in ("start", "periodic", "stop") for r in rows(folder / "DO3Pulses.csv"))
         assert wire.reset_count == 0
         trace = rows(folder / "PiezoTrace.csv")
         rewards = rows(folder / "P0Pulses.csv")
@@ -366,7 +367,7 @@ def test_reward_test_shares_preview_reader_without_reset(tmp_path, sync):
         assert wire.reset_count == before_reset
         assert wire.pulse_mask == wire.original_mask
         highs = [int.from_bytes(w[5:7], "little") for w in wire.writes[mark:] if w[2] == Reg.OUTPUT_SET]
-        assert highs == [0x2008 if sync else 8]
+        assert highs == [8]
         assert not list(tmp_path.rglob("*.csv"))
     finally:
         controller.shutdown()
@@ -412,7 +413,7 @@ def test_iti_guard_penalty_and_sample_times(monkeypatch, phase_type):
     states, sounds = [], []
     hw = SimpleNamespace(check=lambda: None, wait=wait, wait_for_lick_response=wait_response,
         play_sound=sounds.append, latest_harp_elapsed=lambda: clock[0], deliver_reward=lambda _: None)
-    log = SimpleNamespace(log_state=lambda trial, state, stamp, **kw: states.append((state, stamp)), log_sound=lambda *args: None)
+    log = SimpleNamespace(log_state=lambda trial, state, stamp, **kw: states.append((state, stamp)), log_sound=lambda *args, **kw: None)
     monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
     monkeypatch.setattr(module, "random", SimpleNamespace(uniform=lambda lo, hi: lo))
     cls = GoNoGoSettings if phase_type == "gonogo" else AuditoryResponseSettings
@@ -586,7 +587,7 @@ def test_source_outcomes_and_sound_choices(go, catch, lick, outcome, rewards):
     sounds, delivered, states = [], [], []
     hw = SimpleNamespace(check=lambda: None, play_sound=sounds.append, deliver_reward=delivered.append,
                          wait=time.sleep, latest_harp_elapsed=lambda: 0.1)
-    log = SimpleNamespace(log_state=lambda trial, state, *a, **k: states.append(state), log_sound=lambda *a: None)
+    log = SimpleNamespace(log_state=lambda trial, state, *a, **k: states.append(state), log_sound=lambda *a, **k: None)
     p = dataclasses.replace(GoNoGoSettings(), response_timeout=0.001, punishment_tone_enabled=True, punishment_sound_index=16)
     engine = TrialPhases(p, hw, log, EventBus(), time.perf_counter())
     rec = TrialRecord(trial_index=1, trial_type=TrialType.GO if go else TrialType.NOGO,

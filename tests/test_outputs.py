@@ -114,7 +114,7 @@ def read_pulses(session, channel):
         reader = csv.DictReader(fh)
         assert reader.fieldnames == PULSE_COLUMNS == [
             "pulse_type", "rising_host_elapsed_s", "falling_host_elapsed_s",
-            "actual_width_ms",
+            "actual_width_ms", "rising_harp_elapsed_s", "falling_harp_elapsed_s",
         ]
         rows = list(reader)
         assert all(None not in row and None not in row.values() for row in rows)

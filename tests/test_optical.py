@@ -36,7 +36,7 @@ class OpticalWire(BehaviorWire):
         self._p2_do_lock = threading.Lock()
         self._p2_do_timer: threading.Timer | None = None
         self._pwm_timer: threading.Timer | None = None
-        self.config = {r: 0 for r in (82, 110, 111, 112, 113, 117, 118, 119)}
+        self.config = {r: 0 for r in (32, 82, 110, 111, 112, 113, 117, 118, 119)}
         self.config.update({
             Reg.FIRMWARE_MAJOR: 3,
             Reg.FIRMWARE_MINOR: 4,
@@ -1167,6 +1167,7 @@ def test_b2_do2_mid_burst_stop_sends_pwm_stop_immediately(tmp_path):
     controller = dual_controller({"COM5": b1_wire, "COM6": b2_wire})
     try:
         assert controller.start_recording(settings)
+        wait_state(controller, ControllerState.RECORDING, timeout=3)
         wait_until(lambda: b2_wire.pwm_running, timeout=3)
         t_stop = time.perf_counter()
         assert controller.stop_recording()

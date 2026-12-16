@@ -157,6 +157,9 @@ class RecordingSession:
             self._board_default_name("PiezoTrace.csv", board_id),
         )
 
+    def b2_p2di_events_path(self) -> pathlib.Path:
+        return self._csv_path("B2:P2DI", "B2_P2DI_Events.csv")
+
     def finish(self, summary: dict[str, Any]) -> pathlib.Path:
         target = self.folder / "recording_summary.json"
         self._write_json(target, summary)

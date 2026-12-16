@@ -32,7 +32,7 @@ def test_behavioral_gui_settings_results_resizing_and_exports(tmp_path):
             assert window._behavior_editors[program].isVisible()
             assert window._behavior_dashboard.isVisible()
             assert window._test_reward_button.isVisible()
-            assert window._do2_enabled.isHidden() and window._do3_enabled.isHidden()
+            assert window._do2_enabled.isHidden() and not window._do3_enabled.isHidden()
             assert window._trial_box.isHidden()
             assert window._data_root.parentWidget().isHidden()
             editor = window._behavior_editors[program]

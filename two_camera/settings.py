@@ -706,6 +706,8 @@ class RecorderSettings:
 
     @property
     def task_do3_enabled(self) -> bool:
+        if self.uses_secondary_harp:
+            return True
         if self.is_custom_task:
             task = self.active_custom_task
             return bool(task is not None and task.task_do3_enabled)
@@ -739,30 +741,11 @@ class RecorderSettings:
 
     @property
     def sound_do3_ttl(self) -> bool:
-        if self.is_custom_task:
-            task = self.active_custom_task
-            return bool(
-                task is not None
-                and task.do3_enabled
-                and task.do3_mode == DO3_MODE_MIRROR_SOUND
-            )
-        return (
-            self.program == PROGRAM_SOUND
-            and self.do3_enabled
-            and self.sound_do3_mode == SOUND_DO3_SOUND
-        )
+        return False
 
     @property
     def independent_do3_markers(self) -> bool:
-        if self.is_custom_task:
-            task = self.active_custom_task
-            return bool(task is not None and task.uses_independent_do3_markers)
-        return (
-            self.task_do3_enabled
-            and self.program != PROGRAM_RANDOM_REWARD
-            and not self.is_behavioral
-            and not self.sound_do3_ttl
-        )
+        return self.task_do3_enabled
 
     @property
     def trial_settings(self) -> TrialSettings | RandomRewardSettings | GoNoGoSettings | AuditoryResponseSettings:
@@ -945,8 +928,6 @@ class RecorderSettings:
                 ):
                     errors.append("Sound duration must be between 0.001 and 86,400 seconds.")
             if self.program == PROGRAM_SOUND:
-                if self.do3_enabled and self.sound_do3_mode not in SOUND_DO3_MODES:
-                    errors.append("Select a supported DO3 mode for Acute infusion + Sound.")
                 if self.control_sound_enabled:
                     if (
                         isinstance(self.control_sound_id, bool)
@@ -1082,7 +1063,7 @@ class RecorderSettings:
             sound_port=str(value.get("sound_port", "COM3")),
             sound_id=int(value.get("sound_id", 29)),
             sound_duration_s=float(value.get("sound_duration_s", 1)),
-            sound_do3_mode=str(value.get("sound_do3_mode", base.sound_do3_mode)),
+            sound_do3_mode=SOUND_DO3_MARKERS,
             control_sound_enabled=bool(
                 value.get("control_sound_enabled", base.control_sound_enabled)
             ),

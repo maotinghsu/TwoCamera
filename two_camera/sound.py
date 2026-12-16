@@ -11,7 +11,14 @@ from .harp import MSG_WRITE, MSG_ERROR_FLAG, PayloadType, build_harp_message, Ha
 from .outputs import PulseOutput
 from .runtime_tuning import configure_serial_buffers
 
-SOUND_COLUMNS = ["sound_id", "start_host_elapsed_s", "stop_host_elapsed_s", "status"]
+SOUND_COLUMNS = [
+    "sound_id",
+    "start_host_elapsed_s",
+    "stop_host_elapsed_s",
+    "status",
+    "start_harp_elapsed_s",
+    "stop_harp_elapsed_s",
+]
 
 
 class SoundCard:
@@ -211,7 +218,8 @@ class SoundCard:
                 try:
                     self._writer.writerow([sound_id,
                         f"{rising - self._t0:.6f}" if rising is not None else "",
-                        f"{falling - self._t0:.6f}" if falling is not None else "", status])
+                        f"{falling - self._t0:.6f}" if falling is not None else "",
+                        status, "", ""])
                     self._file.flush()
                 except Exception as exc:
                     failure = failure or exc

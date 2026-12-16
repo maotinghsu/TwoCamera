@@ -66,8 +66,8 @@ class DeliveryWire(FakeSerial):
             return len(frame)
         if frame[2] in (Reg.OUTPUT_SET, Reg.OUTPUT_CLEAR):
             high = frame[2] == Reg.OUTPUT_SET
-            grouped = mask in (0x2008, 0x3000)
-            if grouped and high and self.fault == "serial":
+            delivery = bool(mask & 0x1008)
+            if delivery and high and self.fault == "serial":
                 self.fault = None
                 raise IOError("simulated delivery write failure")
             now = time.perf_counter()
@@ -90,12 +90,9 @@ class DeliveryWire(FakeSerial):
                     for channel in ch_tuple:
                         self._hw_timers[channel] = timer
                     timer.start()
-            if grouped and ((high and self.fault in ("high_ack", "split_ack")) or
+            if delivery and ((high and self.fault in ("high_ack", "split_ack")) or
                             (not high and self.fault == "clear_ack")):
                 self.writes.append(frame)
-                if self.fault == "split_ack":
-                    for part in (mask & ~8192, 8192):
-                        self.push(build_harp_message(2, Reg.OUTPUT_SET, PayloadType.U16, part))
                 return len(frame)
         return super().write(frame)
 
@@ -144,8 +141,8 @@ def test_profile_validation(tmp_path, change):
     assert dataclasses.replace(settings, random_reward=dataclasses.replace(settings.random_reward, **change)).validate()
 
 
-@pytest.mark.parametrize("output,mask,filename", [("p0", 0x2008, "P0Pulses.csv"),
-                                                 ("do2", 0x3000, "DO2Pulses.csv")])
+@pytest.mark.parametrize("output,mask,filename", [("p0", 0x0008, "P0Pulses.csv"),
+                                                 ("do2", 0x1000, "DO2Pulses.csv")])
 def test_complete_trials_use_combined_edges_and_matching_logs(tmp_path, output, mask, filename):
     wire = DeliveryWire()
     controller, ports = controller_for(wire)
@@ -165,15 +162,14 @@ def test_complete_trials_use_combined_edges_and_matching_logs(tmp_path, output, 
         assert not ports and wire.closed and not any(wire.levels.values())
         assert wire.pulse_mask == wire.original_mask
         delivery = rows(folder / filename, PULSE_COLUMNS)
-        assert delivery == rows(folder / "DO3Pulses.csv", PULSE_COLUMNS)
         assert [r["pulse_type"] for r in delivery] == ["single", "single"]
+        assert not (folder / "DO3Pulses.csv").exists()
         assert not (folder / ("DO2Pulses.csv" if output == "p0" else "P0Pulses.csv")).exists()
         assert not (folder / "P1Pulses.csv").exists()
         assert not (folder / "SoundPlayback.csv").exists()
         rises = [t for c, high, t in wire.edges if c == channel and high]
         falls = [t for c, high, t in wire.edges if c == channel and not high]
-        assert rises == [t for c, high, t in wire.edges if c == 3 and high]
-        assert falls == [t for c, high, t in wire.edges if c == 3 and not high]
+        assert not any(c == 3 for c, _, _ in wire.edges)
         assert rises[0] - origin == pytest.approx(0.04, abs=0.04)
         assert rises[1] - falls[0] == pytest.approx(0.03, abs=0.04)
         assert all(fall - rise == pytest.approx(0.07, abs=0.04) for rise, fall in zip(rises, falls))
@@ -181,7 +177,7 @@ def test_complete_trials_use_combined_edges_and_matching_logs(tmp_path, output, 
         high_frames = [f for f in wire.writes if f[2] == Reg.OUTPUT_SET]
         assert len(high_frames) == 2
         assert all(int.from_bytes(f[5:7], "little") == mask for f in high_frames)
-        assert summary["do3"]["pulse_counts"] == {"single": 2}
+        assert summary["do3"]["pulse_total"] == 0
         assert summary[output]["set_confirmation"]["confirmed"] == 2
     finally:
         controller.shutdown()
@@ -196,7 +192,8 @@ def test_duration_limit_ignored_and_zero_delays_supported(tmp_path):
         _, summary = wait_finished(controller, tmp_path)
         assert summary["trials"]["completed_trials"] == 2
         assert summary["duration_s"] >= 1.2  # Saved duration_s=1 must not truncate.
-        assert summary["do3"]["pulse_total"] == 2
+        assert summary["p0"]["pulse_total"] == 2
+        assert summary["do3"]["pulse_total"] == 0
     finally:
         controller.shutdown()
 
@@ -213,7 +210,7 @@ def test_stop_and_close_clear_pair_at_every_phase(tmp_path, output, phase):
         wait_state(controller, ControllerState.RECORDING, timeout=4)
         wait_until(lambda: controller.harp_snapshot().get("trials", {}).get("state") == phase, timeout=4)
         if phase == "active":
-            wait_until(lambda: wire.levels[3])
+            wait_until(lambda: wire.levels[settings.random_reward.channel])
         if phase in ("active", "post_trial"):
             assert controller.shutdown()
         else:
@@ -231,12 +228,13 @@ def test_stop_and_close_clear_pair_at_every_phase(tmp_path, output, phase):
         else:
             assert len(saved) == 2
         primary = "P0Pulses.csv" if output == "p0" else "DO2Pulses.csv"
-        assert rows(folder / primary) == rows(folder / "DO3Pulses.csv")
+        assert (folder / primary).exists()
+        assert not (folder / "DO3Pulses.csv").exists()
     finally:
         controller.shutdown()
 
 
-@pytest.mark.parametrize("fault", ["serial", "high_ack", "split_ack", "clear_ack", "config"])
+@pytest.mark.parametrize("fault", ["serial", "high_ack", "clear_ack", "config"])
 def test_failures_abort_and_restore_configuration(tmp_path, fault):
     wire = DeliveryWire(fault if fault == "config" else None)
     controller, _ = controller_for(wire)
@@ -312,7 +310,16 @@ def test_log_open_failure_prevents_delivery_and_restores_board(tmp_path, monkeyp
     wire = DeliveryWire()
     controller, _ = controller_for(wire)
     try:
-        assert controller.start_recording(reward_settings(tmp_path))
+        assert controller.start_recording(
+            dataclasses.replace(
+                reward_settings(tmp_path),
+                do3_enabled=True,
+                do3_pulse_width_ms=10,
+                do3_interval_s=0.1,
+            )
+            if filename == "DO3Pulses.csv"
+            else reward_settings(tmp_path)
+        )
         _, summary = wait_finished(controller, tmp_path)
         assert summary["result"] == "startup_failed"
         assert not any(high for _, high, _ in wire.edges)
@@ -336,7 +343,7 @@ def test_delivery_test_uses_grouped_path_without_recording(tmp_path, channel, pr
         wait_state(controller, ControllerState.PREVIEWING if preview else ControllerState.IDLE, timeout=4)
         assert not ports and not list(tmp_path.rglob("*.csv"))
         assert wire.pulse_mask == wire.original_mask and not any(wire.levels.values())
-        assert [c for c, high, _ in wire.edges if high] == [channel, 3]
+        assert [c for c, high, _ in wire.edges if high] == [channel]
         if preview:
             assert wire.reset_count == resets and not wire.closed
     finally:

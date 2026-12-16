@@ -14,6 +14,7 @@ from typing import Any
 
 from PySide6 import QtCore
 
+from .alignment import align_session_outputs
 from .camera_process import SubprocessCameraRecorder
 from .cameras import CameraSpec, SpinnakerRecorder
 from .harp import HarpCameraController, HarpPulseTester, PULSE_WIDTH_REGISTERS, output_label
@@ -40,7 +41,7 @@ from .settings import (
     hw_pulse_width_ms,
 )
 from .sound import SoundCard
-from .taskdesigner import CustomTaskRunner, DO3_MODE_MIRROR_REWARD
+from .taskdesigner import CustomTaskRunner
 from .trials import TrialCoordinator, play_sound_with_optional_do3
 from .behavior.runner import BehavioralRunner
 
@@ -444,7 +445,9 @@ class RecordingController(QtCore.QObject):
         if not port:
             self.error_message.emit("Harp Behavior port is required.")
             return False
-        allowed = (0, 2) if mirror_do3 else (0, 1, 2, 3, "do0", "do1", *OPTICAL_CHANNELS)
+        del mirror_do3
+        mirror_do3 = False
+        allowed = (0, 1, 2, 3, "do0", "do1", *OPTICAL_CHANNELS)
         hw_ms = hw_pulse_width_ms(width) if (hardware_pulse and channel in PULSE_WIDTH_REGISTERS) else None
         use_hw_pulse = bool(hw_ms is not None)
         minimum = 0.001 if (use_hw_pulse or channel not in OPTICAL_CHANNELS) else 0.002
@@ -711,8 +714,8 @@ class RecordingController(QtCore.QObject):
 
     def _handle_test_pulse(self, payload: dict[str, Any]) -> None:
         return_state = self._pulse_test_return_state
-        mirrored = payload.get("mirror_do3", False)
-        label = output_label(payload['channel']) + (" + DO3" if mirrored else "")
+        mirrored = False
+        label = output_label(payload['channel'])
         target_port = str(payload["behavior_port"]).strip()
         try:
             with self._state_lock:
@@ -889,7 +892,8 @@ class RecordingController(QtCore.QObject):
     def _handle_test_sound(self, payload) -> None:
         port, sound_id, duration_s = payload[0], payload[1], payload[2]
         behavior_port = payload[3] if len(payload) > 3 else ""
-        mirror_do3 = bool(payload[4]) if len(payload) > 4 else False
+        mirror_do3 = False
+        del behavior_port
         card = self._sound_factory(port)
         tester = None
         owned = False
@@ -947,11 +951,10 @@ class RecordingController(QtCore.QObject):
         if task is not None:
             reward_step = next((step for step in task.steps if step.kind == "Reward" and step.output == "P0"), None)
             width_ms = float(reward_step.duration_ms if reward_step is not None else 40.0)
-            sync = bool(task.do3_enabled and task.do3_mode == DO3_MODE_MIRROR_REWARD)
         else:
             profile = settings.behavioral_settings
             width_ms = profile.reward_pulse_period_ms
-            sync = profile.reward_sync_pulse_enabled
+        sync = False
         try:
             if self._pulse_test_stop.is_set():
                 return
@@ -1033,6 +1036,7 @@ class RecordingController(QtCore.QObject):
                     board_id="B2",
                     camera_pin_map=b2_pin_map,
                     output_only=(not b2_channels and not settings.secondary_piezo.enabled),
+                    enable_p2di_sync=True,
                 )
             if specs:
                 any_saving = any(
@@ -1376,6 +1380,7 @@ class RecordingController(QtCore.QObject):
         board_id: str = "B1",
         camera_pin_map: Mapping[int, int] | None = None,
         output_only: bool = False,
+        enable_p2di_sync: bool = False,
     ) -> HarpCameraController:
         port = settings.behavior_port if behavior_port is None else behavior_port
         piezo_cfg = settings.piezo if piezo is None else piezo
@@ -1391,6 +1396,7 @@ class RecordingController(QtCore.QObject):
             "board_id": board_id,
             "camera_pin_map": dict(camera_pin_map) if camera_pin_map is not None else None,
             "output_only": output_only,
+            "enable_p2di_sync": enable_p2di_sync,
         }
         for name, value in optional.items():
             if value is None and name == "camera_pin_map":
@@ -1438,6 +1444,9 @@ class RecordingController(QtCore.QObject):
                 )
             except Exception:
                 log.exception("Could not complete the final Harp DO3 marker")
+            if secondary_harp is not None:
+                # Allow B2's serial reader to capture B1's final DO3 falling edge on P2DI.
+                time.sleep(0.05)
         if secondary_harp is not None and started_perf is not None:
             try:
                 secondary_harp.stop_recording_outputs(
@@ -1740,6 +1749,31 @@ class RecordingController(QtCore.QObject):
             self._recording_started_wall = None
         self._runtime_tuning.exit()
         if finalize and session is not None:
+            if harp is not None:
+                b2_cam_channels = [
+                    cam.channel
+                    for cam in selected_cams
+                    if cam.resolved_trigger_port.startswith("B2:")
+                ]
+                try:
+                    clock_alignment = align_session_outputs(
+                        session,
+                        b1_harp=harp,
+                        b2_harp=secondary_harp,
+                        b2_camera_channels=b2_cam_channels,
+                    )
+                except Exception as exc:
+                    log.exception("Could not run post-recording clock alignment")
+                    clock_alignment = {
+                        "mode": "b1_b2_do3_p2di" if secondary_harp is not None else "b1_only",
+                        "reference_clock": "B1_harp_elapsed_s",
+                        "status": "error",
+                        "warning": f"Clock alignment failed: {exc}",
+                    }
+                summary["clock_alignment"] = clock_alignment
+                warning_msg = str(clock_alignment.get("warning") or "").strip()
+                if warning_msg:
+                    self.warning_message.emit(warning_msg)
             session.finish(summary)
         return summary
 

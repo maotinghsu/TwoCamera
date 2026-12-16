@@ -13,22 +13,22 @@ class TrialPhases:
         return time.perf_counter() - self._t0
 
     # ---- helpers ---------------------------------------------------------
-    def _state(self, trial: int, label: str, t: float) -> None:
-        # Harp board clock for this transition (latest collected board timestamp,
-        # like Bonsai's WithLatestTimestamp); None on backends without a board.
-        harp_t = None
-        getter = getattr(self.hw, "latest_harp_elapsed", None)
-        if callable(getter):
-            harp_t = getter()
+    def _state(self, trial: int, label: str, t: float, *, harp_t: Optional[float] = None) -> None:
+        if harp_t is None:
+            getter = getattr(self.hw, "latest_harp_elapsed", None)
+            if callable(getter):
+                harp_t = getter()
         self.session.log_state(trial, label, t, harp_elapsed_s=harp_t)
         self.bus.emit_type(EventType.STATE, trial=trial, state=label, t=t)
 
     def _present_stimulus(self, trial: int, sound_index: int) -> float:
         self.hw.check()
         t = self._elapsed()
-        self._state(trial, "Tone", t)
+        getter = getattr(self.hw, "latest_harp_elapsed", None)
+        harp_t = getter() if callable(getter) else None
+        self._state(trial, "Tone", t, harp_t=harp_t)
         self.hw.play_sound(sound_index)
-        self.session.log_sound(sound_index, t)
+        self.session.log_sound(sound_index, t, harp_elapsed_s=harp_t)
         self.bus.emit_type(EventType.STIMULUS, trial=trial,
                            sound_index=sound_index, label=f"Tone{sound_index}", t=t)
         return t

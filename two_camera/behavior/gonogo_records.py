@@ -37,3 +37,4 @@ class TrialRecord:
     response: Optional[Response] = None
     reaction_time_s: Optional[float] = None
     timestamp: float = 0.0
+    harp_elapsed_s: Optional[float] = None

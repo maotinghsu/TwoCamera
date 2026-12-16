@@ -131,15 +131,15 @@ def test_program_test_buttons_use_displayed_values_only(tmp_path):
         window._control_sound_id.setValue(14)
         window._control_sound_duration.setValue(0.5)
         window._test_control_sound_button.click()
-        window._sound_do3_mode.setCurrentIndex(window._sound_do3_mode.findData(SOUND_DO3_SOUND))
+        assert window._sound_do3_mode.isHidden()
         window._test_sound_button.click()
         window._test_control_sound_button.click()
         assert controller.calls == [
             ("p1", "COM5", 0.05),
             ("sound", "COM3", 12, 0.3, "COM5", False),
             ("sound", "COM3", 14, 0.5, "COM5", False),
-            ("sound", "COM3", 12, 0.3, "COM5", True),
-            ("sound", "COM3", 14, 0.5, "COM5", True),
+            ("sound", "COM3", 12, 0.3, "COM5", False),
+            ("sound", "COM3", 14, 0.5, "COM5", False),
         ]
         assert not window._do2_enabled.isChecked()
     finally:
@@ -157,11 +157,10 @@ def test_sound_control_and_do3_mode_gui_visibility_persistence_and_status(tmp_pa
         app.processEvents()
         # In alignment program, _sound_do3_mode is hidden.
         assert window._sound_do3_mode.isHidden()
-        assert window._do3_enabled.text() == "DO3 — Recording markers"
+        assert window._do3_enabled.text() == "DO3 — Alignment markers"
         window._program.setCurrentIndex(window._program.findData(PROGRAM_SOUND))
         app.processEvents()
-        assert not window._sound_do3_mode.isHidden()
-        assert window._sound_do3_mode.currentData() == SOUND_DO3_MARKERS
+        assert window._sound_do3_mode.isHidden()
         assert not window._do3_width.isHidden() and not window._do3_interval.isHidden()
         assert not window._test_sound_button.isHidden()
         assert not window._test_control_sound_button.isHidden()
@@ -171,7 +170,7 @@ def test_sound_control_and_do3_mode_gui_visibility_persistence_and_status(tmp_pa
         assert not window._control_sound_duration.isEnabled()
         assert not window._control_sound_trials.isEnabled()
         assert not window._sound_trial_order.isEnabled()
-        # Enable control sound and switch DO3 to Sound playback TTL.
+        # Enable control sound; DO3 remains strictly pure alignment markers.
         window._control_sound_enabled.setChecked(True)
         assert window._control_sound_id.isEnabled()
         assert window._control_sound_duration.isEnabled()
@@ -181,12 +180,11 @@ def test_sound_control_and_do3_mode_gui_visibility_persistence_and_status(tmp_pa
         window._control_sound_duration.setValue(1.25)
         window._control_sound_trials.setValue(4)
         window._sound_trial_order.setCurrentIndex(window._sound_trial_order.findData(SOUND_ORDER_ALTERNATING))
-        window._sound_do3_mode.setCurrentIndex(window._sound_do3_mode.findData(SOUND_DO3_SOUND))
         app.processEvents()
-        assert window._do3_enabled.text() == "DO3 — Sound TTL / markers"
-        assert window._do3_width.isHidden() and window._do3_interval.isHidden()
-        assert window._test_sound_button.text() == "Test Sound + DO3"
-        assert window._test_control_sound_button.text() == "Test Control Sound + DO3"
+        assert window._do3_enabled.text() == "DO3 — Alignment markers"
+        assert not window._do3_width.isHidden() and not window._do3_interval.isHidden()
+        assert window._test_sound_button.text() == "Test Sound"
+        assert window._test_control_sound_button.text() == "Test Control Sound"
         # Switching to Go/NoGo hides all sound trial controls while keeping sound port visible.
         window._program.setCurrentIndex(window._program.findData("gonogo"))
         app.processEvents()
@@ -208,11 +206,11 @@ def test_sound_control_and_do3_mode_gui_visibility_persistence_and_status(tmp_pa
                 "completed_infusion_trials": 1, "completed_control_trials": 4,
                 "state": "completed",
             },
-            "do3": {"enabled": True, "marker_mode": False,
-                    "pulse_counts": {"single": 5}, "pulse_total": 5},
+            "do3": {"enabled": True, "marker_mode": True,
+                    "pulse_counts": {"start": 1, "periodic": 1, "stop": 1}, "pulse_total": 3},
         })
         assert "missing start or stop" not in window._error.text()
-        assert "DO3 sound TTL: 5" in window._status.text()
+        assert "DO3 markers: 3" in window._status.text()
         assert "(infusion: 1, no infusion: 4)" in window._program_status.text()
         collected = window._collect_settings()
         assert collected.control_sound_enabled is True
@@ -220,7 +218,7 @@ def test_sound_control_and_do3_mode_gui_visibility_persistence_and_status(tmp_pa
         assert collected.control_sound_duration_s == 1.25
         assert collected.control_sound_trials == 4
         assert collected.sound_trial_order == SOUND_ORDER_ALTERNATING
-        assert collected.sound_do3_mode == SOUND_DO3_SOUND
+        assert collected.sound_do3_mode == SOUND_DO3_MARKERS
     finally:
         window.close()
         app.processEvents()
@@ -294,10 +292,11 @@ def test_random_reward_gui_profiles_controls_and_test_button(tmp_path):
         assert window._program.currentText() == "Random reward/infusion"
         assert not window._duration_widget.isEnabled()
         assert window._reward_box.isVisible() and window._trial_box.isVisible()
-        assert window._do2_enabled.isHidden() and window._do3_enabled.isHidden()
-        assert window._do3_width.isHidden() and window._do3_interval.isHidden()
+        assert window._do2_enabled.isHidden() and not window._do3_enabled.isHidden()
+        assert not window._do3_width.isHidden() and not window._do3_interval.isHidden()
         assert window._syringe_offset.isHidden() and window._do2_single_width.isHidden()
-        assert window._test_do2_button.isHidden() and window._test_do3_button.isHidden()
+        assert window._test_do2_button.isHidden() and not window._test_do3_button.isHidden()
+        assert window._test_delivery_button.text() == "Test delivery"
         assert window._reward_p0_width.isVisible() and window._reward_do2_width.isHidden()
         assert window._reward_p0_width.value() == 100
         assert window._reward_do2_width.value() == 15

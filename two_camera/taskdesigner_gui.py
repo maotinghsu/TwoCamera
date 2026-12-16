@@ -688,10 +688,11 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         for order in TRIAL_ORDERS:
             self._trial_order_combo.addItem(order)
 
-        self._do3_enabled_check = QtWidgets.QCheckBox("Enable DO3 recording sync/markers")
+        self._do3_enabled_check = QtWidgets.QCheckBox("Enable B1 DO3 alignment pulses")
         self._do3_mode_combo = QtWidgets.QComboBox()
         for mode_key, mode_label in DO3_TASK_MODES.items():
             self._do3_mode_combo.addItem(mode_label, mode_key)
+        self._do3_mode_combo.setVisible(False)
         self._do3_width_spin = QtWidgets.QSpinBox()
         self._do3_width_spin.setRange(1, 5000)
         self._do3_width_spin.setSuffix(" ms")
@@ -727,7 +728,6 @@ class TaskdesignerDialog(QtWidgets.QDialog):
         task_form.addRow("Post-trial tail", self._post_trial_spin)
         task_form.addRow("Trial order", self._trial_order_combo)
         task_form.addRow(self._do3_enabled_check)
-        task_form.addRow("DO3 mode", self._do3_mode_combo)
         task_form.addRow("DO3 pulse width", self._do3_width_spin)
         task_form.addRow("DO3 marker interval", self._do3_interval_spin)
         task_form.addRow("DO3 timing", self._do3_hardware_pwm_check)
@@ -839,7 +839,8 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             self._step_kind_combo.addItem(kind)
         self._step_output_combo = QtWidgets.QComboBox()
         for ch in ALL_TASK_OUTPUT_CHANNELS:
-            self._step_output_combo.addItem(ch, ch)
+            if ch != "DO3":
+                self._step_output_combo.addItem(ch, ch)
         self._step_sensor_combo = QtWidgets.QComboBox()
         for sensor in ANALOG_SENSOR_PORTS:
             self._step_sensor_combo.addItem(sensor, sensor)
@@ -1639,25 +1640,28 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             self._refresh_device_csv_editor(task)
 
             has_do3 = "DO3" in registered
+            has_b2 = task.uses_secondary_board
             has_adc0 = bool(registered & set(ANALOG_SENSOR_PORTS))
             has_sound = "Sound Card" in registered
 
-            self._do3_enabled_check.setChecked(task.do3_enabled)
-            self._do3_enabled_check.setEnabled(has_do3)
-            mode_idx = self._do3_mode_combo.findData(task.do3_mode)
+            self._do3_enabled_check.setChecked(True if has_b2 else task.do3_enabled)
+            self._do3_enabled_check.setEnabled(has_do3 and not has_b2)
+            self._do3_enabled_check.setToolTip(
+                "Required for B1 ↔ B2 clock alignment via B2 P2DI."
+                if has_b2
+                else "Periodic B1 DO3 alignment pulses (B1 DO3 is reserved for alignment)."
+            )
+            mode_idx = self._do3_mode_combo.findData(DO3_MODE_MARKERS)
             if mode_idx >= 0:
                 self._do3_mode_combo.setCurrentIndex(mode_idx)
             self._do3_width_spin.setValue(task.do3_pulse_width_ms)
             self._do3_interval_spin.setValue(task.do3_interval_s)
             self._do3_hardware_pwm_check.setChecked(bool(getattr(task, "do3_hardware_pwm", True)))
-            self._do3_mode_combo.setEnabled(has_do3 and task.do3_enabled)
-            self._do3_width_spin.setEnabled(has_do3 and task.do3_enabled)
-            self._do3_interval_spin.setEnabled(
-                has_do3 and task.do3_enabled and task.do3_mode == DO3_MODE_MARKERS
-            )
-            self._do3_hardware_pwm_check.setEnabled(
-                has_do3 and task.do3_enabled and task.do3_mode == DO3_MODE_MARKERS
-            )
+            do3_active = (has_do3 and task.do3_enabled) or has_b2
+            self._do3_mode_combo.setEnabled(False)
+            self._do3_width_spin.setEnabled(do3_active)
+            self._do3_interval_spin.setEnabled(do3_active)
+            self._do3_hardware_pwm_check.setEnabled(do3_active)
 
             self._lick_thresh_spin.setValue(task.lick_threshold_v)
             self._lick_debounce_spin.setValue(task.lick_debounce_ms)
@@ -2224,8 +2228,8 @@ class TaskdesignerDialog(QtWidgets.QDialog):
             initial_delay_s=float(self._initial_delay_spin.value()),
             post_trial_s=float(self._post_trial_spin.value()),
             trial_order=self._trial_order_combo.currentText(),
-            do3_enabled=self._do3_enabled_check.isChecked(),
-            do3_mode=str(self._do3_mode_combo.currentData() or DO3_MODE_MARKERS),
+            do3_enabled=(True if task.uses_secondary_board else self._do3_enabled_check.isChecked()),
+            do3_mode=DO3_MODE_MARKERS,
             do3_pulse_width_ms=int(self._do3_width_spin.value()),
             do3_interval_s=float(self._do3_interval_spin.value()),
             do3_hardware_pwm=self._do3_hardware_pwm_check.isChecked(),

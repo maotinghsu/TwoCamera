@@ -133,17 +133,22 @@ def program_settings(tmp_path, program=PROGRAM_P1, **changes):
 
 
 def controller_for(wire, sound_wire=None, **options):
+    from two_camera.harp import HarpPulseTester
+
     sound_ports = []
     def harp_factory(*args, **kwargs):
         return HarpCameraController(*args, **kwargs, serial_factory=lambda *a, **k: wire,
                                     clear_reply_timeout_s=0.05)
+    def pulse_test_factory(port, *, channel=2):
+        return HarpPulseTester(port, channel=channel, serial_factory=lambda *a, **k: wire)
     def sound_factory(port):
         sound_ports.append(port)
         assert port == "COM3"
         assert sound_wire is not None, "Sound Card must not open in other programs"
         return SoundCard(port, serial_factory=lambda *a, **k: sound_wire, reply_timeout_s=0.1)
+    kwargs = {"pulse_test_factory": pulse_test_factory, **options}
     return RecordingController(camera_factory=FakeCapture, harp_factory=harp_factory,
-                               sound_factory=sound_factory, **options), sound_ports
+                               sound_factory=sound_factory, **kwargs), sound_ports
 
 
 def rows(path, fields=None):
@@ -553,7 +558,6 @@ def test_runtime_trial_csv_failure_stops_all_outputs(tmp_path):
     {"control_sound_trials": 0},
     {"control_sound_trials": 1.5},
     {"sound_trial_order": "invalid_order"},
-    {"sound_do3_mode": "invalid_mode"},
 ])
 def test_control_sound_and_sound_do3_mode_validation(tmp_path, change):
     base = program_settings(tmp_path, PROGRAM_SOUND, control_sound_enabled=True,
@@ -562,9 +566,10 @@ def test_control_sound_and_sound_do3_mode_validation(tmp_path, change):
     assert not base.validate()
     bad = dataclasses.replace(base, **change)
     assert bad.validate()
-    # Control sound fields are ignored when control_sound_enabled is False (except sound_do3_mode).
-    if "sound_do3_mode" not in change:
-        assert not dataclasses.replace(bad, control_sound_enabled=False).validate()
+    # Legacy sound_do3_mode values are coerced to markers on load.
+    assert RecorderSettings.from_dict({"sound_do3_mode": SOUND_DO3_SOUND}).sound_do3_mode == SOUND_DO3_MARKERS
+    # Control sound fields are ignored when control_sound_enabled is False.
+    assert not dataclasses.replace(bad, control_sound_enabled=False).validate()
     # Sound settings are ignored in non-sound programs.
     assert not dataclasses.replace(bad, program=PROGRAM_P1).validate()
 
@@ -577,8 +582,10 @@ def test_sound_do3_ttl_relaxes_marker_post_trial_and_interval_rules(tmp_path):
                                sound_do3_mode=SOUND_DO3_MARKERS)
     assert any("DO3 marker interval" in e for e in markers.validate())
     assert any("Post-trial recording" in e for e in markers.validate())
+    # Sound DO3 TTL mirroring is disabled, so marker timing rules still apply.
     ttl = dataclasses.replace(markers, sound_do3_mode=SOUND_DO3_SOUND)
-    assert not ttl.validate()
+    assert any("DO3 marker interval" in e for e in ttl.validate())
+    assert any("Post-trial recording" in e for e in ttl.validate())
 
 
 @pytest.mark.parametrize("order, expected_schedule", [
@@ -696,7 +703,7 @@ def test_sound_trials_without_do2_log_completed_no_infusion_for_all_trials(tmp_p
 def test_sound_do3_ttl_mode_pulses_do3_on_paired_and_control_sounds_without_markers(tmp_path):
     profile = TrialSettings(initial_delay_s=0.02, total_trials=1, iti_min_s=0.02,
                             iti_max_s=0.02, syringe_offset_s=0.0,
-                            syringe_width_s=0.12, post_trial_s=0.02)
+                            syringe_width_s=0.12, post_trial_s=0.04)
     settings = program_settings(
         tmp_path, PROGRAM_SOUND, sound_trials=profile,
         sound_id=29, sound_duration_s=0.04,
@@ -704,6 +711,7 @@ def test_sound_do3_ttl_mode_pulses_do3_on_paired_and_control_sounds_without_mark
         control_sound_duration_s=0.03, control_sound_trials=1,
         sound_trial_order=SOUND_ORDER_INFUSION_FIRST,
         do2_enabled=True, do3_enabled=True,
+        do3_pulse_width_ms=10, do3_interval_s=0.14,
         sound_do3_mode=SOUND_DO3_SOUND,
     )
     wire, card = BehaviorWire(), SoundWire()
@@ -711,26 +719,19 @@ def test_sound_do3_ttl_mode_pulses_do3_on_paired_and_control_sounds_without_mark
     try:
         assert controller.start_recording(settings)
         wait_state(controller, ControllerState.RECORDING, timeout=4)
-        # While recording in sound TTL mode, DO3 bit (0x2000) is cleared in Reg 45.
-        assert wire.pulse_mask == 0x1018
+        # DO3 mirroring is disabled: DO3 keeps pure alignment markers (Reg 45 retains 0x2000).
+        assert (wire.pulse_mask & 0x2000) == 0x2000
         wait_state(controller, ControllerState.IDLE, timeout=5)
         folder, summary = finished(tmp_path)
         assert summary["result"] == "completed"
-        assert summary["do3"]["marker_mode"] is False
-        assert summary["do3"]["pulse_counts"] == {"single": 2}
+        assert summary["do3"]["marker_mode"] is True
         do3_rows = rows(folder / "DO3Pulses.csv")
-        assert len(do3_rows) == 2
-        assert all(r["pulse_type"] == "single" for r in do3_rows)
+        assert len(do3_rows) >= 2
+        assert all(r["pulse_type"] in ("start", "periodic", "stop") for r in do3_rows)
         do2_rows = rows(folder / "DO2Pulses.csv")
         assert len(do2_rows) == 1
         trial_rows = rows(folder / "Trials.csv", SOUND_TRIAL_COLUMNS)
         assert len(trial_rows) == 2
-        # DO3 falling edge on paired trial occurs at sound stop (~0.04s), while DO2 stays high (~0.12s).
-        assert float(do3_rows[0]["actual_width_ms"]) < float(do2_rows[0]["actual_width_ms"])
-        assert float(do3_rows[0]["rising_host_elapsed_s"]) == pytest.approx(
-            float(trial_rows[0]["sound_start_host_elapsed_s"]), abs=0.02)
-        assert float(do3_rows[1]["rising_host_elapsed_s"]) == pytest.approx(
-            float(trial_rows[1]["sound_start_host_elapsed_s"]), abs=0.02)
         # Reg 45 is restored after session close.
         assert wire.pulse_mask == 0x3018
         assert not any(wire.levels.values()) and not card.playing
@@ -738,21 +739,18 @@ def test_sound_do3_ttl_mode_pulses_do3_on_paired_and_control_sounds_without_mark
         controller.shutdown()
 
 
-@pytest.mark.parametrize("failure_mode", ["com3_play_drop", "do3_set_drop"])
-def test_sound_do3_ttl_failure_handling_and_cleanup(tmp_path, failure_mode):
+def test_sound_do3_ttl_failure_handling_and_cleanup(tmp_path):
     profile = TrialSettings(initial_delay_s=0.02, total_trials=1, iti_min_s=0.02,
                             iti_max_s=0.02, syringe_offset_s=0.0,
-                            syringe_width_s=0.2, post_trial_s=0.02)
+                            syringe_width_s=0.2, post_trial_s=0.04)
     settings = program_settings(
         tmp_path, PROGRAM_SOUND, sound_trials=profile,
         sound_duration_s=0.2, do2_enabled=True, do3_enabled=True,
+        do3_pulse_width_ms=10, do3_interval_s=0.1,
         sound_do3_mode=SOUND_DO3_SOUND,
     )
     wire, card = BehaviorWire(), SoundWire()
-    if failure_mode == "com3_play_drop":
-        card.drop_play = True
-    else:
-        wire.drop = (3, True)
+    card.drop_play = True
     controller, _ = controller_for(wire, card)
     try:
         assert controller.start_recording(settings)
@@ -764,13 +762,8 @@ def test_sound_do3_ttl_failure_handling_and_cleanup(tmp_path, failure_mode):
         trial_rows = rows(folder / "Trials.csv", SOUND_TRIAL_COLUMNS)
         assert len(trial_rows) == 1
         assert trial_rows[0]["status"] == "error_with_infusion"
-        if failure_mode == "com3_play_drop":
-            # DO3 must never be raised if COM3 Play fails to acknowledge.
-            assert not any(c == 3 and high for c, high, _ in wire.edges)
-            assert rows(folder / "DO3Pulses.csv") == []
-        else:
-            # When DO3 HIGH fails, sound and DO2 are immediately stopped and DO3 error is recorded.
-            assert summary["do3"]["error"]
+        # DO3 runs pure alignment markers and never emits "single" sound-mirror pulses.
+        assert all(r["pulse_type"] in ("start", "periodic", "stop") for r in rows(folder / "DO3Pulses.csv"))
     finally:
         controller.shutdown()
 
@@ -788,14 +781,11 @@ def test_test_sound_mirrors_do3_when_requested_including_shared_preview(tmp_path
     controller = RecordingController(camera_factory=FakeCapture, harp_factory=make_harp, sound_factory=make_sound)
     settings = program_settings(tmp_path, PROGRAM_SOUND)
     try:
-        # 1. Idle test with mirror_do3=True opens temporary Harp and pulses DO3.
+        # 1. Idle test never mirrors DO3 even when mirror_do3=True is passed.
         assert controller.test_sound("COM3", 30, 0.04, behavior_port="COM5", mirror_do3=True)
         wait_state(controller, ControllerState.IDLE)
-        assert len(wires) == 1 and wires[0].closed
-        assert [c for c, high, _ in wires[0].edges if high] == [3]
-        assert not any(wires[0].levels.values())
-        assert wires[0].pulse_mask == 0x3018
-        # 2. Shared-port Piezo Preview test with mirror_do3=True reuses COM5 without resetting stream.
+        assert len(wires) == 0
+        # 2. Shared-port Piezo Preview test succeeds without resetting stream or pulsing DO3.
         assert controller.start_preview(settings)
         wait_state(controller, ControllerState.PREVIEWING)
         preview_wire = wires[-1]
@@ -805,7 +795,7 @@ def test_test_sound_mirrors_do3_when_requested_including_shared_preview(tmp_path
         wait_state(controller, ControllerState.PREVIEWING)
         wait_until(lambda: controller.harp_snapshot().get("piezo", {}).get("sample_count") == 1)
         assert preview_wire.reset_count == resets
-        assert [c for c, high, _ in preview_wire.edges if high] == [3]
+        assert preview_wire.edges == []
         assert not any(preview_wire.levels.values())
         assert preview_wire.pulse_mask == 0x3018
     finally:

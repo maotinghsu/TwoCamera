@@ -396,17 +396,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._do2_enabled = QtWidgets.QCheckBox("DO2 — Syringe pulse")
         self._do2_enabled.setChecked(self._initial.do2_enabled)
-        self._do3_enabled = QtWidgets.QCheckBox("DO3 — Recording markers")
+        self._do3_enabled = QtWidgets.QCheckBox("DO3 — Alignment markers")
         self._do3_enabled.setChecked(self._initial.do3_enabled)
         self._sound_do3_mode = QtWidgets.QComboBox()
         for key, label in SOUND_DO3_MODES.items():
             self._sound_do3_mode.addItem(label, key)
         self._sound_do3_mode.setCurrentIndex(
-            max(0, self._sound_do3_mode.findData(self._initial.sound_do3_mode))
+            max(0, self._sound_do3_mode.findData(SOUND_DO3_MARKERS))
         )
-        self._sound_do3_mode.setToolTip(
-            "Choose periodic alignment markers or a DO3 TTL pulse matching each sound playback."
-        )
+        self._sound_do3_mode.setVisible(False)
 
         self._do3_width = QtWidgets.QSpinBox()
         self._do3_width.setRange(1, 60_000)
@@ -527,7 +525,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._reward_form.addRow("P0 pulse width", self._reward_p0_width)
         self._reward_form.addRow("DO2 pulse width", self._reward_do2_width)
         self._reward_form.addRow("ITI timing", self._reward_iti_mode)
-        reward_note = QtWidgets.QLabel("DO3 mirrors every delivery pulse with the same width.\nNo independent recording markers are sent.")
+        reward_note = QtWidgets.QLabel(
+            "Delivery pulses on P0/DO2 independently.\n"
+            "B1 DO3 sends pure periodic alignment markers."
+        )
         reward_note.setWordWrap(True)
         self._reward_form.addRow(reward_note)
         self._reward_output.currentIndexChanged.connect(self._update_delivery_controls)
@@ -614,6 +615,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     i, f"{name} (ON)" if enabled else name
                 )
             )
+            pwm_card.toggled.connect(self._update_output_controls)
             if pwm_card.isChecked():
                 self._b2_pwm_tabs.setTabText(tab_idx, f"{short_name} (ON)")
             self._b2_pwm_controls[ch] = pwm_card
@@ -678,7 +680,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._custom_post_trial_spin = self._seconds_control(0.0, 86_400.0, 5.0)
         self._custom_post_trial_spin.setDecimals(2)
-        self._custom_do3_check = QtWidgets.QCheckBox("Enable DO3 sync/markers")
+        self._custom_do3_check = QtWidgets.QCheckBox("Enable B1 DO3 alignment markers")
 
         self._custom_step_combo = QtWidgets.QComboBox()
         self._custom_step_output = QtWidgets.QComboBox()
@@ -895,7 +897,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._piezo_scroll = QtWidgets.QScrollArea()
         self._piezo_scroll.setWidgetResizable(True)
         self._piezo_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self._piezo_scroll.setMinimumSize(240, 140)
+        self._piezo_scroll.setMinimumSize(240, 115)
         self._piezo_scroll.setWidget(self._piezo_container)
         self._camera_panels = {}
         for channel in (0, 1):
@@ -949,7 +951,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_sound_button.clicked.connect(self._test_sound)
         self._test_control_sound_button = QtWidgets.QPushButton("Test Control Sound")
         self._test_control_sound_button.clicked.connect(self._test_control_sound)
-        self._test_delivery_button = QtWidgets.QPushButton("Test delivery + DO3")
+        self._test_delivery_button = QtWidgets.QPushButton("Test delivery")
         self._test_delivery_button.clicked.connect(self._test_delivery_pulse)
         for button in (
             self._preview_button,
@@ -1276,12 +1278,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self._reward_box.setVisible(is_reward)
         self._syringe_offset.setVisible(not is_reward)
         self._trial_form.labelForField(self._syringe_offset).setVisible(not is_reward)
-        for widget in (self._do2_enabled, self._do3_enabled, self._do2_single_width,
-                       self._do3_width, self._do3_interval, self._do3_hardware_pwm, self._do3_timing_hint):
+        for widget in (self._do2_enabled, self._do2_single_width):
             widget.setVisible(not is_reward)
             label = self._session_form.labelForField(widget)
             if label is not None:
                 label.setVisible(not is_reward)
+        for widget in (self._do3_enabled, self._do3_width, self._do3_interval,
+                       self._do3_hardware_pwm, self._do3_timing_hint):
+            widget.setVisible(not is_custom)
+            label = self._session_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(not is_custom)
+        self._sound_do3_mode.setVisible(False)
+        mode_label = self._session_form.labelForField(self._sound_do3_mode)
+        if mode_label is not None:
+            mode_label.setVisible(False)
         self._p1_box.setVisible(program == PROGRAM_P1)
         self._sound_box.setVisible(program == PROGRAM_SOUND)
         self._duration_widget.setEnabled(not is_trial and not is_custom)
@@ -1296,7 +1307,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test_control_sound_button.setVisible(program == PROGRAM_SOUND)
         self._test_delivery_button.setVisible(is_reward)
         self._test_do2_button.setVisible(not is_reward)
-        self._test_do3_button.setVisible(not is_reward)
+        self._test_do3_button.setVisible(not is_custom)
         self._update_sound_controls()
         self._update_output_controls()
         for key, editor in self._behavior_editors.items():
@@ -1350,15 +1361,23 @@ class MainWindow(QtWidgets.QMainWindow):
             if label is not None:
                 label.setVisible(not behavioral and not is_custom)
         if behavioral or is_custom:
-            for widget in (self._do2_enabled, self._do3_enabled, self._sound_do3_mode, self._do2_single_width,
-                           self._do3_width, self._do3_interval, self._do3_hardware_pwm, self._do3_timing_hint,
+            for widget in (self._do2_enabled, self._sound_do3_mode, self._do2_single_width,
                            self._do2_single_delay, self._duration_widget):
                 widget.hide()
                 label = self._session_form.labelForField(widget)
                 if label:
                     label.hide()
             self._test_do2_button.hide()
-            self._test_do3_button.hide()
+            if is_custom:
+                for widget in (self._do3_enabled, self._do3_width, self._do3_interval,
+                               self._do3_hardware_pwm, self._do3_timing_hint):
+                    widget.hide()
+                    label = self._session_form.labelForField(widget)
+                    if label:
+                        label.hide()
+                self._test_do3_button.hide()
+            else:
+                self._test_do3_button.show()
         else:
             self._duration_widget.show()
             self._session_form.labelForField(self._duration_widget).show()
@@ -1477,7 +1496,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     SECONDARY_TASK_OUTPUT_CHANNELS if sec_enabled else ()
                 )
             triggers = self._active_camera_trigger_ports()
-            channels = tuple(ch for ch in pool if ch not in triggers)
+            channels = tuple(ch for ch in pool if ch not in triggers and ch != "DO3")
             self._custom_step_output.clear()
             for ch in channels:
                 self._custom_step_output.addItem(
@@ -1699,7 +1718,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 int(step.sound_slot),
                 float(step.duration_ms) / 1000.0,
                 behavior_port=settings.behavior_port,
-                mirror_do3=settings.sound_do3_ttl,
+                mirror_do3=False,
             )
         elif step.kind in ("Optical train", "TTL pulse", "Reward"):
             if step.output == "P0":
@@ -1904,6 +1923,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._secondary_piezo_enabled = checked
         self._set_secondary_piezo_visual_enabled(checked)
+        self._update_output_controls()
         self._last_text_refresh_perf = 0.0
 
     def _update_secondary_piezo_panel_visibility(self) -> None:
@@ -1977,6 +1997,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._camera_mode.setEnabled(any_camera)
         if hasattr(self, "_video_encoder"):
             self._video_encoder.setEnabled(any_camera and any_saving)
+        self._update_output_controls()
+
+    def _is_b2_active_in_ui(self, program: str | None = None) -> bool:
+        prog = program if program is not None else (
+            self._program.currentData() if hasattr(self, "_program") else self._initial.program
+        )
+        if hasattr(self, "_secondary_piezo_panel") and self._secondary_piezo_panel.isChecked():
+            return True
+        if hasattr(self, "_camera_controls"):
+            for card in self._camera_controls.values():
+                cam = card.value()
+                if cam.enabled and cam.resolved_trigger_port.startswith("B2:"):
+                    return True
+        if prog == PROGRAM_OPTICAL and hasattr(self, "_b2_pwm_controls"):
+            if any(card.isChecked() for card in self._b2_pwm_controls.values()):
+                return True
+        custom_task = self._active_custom_task(prog)
+        if custom_task is not None and custom_task.uses_secondary_board:
+            return True
+        return False
 
     @QtCore.Slot()
     def _update_sound_controls(self, *_args) -> None:
@@ -2014,48 +2054,68 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.Slot()
     def _update_output_controls(self, *_args) -> None:
         program = self._program.currentData() if hasattr(self, "_program") else self._initial.program
-        is_sound = program == PROGRAM_SOUND
         is_reward = program == PROGRAM_RANDOM_REWARD
         is_custom = self._is_custom_program(program)
-        behavioral = program in (PROGRAM_GONOGO, PROGRAM_AUDITORY)
-        sound_ttl = is_sound and self._sound_do3_mode.currentData() == SOUND_DO3_SOUND
-        self._do3_enabled.setText(
-            "DO3 — Sound TTL / markers" if is_sound else "DO3 — Recording markers"
-        )
+        b2_active = self._is_b2_active_in_ui(program)
+        self._do3_enabled.setText("DO3 — Alignment markers")
+        if is_custom and hasattr(self, "_custom_do3_check"):
+            if b2_active:
+                blocker = QtCore.QSignalBlocker(self._custom_do3_check)
+                self._custom_do3_check.setChecked(True)
+                del blocker
+                self._custom_do3_check.setEnabled(False)
+                self._custom_do3_check.setToolTip("Required for B1 ↔ B2 clock alignment via B2 P2DI.")
+            else:
+                self._custom_do3_check.setEnabled(True)
+                self._custom_do3_check.setToolTip("Periodic B1 DO3 alignment markers.")
+        if b2_active and not is_custom:
+            blocker = QtCore.QSignalBlocker(self._do3_enabled)
+            self._do3_enabled.setChecked(True)
+            del blocker
+            self._do3_enabled.setEnabled(False)
+            self._do3_enabled.setToolTip("Required for B1 ↔ B2 clock alignment via B2 P2DI.")
+        else:
+            self._do3_enabled.setEnabled(True)
+            self._do3_enabled.setToolTip("Periodic B1 DO3 alignment pulses.")
         if hasattr(self, "_session_form"):
-            self._sound_do3_mode.setVisible(is_sound)
+            self._sound_do3_mode.setVisible(False)
             mode_label = self._session_form.labelForField(self._sound_do3_mode)
             if mode_label is not None:
-                mode_label.setVisible(is_sound)
-            show_markers = not is_reward and not behavioral and not is_custom and not sound_ttl
-            for widget in (self._do3_width, self._do3_interval, self._do3_hardware_pwm, self._do3_timing_hint):
+                mode_label.setVisible(False)
+            show_markers = not is_custom
+            for widget in (self._do3_enabled, self._do3_width, self._do3_interval,
+                           self._do3_hardware_pwm, self._do3_timing_hint):
                 widget.setVisible(show_markers)
                 label = self._session_form.labelForField(widget)
                 if label is not None:
                     label.setVisible(show_markers)
-        self._sound_do3_mode.setEnabled(self._do3_enabled.isChecked())
-        self._do3_width.setEnabled(self._do3_enabled.isChecked() and not sound_ttl)
-        self._do3_interval.setEnabled(self._do3_enabled.isChecked() and not sound_ttl)
-        self._do3_hardware_pwm.setEnabled(self._do3_enabled.isChecked() and not sound_ttl)
+        do3_on = self._do3_enabled.isChecked()
+        self._sound_do3_mode.setEnabled(False)
+        self._do3_width.setEnabled(do3_on)
+        self._do3_interval.setEnabled(do3_on)
+        self._do3_hardware_pwm.setEnabled(do3_on)
         if hasattr(self, "_do3_timing_hint"):
-            if not self._do3_enabled.isChecked() or sound_ttl:
+            if not do3_on:
                 self._do3_timing_hint.setText("")
             else:
                 pwm = do3_pwm_params(self._do3_interval.value(), self._do3_width.value()) if self._do3_hardware_pwm.isChecked() else None
-                if pwm is not None:
-                    self._do3_timing_hint.setText(f"MCU Hardware PWM ({pwm[0]} Hz, {pwm[1]}% duty)")
-                else:
-                    self._do3_timing_hint.setText("PC interval + MCU hardware pulse width (PulseDO3)")
+                base_hint = (
+                    f"MCU Hardware PWM ({pwm[0]} Hz, {pwm[1]}% duty)"
+                    if pwm is not None
+                    else "PC interval + MCU hardware pulse width (PulseDO3)"
+                )
+                if b2_active:
+                    base_hint = f"{base_hint} · Required for B1 ↔ B2 alignment (B2 P2DI)"
+                self._do3_timing_hint.setText(base_hint)
         self._do2_single_delay.setEnabled(self._do2_enabled.isChecked())
         self._do2_single_width.setEnabled(self._do2_enabled.isChecked())
         if hasattr(self, "_syringe_offset"):
             self._syringe_offset.setEnabled(self._do2_enabled.isChecked())
         if hasattr(self, "_test_do3_button"):
-            self._test_do3_button.setVisible(not is_reward and not behavioral and not is_custom and not sound_ttl)
+            self._test_do3_button.setVisible(not is_custom)
         if hasattr(self, "_test_sound_button"):
-            suffix = " + DO3" if (sound_ttl and self._do3_enabled.isChecked()) else ""
-            self._test_sound_button.setText(f"Test Sound{suffix}")
-            self._test_control_sound_button.setText(f"Test Control Sound{suffix}")
+            self._test_sound_button.setText("Test Sound")
+            self._test_control_sound_button.setText("Test Control Sound")
 
     def _test_optical_pulse(self, channel: str) -> None:
         settings = self._collect_settings()
@@ -2164,7 +2224,7 @@ class MainWindow(QtWidgets.QMainWindow):
             settings.sound_id,
             settings.sound_duration_s,
             behavior_port=settings.behavior_port,
-            mirror_do3=settings.sound_do3_ttl,
+            mirror_do3=False,
         ):
             save_settings(settings, self._settings_path)
 
@@ -2176,7 +2236,7 @@ class MainWindow(QtWidgets.QMainWindow):
             settings.control_sound_id,
             settings.control_sound_duration_s,
             behavior_port=settings.behavior_port,
-            mirror_do3=settings.sound_do3_ttl,
+            mirror_do3=False,
         ):
             save_settings(settings, self._settings_path)
 

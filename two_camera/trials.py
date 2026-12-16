@@ -28,7 +28,14 @@ from .settings import (
     RecorderSettings,
 )
 
-TRIAL_COLUMNS = ["start_host_elapsed_s", "end_host_elapsed_s", "preceding_iti_s", "status"]
+TRIAL_COLUMNS = [
+    "start_host_elapsed_s",
+    "end_host_elapsed_s",
+    "preceding_iti_s",
+    "status",
+    "start_harp_elapsed_s",
+    "end_harp_elapsed_s",
+]
 SOUND_TRIAL_COLUMNS = [
     "sound_id",
     "start_host_elapsed_s",
@@ -37,7 +44,21 @@ SOUND_TRIAL_COLUMNS = [
     "sound_stop_host_elapsed_s",
     "preceding_iti_s",
     "status",
+    "start_harp_elapsed_s",
+    "end_harp_elapsed_s",
+    "sound_start_harp_elapsed_s",
+    "sound_stop_harp_elapsed_s",
 ]
+
+
+def _format_harp_time(harp: Any, perf: float | None) -> str:
+    if perf is None or harp is None:
+        return ""
+    fn = getattr(harp, "host_to_harp_elapsed", None)
+    if not callable(fn):
+        return ""
+    val = fn(perf)
+    return "" if val is None else f"{float(val):.6f}"
 
 
 def build_sound_trial_schedule(settings: RecorderSettings, *, shuffle=None) -> list[bool]:
@@ -73,62 +94,12 @@ def play_sound_with_optional_do3(
     sound_id: int,
     duration_s: float,
     cancel: threading.Event,
-    mirror_do3: bool,
+    mirror_do3: bool = False,
     record_do3: bool = True,
 ) -> dict[str, Any]:
-    """Play a stored Sound Card clip and optionally mirror its window on Harp DO3."""
-    if not mirror_do3 or harp is None:
-        return sound.play(sound_id, duration_s, cancel)
-    do3_rising: float | None = None
-    do3_falling: float | None = None
-
-    def on_started() -> None:
-        nonlocal do3_rising
-        try:
-            do3_rising = harp.set_do3_sound_ttl(True, stop_event=cancel)
-        except Exception as exc:
-            harp.record_do3_sound_error(exc)
-            raise
-
-    def on_stopped(completed: bool) -> None:
-        nonlocal do3_falling
-        failure: Exception | None = None
-        if do3_rising is not None or getattr(harp, "_do3_prepared", False):
-            try:
-                do3_falling = harp.set_do3_sound_ttl(False)
-            except Exception as exc:
-                failure = exc
-                harp.record_do3_sound_error(exc)
-        try:
-            harp.finish_do3_sound_ttl(
-                do3_rising,
-                do3_falling,
-                completed=completed and failure is None,
-                record_pulses=record_do3,
-            )
-        except Exception as exc:
-            failure = failure or exc
-            harp.record_do3_sound_error(exc)
-        if failure is not None:
-            raise failure
-
-    result = sound.play(
-        sound_id,
-        duration_s,
-        cancel,
-        on_started=on_started,
-        on_stopped=on_stopped,
-    )
-    sound_edges = result.get("sound_edges") or result.get("edges") or (None, None)
-    edges = result.get("edges")
-    if edges is not None and do3_rising is not None and do3_falling is not None:
-        edges = (min(edges[0], do3_rising), max(edges[1], do3_falling))
-    return {
-        **result,
-        "edges": edges,
-        "sound_edges": sound_edges,
-        "do3_edges": (do3_rising, do3_falling) if do3_rising is not None else None,
-    }
+    """Play a stored Sound Card clip (B1 DO3 mirroring is permanently disabled)."""
+    del harp, mirror_do3, record_do3
+    return sound.play(sound_id, duration_s, cancel)
 
 
 class TrialCoordinator:
@@ -391,12 +362,18 @@ class TrialCoordinator:
                         f"{sound_falling - self._t0:.6f}" if sound_falling is not None else "",
                         f"{preceding_iti:.6f}",
                         status,
+                        _format_harp_time(self.harp, start),
+                        _format_harp_time(self.harp, end),
+                        _format_harp_time(self.harp, sound_rising),
+                        _format_harp_time(self.harp, sound_falling),
                     ])
                 else:
                     self._writer.writerow([
                         f"{start - self._t0:.6f}" if start is not None else "",
                         f"{end - self._t0:.6f}", f"{preceding_iti:.6f}",
                         base_status,
+                        _format_harp_time(self.harp, start),
+                        _format_harp_time(self.harp, end),
                     ])
                 self._file.flush()
                 with self._lock:

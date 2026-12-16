@@ -32,6 +32,7 @@ from two_camera.settings import (
 from two_camera.sound import SoundCard
 from two_camera.taskdesigner import (
     ALL_BOARD_PORTS,
+    DO3_MODE_MARKERS,
     DO3_MODE_MIRROR_REWARD,
     SECONDARY_REGISTERABLE_PORTS,
     CustomTaskDefinition,
@@ -249,7 +250,9 @@ def test_custom_task_end_to_end_simulated_hardware(tmp_path):
         seed=1,
         post_trial_s=0.03,
         do3_enabled=True,
-        do3_mode=DO3_MODE_MIRROR_REWARD,
+        do3_mode=DO3_MODE_MARKERS,
+        do3_pulse_width_ms=10,
+        do3_interval_s=0.1,
         lick_threshold_v=0.1,
         lick_debounce_ms=5.0,
         steps=(
@@ -310,7 +313,7 @@ def test_custom_task_end_to_end_simulated_hardware(tmp_path):
         assert any(r["event_kind"] == "RewardCommand" for r in event_rows)
         assert any(r["event_kind"] == "Marker" for r in event_rows)
         assert summary["p0"]["pulse_total"] >= 2
-        assert summary["do3"]["pulse_total"] >= 2
+        assert summary["do3"]["pulse_total"] >= 1
         assert summary["p1"]["pulse_total"] == 2
         assert summary["trials"]["completed_trials"] == 2
     finally:
@@ -436,7 +439,7 @@ def test_wait_prolong_on_lick_and_gonogo_roles_and_catch(tmp_path):
         trials=3,
         trial_order="Fixed",
         randomize_seed=True,
-        do3_mode=DO3_MODE_MIRROR_REWARD,
+        do3_mode=DO3_MODE_MARKERS,
         do3_pulse_width_ms=10,
         do3_interval_s=0.2,
         post_trial_s=0.05,
@@ -664,7 +667,7 @@ def test_port_first_pipeline_register_ports_and_design_protocol(tmp_path):
 
         assert allowed_channels_for_kind("Reward", dialog.current_task().registered_ports) == ("P0", "DO2")
         opt_allowed = allowed_channels_for_kind("Optical train", dialog.current_task().registered_ports)
-        assert "P2 DO" in opt_allowed and "DO2" in opt_allowed and "DO3" in opt_allowed
+        assert "P2 DO" in opt_allowed and "DO2" in opt_allowed and "DO3" not in opt_allowed
 
         # Build starter flow from currently registered ports -> optical train + piezo + reward, no sound
         dialog._scaffold_from_ports_btn.click()
@@ -674,12 +677,12 @@ def test_port_first_pipeline_register_ports_and_design_protocol(tmp_path):
         assert any(s.kind == "Optical train" and s.output == "P2 DO" for s in scaffolded.steps)
         assert not scaffolded.uses_sound
 
-        # Inspect Optical train step output combo includes P2 DO and DO0–DO3
+        # Inspect Optical train step output combo includes P2 DO and DO0–DO2 (B1 DO3 reserved)
         opt_idx = next(i for i, s in enumerate(scaffolded.steps) if s.kind == "Optical train")
         dialog._select_step_index(opt_idx)
         app.processEvents()
         opt_outputs = [dialog._step_output_combo.itemText(i) for i in range(dialog._step_output_combo.count())]
-        assert "P2 DO" in opt_outputs and "DO2" in opt_outputs and "DO3" in opt_outputs
+        assert "P2 DO" in opt_outputs and "DO2" in opt_outputs and "DO3" not in opt_outputs
 
         # Unregistering an active port surfaces clear validation errors and Not Registered table status
         dialog._port_cards["P2 DO"].click()

@@ -20,6 +20,7 @@ from typing import Any
 
 import numpy as np
 
+from .alignment import HarpEdgeRecord
 from .runtime_tuning import configure_serial_buffers, is_high_res_timer_active
 from .session import RecordingSession
 from .settings import (
@@ -46,7 +47,6 @@ from .settings import (
     led_voltage_to_current_ma,
 )
 from .outputs import (
-    MirroredPulseOutput,
     PulseCancelledBeforeSend,
     PulseOutput,
     PulseTrainOutput,
@@ -70,6 +70,7 @@ class Reg(enum.IntEnum):
     FIRMWARE_MAJOR = 6
     FIRMWARE_MINOR = 7
     OPERATION_CONTROL = 10
+    DIGITAL_INPUT_STATE = 32
     OUTPUT_SET = 34
     OUTPUT_CLEAR = 35
     PORT_DIO_STATE = 43
@@ -138,9 +139,13 @@ class PwmOutputs(enum.IntFlag):
 
 
 class CameraEvents(enum.IntFlag):
+    PORT_DI = 0x01
     ANALOG_DATA = 0x04
     CAMERA0 = 0x08
     CAMERA1 = 0x10
+
+
+P2_DI_BIT = 0x04
 
 
 class DigitalOutputs(enum.IntFlag):
@@ -238,9 +243,14 @@ def output_mask(channels: set[int] | tuple[int, ...]) -> int:
 
 
 def event_mask(
-    channels: set[int] | tuple[int, ...], *, include_piezo: bool = False
+    channels: set[int] | tuple[int, ...],
+    *,
+    include_piezo: bool = False,
+    include_port_di: bool = False,
 ) -> int:
     mask = int(CameraEvents.ANALOG_DATA) if include_piezo else 0
+    if include_port_di:
+        mask |= int(CameraEvents.PORT_DI)
     if 0 in channels:
         mask |= int(CameraEvents.CAMERA0)
     if 1 in channels:
@@ -505,6 +515,7 @@ class HarpCameraController:
         output_only: bool = False,
         board_id: str = "B1",
         camera_pin_map: Mapping[int, int] | None = None,
+        enable_p2di_sync: bool = False,
     ) -> None:
         selected = tuple(sorted(set(int(channel) for channel in channels)))
         piezo_settings = piezo or PiezoSettings(enabled=False)
@@ -531,6 +542,18 @@ class HarpCameraController:
         self.piezo = piezo_settings
         self._camera_events = bool(camera_events and selected)
         self._output_only = output_only
+        self._enable_p2di_sync = bool(enable_p2di_sync and session is not None)
+        self._original_enable_encoders: int | None = None
+        self._p2di_encoder_cleared = False
+        self._p2di_encoder_restored = False
+        self._p2di_file: Any | None = None
+        self._p2di_writer: Any | None = None
+        self._p2di_last_flush = 0.0
+        self._last_p2di_high: bool | None = None
+        self._p2di_events: list[HarpEdgeRecord] = []
+        self._host_harp_anchors: list[tuple[float, float]] = []
+        self._last_anchor_perf = -1.0
+        self._last_reply_harp_elapsed: dict[tuple[Any, ...], float] = {}
         self._p1_prepared = False
         self._p1_original_pulse_mask: int | None = None
         self._do3_prepared = False
@@ -618,19 +641,19 @@ class HarpCameraController:
             else None
         )
         self._behavioral = reward_test_sync is not None or (session is not None and settings.is_behavioral)
-        self._reward_sync = reward_test_sync if reward_test_sync is not None else (self._behavioral and settings.behavioral_settings.reward_sync_pulse_enabled)
+        self._reward_sync = False
         self._trial_program = session is not None and settings.is_trial_program
         self._random_reward = session is not None and settings.program == PROGRAM_RANDOM_REWARD
-        self._sound_do3_ttl = session is not None and settings.sound_do3_ttl
+        self._sound_do3_ttl = False
         if self._custom_task is not None:
             used = self._custom_task.used_channels_for_board(self.board_id)
             marker_do3 = (
-                self._custom_task.uses_independent_do3_markers
+                bool(settings.task_do3_enabled)
                 if self.board_id == "B1"
                 else False
             )
             direct_do3 = (
-                self._custom_task.uses_direct_do3
+                False
                 if self.board_id == "B1"
                 else (3 in used)
             )
@@ -668,21 +691,36 @@ class HarpCameraController:
                     self._write_output_level,
                     enabled=("do0" in used and 0 not in self.channels),
                     width_s=0.1,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
                 "do1": PulseOutput(
                     "do1",
                     self._write_output_level,
                     enabled=("do1" in used and 1 not in self.channels),
                     width_s=0.1,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
                 0: PulseOutput(
                     0,
                     self._write_output_level,
                     enabled=(True if self.board_id == "B1" else (0 in used)),
                     width_s=0.04,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
-                1: PulseOutput(1, self._write_output_level, enabled=(1 in used), width_s=0.1),
-                2: PulseOutput(2, self._write_output_level, enabled=(2 in used), width_s=1.0),
+                1: PulseOutput(
+                    1,
+                    self._write_output_level,
+                    enabled=(1 in used),
+                    width_s=0.1,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
+                ),
+                2: PulseOutput(
+                    2,
+                    self._write_output_level,
+                    enabled=(2 in used),
+                    width_s=1.0,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
+                ),
                 3: PulseOutput(
                     3,
                     self._write_output_level,
@@ -699,26 +737,31 @@ class HarpCameraController:
                         if do3_pwm is not None
                         else None
                     ),
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
                 P2_DO: PulseTrainOutput(
                     P2_DO,
                     self._write_output_level,
                     PulseTrainSettings(enabled=(P2_DO in used)),
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
                 P2_DIO: PulseTrainOutput(
                     P2_DIO,
                     self._write_output_level,
                     PulseTrainSettings(enabled=(P2_DIO in used)),
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
                 LED0: PulseTrainOutput(
                     LED0,
                     self._write_output_level,
                     PulseTrainSettings(enabled=(LED0 in used), voltage_v=first_led0_v),
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
                 LED1: PulseTrainOutput(
                     LED1,
                     self._write_output_level,
                     PulseTrainSettings(enabled=(LED1 in used), voltage_v=first_led1_v),
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
             }
             for b2_ch in B2_PWM_CHANNELS:
@@ -726,6 +769,7 @@ class HarpCameraController:
                     lambda active, ch=b2_ch: self._write_pwm_level(ch, active),
                     PwmBurstSettings(enabled=False),
                     channel=b2_ch,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 )
         else:
             is_b2_optical = (
@@ -737,42 +781,42 @@ class HarpCameraController:
             p1_width_s = settings.p1_pulse_width_ms / 1000
             do2_enabled = (not is_b2_optical) and session is not None and settings.task_do2_enabled
             do2_width_s = settings.syringe_width_s
-            do3_enabled = (not is_b2_optical) and session is not None and settings.task_do3_enabled
-            do3_marker = not self._sound_do3_ttl
-            do3_width_s = (
-                settings.sound_duration_s
-                if self._sound_do3_ttl
-                else settings.task_do3_width_ms / 1000.0
-            )
+            do3_enabled = (self.board_id != "B2") and session is not None and settings.task_do3_enabled
+            do3_marker = True
+            do3_width_s = settings.task_do3_width_ms / 1000.0
             do3_pwm = (
                 do3_pwm_params(settings.task_do3_interval_s, settings.task_do3_width_ms)
                 if (
                     do3_enabled
-                    and do3_marker
-                    and not self._random_reward
-                    and not self._behavioral
                     and settings.task_do3_hardware_pwm
                 )
                 else None
             )
             do3_hw_pulse = bool(
                 do3_enabled
-                and do3_marker
                 and do3_pwm is None
-                and not self._random_reward
-                and not self._behavioral
                 and hw_pulse_width_ms(do3_width_s) is not None
             )
             self._outputs = {
-                "do0": PulseOutput("do0", self._write_output_level, enabled=False, width_s=0.1),
-                "do1": PulseOutput("do1", self._write_output_level, enabled=False, width_s=0.1),
-                0: PulseOutput(0, self._write_output_level, enabled=False,
-                               width_s=settings.random_reward.p0_width_ms / 1000),
+                "do0": PulseOutput(
+                    "do0", self._write_output_level, enabled=False, width_s=0.1,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
+                ),
+                "do1": PulseOutput(
+                    "do1", self._write_output_level, enabled=False, width_s=0.1,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
+                ),
+                0: PulseOutput(
+                    0, self._write_output_level, enabled=False,
+                    width_s=settings.random_reward.p0_width_ms / 1000,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
+                ),
                 1: PulseOutput(
                     1, self._write_output_level,
                     enabled=p1_enabled,
                     width_s=p1_width_s,
                     hardware_pulse=bool(p1_enabled and hw_pulse_width_ms(p1_width_s) is not None),
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
                 2: PulseOutput(
                     2, self._write_output_level,
@@ -784,6 +828,7 @@ class HarpCameraController:
                         and not self._random_reward
                         and hw_pulse_width_ms(do2_width_s) is not None
                     ),
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
                 3: PulseOutput(
                     3, self._write_output_level,
@@ -800,6 +845,7 @@ class HarpCameraController:
                         if do3_pwm is not None
                         else None
                     ),
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 ),
             }
             for channel in OPTICAL_CHANNELS:
@@ -818,6 +864,7 @@ class HarpCameraController:
                     self._write_output_level,
                     profile,
                     hardware_pulse=hw_pulse,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 )
             for b2_ch in B2_PWM_CHANNELS:
                 b2_profile = (
@@ -829,19 +876,15 @@ class HarpCameraController:
                     lambda active, ch=b2_ch: self._write_pwm_level(ch, active),
                     b2_profile,
                     channel=b2_ch,
+                    resolve_harp_time=self._resolve_output_harp_elapsed,
                 )
-        self._delivery: MirroredPulseOutput | None = None
+        self._delivery: PulseOutput | None = None
         if self._random_reward:
             channel = settings.random_reward.channel
             deliv_hw = hw_pulse_width_ms(settings.random_reward.width_s) is not None
             self._outputs[2].enabled = channel == 2
-            self._outputs[3] = PulseOutput(
-                3, self._write_output_level, enabled=True,
-                width_s=settings.random_reward.width_s, marker_mode=False,
-                hardware_pulse=deliv_hw,
-            )
             self._delivery = self._make_delivery_output(
-                channel, settings.random_reward.width_s, self._outputs[3],
+                channel, settings.random_reward.width_s,
                 hardware_pulse=deliv_hw,
             )
             self._outputs[channel] = self._delivery
@@ -850,11 +893,8 @@ class HarpCameraController:
             width = settings.behavioral_settings.reward_pulse_period_ms / 1000
             rew_hw = hw_pulse_width_ms(width) is not None
             self._outputs[1].enabled = self._outputs[2].enabled = False
-            self._outputs[3] = PulseOutput(3, self._write_output_level,
-                enabled=self._reward_sync, width_s=width, marker_mode=False,
-                hardware_pulse=bool(self._reward_sync and rew_hw))
             self._delivery = self._make_delivery_output(
-                0, width, self._outputs[3], sync=self._reward_sync, hardware_pulse=rew_hw,
+                0, width, hardware_pulse=rew_hw,
             )
             self._outputs[0] = self._delivery
         self.reader_error = ""
@@ -871,6 +911,76 @@ class HarpCameraController:
     def piezo_sample_count(self) -> int:
         with self._state_lock:
             return self._piezo_sample_count
+
+    @property
+    def harp_offset(self) -> float | None:
+        with self._state_lock:
+            return self._harp_offset
+
+    @property
+    def host_harp_anchors(self) -> list[tuple[float, float]]:
+        with self._state_lock:
+            return list(self._host_harp_anchors)
+
+    @property
+    def p2di_events(self) -> list[HarpEdgeRecord]:
+        with self._state_lock:
+            return list(self._p2di_events)
+
+    @property
+    def do3_alignment_edges(self) -> list[HarpEdgeRecord]:
+        return self._outputs[3].alignment_edges
+
+    @property
+    def output_log_paths(self) -> list[Any]:
+        return [out.log_path for out in self._outputs.values() if getattr(out, "log_path", None) is not None]
+
+    def _record_anchor_locked(self, host_elapsed: float, elapsed: float, *, force: bool = False) -> None:
+        if len(self._host_harp_anchors) >= 4096 and not force:
+            return
+        if not force and self._last_anchor_perf >= 0.0 and (host_elapsed - self._last_anchor_perf) < 0.1:
+            return
+        self._last_anchor_perf = host_elapsed
+        self._host_harp_anchors.append((float(host_elapsed), float(elapsed)))
+
+    def _record_harp_reply_time(
+        self,
+        key: tuple[Any, ...],
+        harp_time: float | None,
+        sent_perf: float,
+    ) -> float | None:
+        if harp_time is None:
+            return None
+        host_elapsed = float(sent_perf - self._t0)
+        with self._state_lock:
+            if self._harp_offset is None:
+                self._harp_offset = float(harp_time) - host_elapsed
+            elapsed = float(harp_time) - self._harp_offset
+            self._record_anchor_locked(host_elapsed, elapsed, force=True)
+            self._last_reply_harp_elapsed[key] = elapsed
+            return elapsed
+
+    def host_to_harp_elapsed(self, perf: float) -> float | None:
+        host_elapsed = float(perf - self._t0)
+        with self._state_lock:
+            if self._harp_offset is None:
+                return None
+            if self._host_harp_anchors:
+                last_host, last_harp = self._host_harp_anchors[-1]
+                return host_elapsed + (last_harp - last_host)
+            return host_elapsed
+
+    def _resolve_output_harp_elapsed(
+        self,
+        channel: int | str,
+        active: bool,
+        perf: float,
+    ) -> float | None:
+        with self._state_lock:
+            for key in (("pwm", channel, bool(active)), ("io", channel, bool(active))):
+                if key in self._last_reply_harp_elapsed:
+                    return self._last_reply_harp_elapsed.pop(key)
+        return self.host_to_harp_elapsed(perf)
 
     def health_error(self) -> str:
         """Fast lock-minimal health check for 50 Hz watchdogs (no output lock/dict copy)."""
@@ -934,6 +1044,14 @@ class HarpCameraController:
                     "maximum_gap_ms": self._piezo_max_gap_ms,
                     "error": piezo_error,
                     "last_received_perf": self._piezo_last_received_perf,
+                },
+                "p2di": {
+                    "enabled": self._enable_p2di_sync,
+                    "event_count": len(self._p2di_events),
+                    "rising_count": sum(1 for e in self._p2di_events if e.edge == "rising"),
+                    "falling_count": sum(1 for e in self._p2di_events if e.edge == "falling"),
+                    "encoder_cleared": self._p2di_encoder_cleared,
+                    "encoder_restored": self._p2di_encoder_restored,
                 },
             }
 
@@ -1102,6 +1220,19 @@ class HarpCameraController:
                     name = "GoNoGo.bin" if self.session.settings.program == "gonogo" else "AudResponse.bin"
                     self._raw_piezo_file = open(self.session.folder / name, "wb")
 
+            if self._enable_p2di_sync and self.session is not None:
+                self._p2di_file = open(
+                    self.session.b2_p2di_events_path(),
+                    "w",
+                    newline="",
+                    encoding="utf-8",
+                )
+                self._p2di_writer = csv.writer(self._p2di_file)
+                self._p2di_writer.writerow(
+                    ["edge", "state", "harp_elapsed_s", "b2_harp_elapsed_s", "host_elapsed_s"]
+                )
+                self._p2di_file.flush()
+
             # Clear only this program's lines before enabling its outputs.
             if self._custom_task is not None:
                 stop_cam_mask = (
@@ -1127,7 +1258,7 @@ class HarpCameraController:
                     if self._outputs[c].enabled
                 )
             elif self._behavioral:
-                startup_channels = (0, 3) if self._reward_sync else (0,)
+                startup_channels = (0, 3) if self._outputs[3].enabled else (0,)
             elif self.board_id == "B2":
                 b2_enabled = [ch for ch in B2_PWM_CHANNELS if self._outputs[ch].enabled]
                 if b2_enabled:
@@ -1161,14 +1292,23 @@ class HarpCameraController:
                     settle_s=0.02,
                 )
 
+            if self._output_only:
+                ev_mask = (
+                    int(CameraEvents.PORT_DI)
+                    if self._enable_p2di_sync
+                    else int(CameraEvents.CAMERA0)
+                )
+            else:
+                ev_mask = event_mask(
+                    self.channels if self._camera_events else (),
+                    include_piezo=self.piezo.enabled,
+                    include_port_di=self._enable_p2di_sync,
+                )
             enable = build_harp_message(
                 MSG_WRITE,
                 Reg.EVENT_ENABLE,
                 PayloadType.U8,
-                int(CameraEvents.CAMERA0) if self._output_only else event_mask(
-                    self.channels if self._camera_events else (),
-                    include_piezo=self.piezo.enabled,
-                ),
+                ev_mask,
             )
             active = build_harp_message(
                 MSG_WRITE,
@@ -1190,7 +1330,7 @@ class HarpCameraController:
                 [active], reset_input=False, settle_s=0.02
             )
             if self.session is not None and (
-                self._pulse_files or self._piezo_file is not None
+                self._pulse_files or self._piezo_file is not None or self._p2di_file is not None
             ):
                 self._disk_writer_thread = threading.Thread(
                     target=self._disk_writer_loop,
@@ -1210,6 +1350,29 @@ class HarpCameraController:
                 daemon=True,
             )
             self._keepalive_thread.start()
+            if self._enable_p2di_sync:
+                with self._config_lock:
+                    orig_enc = self._read_config_u8(Reg.ENABLE_ENCODERS)
+                    self._original_enable_encoders = orig_enc
+                    if orig_enc & 0x04:
+                        self._config_exchange(
+                            MSG_WRITE,
+                            orig_enc & (~0x04),
+                            address=Reg.ENABLE_ENCODERS,
+                            payload_type=PayloadType.U8,
+                        )
+                        if self._read_config_u8(Reg.ENABLE_ENCODERS) & 0x04:
+                            raise IOError(
+                                "Could not clear B2 ENABLE_ENCODERS bit 4 for P2DI sync"
+                            )
+                        self._p2di_encoder_cleared = True
+                try:
+                    init_di = self._read_config_u8(Reg.DIGITAL_INPUT_STATE)
+                    init_high = bool(init_di & P2_DI_BIT)
+                except Exception:
+                    init_high = False
+                with self._state_lock:
+                    self._last_p2di_high = init_high
             optical_channels = tuple(c for c in OPTICAL_CHANNELS if self._outputs[c].enabled)
             if optical_channels:
                 hw_channels = tuple(
@@ -1230,14 +1393,7 @@ class HarpCameraController:
                     hardware_pulse=self._outputs[1].hardware_pulse,
                 )
             if self._custom_task is not None:
-                direct_do3 = (
-                    self._custom_task.uses_direct_do3
-                    if self.board_id == "B1"
-                    else (3 in self._custom_task.used_channels_for_board(self.board_id))
-                )
-                if direct_do3:
-                    self.prepare_do3_direct()
-                elif self._outputs[3].enabled and self._outputs[3].hardware_pwm:
+                if self._outputs[3].enabled and self._outputs[3].hardware_pwm:
                     self.prepare_pwm_burst(
                         3,
                         frequency_hz=self._outputs[3].pwm_frequency_hz or 1,
@@ -1254,9 +1410,7 @@ class HarpCameraController:
                 if custom_delivery:
                     self.prepare_custom_delivery(custom_delivery)
             else:
-                if self._sound_do3_ttl:
-                    self.prepare_do3_direct()
-                elif self._outputs[3].enabled and self._outputs[3].hardware_pwm:
+                if self._outputs[3].enabled and self._outputs[3].hardware_pwm:
                     self.prepare_pwm_burst(
                         3,
                         frequency_hz=self._outputs[3].pwm_frequency_hz or 1,
@@ -1270,7 +1424,7 @@ class HarpCameraController:
                 if self._delivery is not None:
                     self.prepare_delivery(
                         self._delivery.channel,
-                        sync=self._reward_sync if self._behavioral else True,
+                        sync=False,
                         width_s=self._delivery.width_s,
                     )
                 elif self._outputs[2].enabled and self.board_id != "B2":
@@ -1396,9 +1550,12 @@ class HarpCameraController:
                 return
             if self._delivery is not None:
                 self._delivery.arm_trials(origin=recording_start_perf)
-                self._outputs[3].arm_trials(origin=recording_start_perf)
                 if on_trials_armed is not None:
                     on_trials_armed()
+                if self._outputs[3].enabled:
+                    self._outputs[3].start(
+                        origin=recording_start_perf, deadline=automatic_stop_perf
+                    )
                 return
             if self.board_id == "B2":
                 for b2_ch in B2_PWM_CHANNELS:
@@ -1482,6 +1639,7 @@ class HarpCameraController:
         trial_index: int = 1,
         mirror_do3: bool = False,
     ) -> dict[str, Any]:
+        del mirror_do3  # B1 DO3 is reserved strictly for alignment pulses.
         if channel in OPTICAL_CHANNELS:
             return self.custom_optical_train(
                 str(channel),
@@ -1493,69 +1651,13 @@ class HarpCameraController:
             )
         if channel not in ("do0", "do1", 0, 1, 2, 3) or not self._outputs[channel].enabled:
             raise ValueError(f"{output_label(channel)} output is not enabled for this task")
+        if self.board_id == "B1" and channel == 3:
+            raise ValueError("B1 DO3 is reserved strictly for alignment pulses")
         primary = self._outputs[channel]
         primary.width_s = width_s
         w_ms = hw_pulse_width_ms(width_s)
-        mirrored = bool(
-            mirror_do3
-            and channel in (0, 2)
-            and self._outputs[3].enabled
-            and not self._outputs[3].marker_mode
-        )
-        updates: dict[int | str, int | None] = {channel: w_ms}
-        if mirrored:
-            updates[3] = w_ms
-        self._configure_hw_pulse_channels(updates)
+        self._configure_hw_pulse_channels({channel: w_ms})
         primary.hardware_pulse = w_ms is not None
-        if mirrored:
-            mirror = self._outputs[3]
-            mirror.width_s = width_s
-            mirror.hardware_pulse = w_ms is not None
-            def write_level(_channel, active):
-                sent = self._write_output_mask_level(
-                    (channel, 3), active, stop_event=primary._stop,
-                )
-                if active:
-                    with mirror._lock:
-                        mirror._started_pulses += 1
-                    mirror._state = "high"
-                return sent
-            delivery = MirroredPulseOutput(
-                channel,
-                write_level,
-                mirror=mirror,
-                width_s=width_s,
-                record_pulses=True,
-                stop_event=primary._stop,
-                hardware_pulse=(w_ms is not None),
-            )
-            delivery._file = primary._file
-            delivery._writer = primary._writer
-            delivery._t0 = primary._t0
-            delivery._started = primary._started
-            delivery._deadline = primary._deadline
-            try:
-                return delivery.trial_pulse()
-            finally:
-                primary._counts["single"] += delivery._counts["single"]
-                primary._width_count += delivery._width_count
-                primary._width_total += delivery._width_total
-                if delivery._width_min is not None:
-                    primary._width_min = (
-                        delivery._width_min
-                        if primary._width_min is None
-                        else min(primary._width_min, delivery._width_min)
-                    )
-                if delivery._width_max is not None:
-                    primary._width_max = (
-                        delivery._width_max
-                        if primary._width_max is None
-                        else max(primary._width_max, delivery._width_max)
-                    )
-                primary._last_edges = delivery._last_edges
-                primary._state = delivery._state
-                if delivery._error:
-                    primary._record_error(RuntimeError(delivery._error))
         return primary.trial_pulse()
 
     def custom_optical_train(
@@ -1653,6 +1755,8 @@ class HarpCameraController:
                     return {"completed": False, "edges": None}
                 sent = self._write_pwm_channel(channel, start=True, stop_event=primary._stop)
                 rising = time.perf_counter() if sent is None else sent
+                rising_harp = self._resolve_output_harp_elapsed(channel, True, rising)
+                cancel_harp: float | None = None
                 primary._state = "high"
                 burst_end = rising + pwm_candidate.burst_ms / 1000.0
                 if PulseOutput.wait_until(burst_end, primary._stop):
@@ -1660,6 +1764,7 @@ class HarpCameraController:
                 else:
                     sent_stop = self._write_pwm_level(channel, False)
                     cancel_perf = time.perf_counter() if sent_stop is None else sent_stop
+                    cancel_harp = self._resolve_output_harp_elapsed(channel, False, cancel_perf)
                     completed = False
             last_fall: float | None = None
             w_s = pwm_candidate.width_ms / 1000.0
@@ -1669,9 +1774,27 @@ class HarpCameraController:
                 p_fall = p_rise + w_s
                 if cancel_perf is not None and p_rise >= cancel_perf:
                     break
+                truncated_fall = False
                 if cancel_perf is not None and p_fall > cancel_perf:
                     p_fall = cancel_perf
-                primary._log_pulse("single", p_rise, p_fall)
+                    truncated_fall = True
+                if rising_harp is not None:
+                    p_rise_harp: float | None = rising_harp + (idx - 1) * i_s
+                    p_fall_harp: float | None = (
+                        cancel_harp
+                        if (truncated_fall and cancel_harp is not None)
+                        else (p_rise_harp + (p_fall - p_rise))
+                    )
+                else:
+                    p_rise_harp = None
+                    p_fall_harp = None
+                primary._log_pulse(
+                    "single",
+                    p_rise,
+                    p_fall,
+                    rising_harp=p_rise_harp,
+                    falling_harp=p_fall_harp,
+                )
                 last_fall = p_fall
             primary._state = "completed" if completed else "cancelled"
             return {"completed": completed, "edges": (rising, last_fall or rising)}
@@ -1699,27 +1822,28 @@ class HarpCameraController:
             raise ValueError("Random reward/infusion is not selected")
         return self._delivery.trial_pulse()
 
-    def _make_delivery_output(self, channel, width_s, mirror, *,
-                              record_pulses=True, stop_event=None, sync=True,
+    def _make_delivery_output(self, channel, width_s, *,
+                              stop_event=None,
                               hardware_pulse: bool = False):
-        def write_level(_channel, active):
-            sent = self._write_output_mask_level(
-                (channel, 3) if sync else (channel,), active, stop_event=delivery._stop,
+        def write_level(ch, active):
+            return self._write_output_mask_level(
+                (ch,), active, stop_event=delivery._stop,
             )
-            if active:
-                with mirror._lock:
-                    mirror._started_pulses += 1
-                mirror._state = "high"
-            return sent
-        delivery = MirroredPulseOutput(
-            channel, write_level, mirror=mirror, width_s=width_s,
-            record_pulses=record_pulses, stop_event=stop_event,
+        delivery = PulseOutput(
+            channel,
+            write_level,
+            enabled=True,
+            width_s=width_s,
+            marker_mode=False,
             hardware_pulse=hardware_pulse,
+            resolve_harp_time=self._resolve_output_harp_elapsed,
         )
+        if stop_event is not None:
+            delivery._stop = stop_event
         return delivery
 
     def set_recording_deadline(self, deadline: float) -> None:
-        if not self._random_reward and not self._behavioral:
+        if self._outputs[3].enabled and self._outputs[3].marker_mode:
             self._outputs[3].set_deadline(deadline)
 
     def stop_recording_outputs(
@@ -1733,16 +1857,21 @@ class HarpCameraController:
             self._force_outputs_low()
             return
         if self._random_reward or self._behavioral:
-            self._delivery.cancel()
-            if automatic_stop_perf is not None:
-                PulseOutput.wait_until(automatic_stop_perf)
-            self._force_outputs_low()
+            if self._delivery is not None:
+                self._delivery.cancel()
+            try:
+                if self._outputs[3].enabled and self._outputs[3].marker_mode:
+                    self._outputs[3].finish_markers(
+                        send_final=send_final, deadline=automatic_stop_perf
+                    )
+            finally:
+                if automatic_stop_perf is not None:
+                    PulseOutput.wait_until(automatic_stop_perf)
+                self._force_outputs_low()
             return
         # Manual Stop requests syringe cancellation without delaying DO3.
         # Timed Stop leaves it available until its own absolute deadline.
-        direct_do3 = self._sound_do3_ttl or (
-            self._custom_task is not None and not self._outputs[3].marker_mode
-        )
+        direct_do3 = False
         if automatic_stop_perf is None:
             # Signal DO2 immediately, but do not join its acknowledgement/retry
             # work before DO3 finishes its independent final-marker protocol.
@@ -1751,15 +1880,10 @@ class HarpCameraController:
             self._outputs[0].request_stop()
             self._outputs[2].request_stop()
             self._outputs[1].request_stop()
-            if direct_do3:
-                self._outputs[3].request_stop()
         try:
-            if direct_do3:
-                self._outputs[3].cancel()
-            else:
-                self._outputs[3].finish_markers(
-                    send_final=send_final, deadline=automatic_stop_perf
-                )
+            self._outputs[3].finish_markers(
+                send_final=send_final, deadline=automatic_stop_perf
+            )
         finally:
             if automatic_stop_perf is not None:
                 PulseOutput.wait_until(automatic_stop_perf)
@@ -1841,7 +1965,11 @@ class HarpCameraController:
                 raise IOError(f"{label} HIGH cancelled before confirmation; forcing LOW")
 
         for attempt in range(3 if verify else 1):
-            pending: dict[str, Any] = {"event": threading.Event(), "error": False}
+            pending: dict[str, Any] = {
+                "event": threading.Event(),
+                "error": False,
+                "harp_time": None,
+            }
             if verify:
                 with self._output_reply_lock:
                     self._pending_outputs[key] = pending
@@ -1857,6 +1985,14 @@ class HarpCameraController:
                 # new transmission, so Stop never causes a HIGH retry.
                 pending["event"].wait(max(0.0, reply_deadline - time.perf_counter()))
                 if pending["event"].is_set() and not pending["error"]:
+                    harp_t = pending.get("harp_time")
+                    if harp_t is not None:
+                        for channel in channels:
+                            self._record_harp_reply_time(
+                                ("io", channel, bool(active)),
+                                float(harp_t),
+                                sent_perf,
+                            )
                     with self._output_reply_lock:
                         for channel in channels:
                             self._output_stats[channel, active]["confirmed"] += 1
@@ -1887,11 +2023,16 @@ class HarpCameraController:
         offset = 11 if frame[4] & 0x10 else 5
         if len(frame) != offset + 3:
             return
+        harp_time: float | None = None
+        if frame[4] & 0x10 and len(frame) >= 12:
+            seconds, fraction = struct.unpack("<IH", frame[5:11])
+            harp_time = seconds + fraction * 32e-6
         mask = int.from_bytes(frame[offset:offset + 2], "little")
         with self._output_reply_lock:
             pending = self._pending_outputs.get((int(frame[2]), mask))
             if pending is not None:
                 pending["error"] = bool(frame[0] & MSG_ERROR_FLAG)
+                pending["harp_time"] = harp_time
                 pending["event"].set()
 
     def _force_outputs_low(self) -> None:
@@ -1921,7 +2062,7 @@ class HarpCameraController:
             channels = ()
         else:
             channels = (
-                ((0, 3) if self._reward_sync else (0,))
+                ((0, 3) if self._outputs[3].enabled else (0,))
                 if self._behavioral
                 else ((1, 2, 3) if self._p1_prepared else (2, 3))
             )
@@ -2059,11 +2200,12 @@ class HarpCameraController:
         self._outputs[3]._record_error(exc)
 
     def prepare_delivery(
-        self, channel: int, *, sync: bool = True, width_s: float | None = None
+        self, channel: int, *, sync: bool = False, width_s: float | None = None
     ) -> None:
+        del sync  # B1 DO3 is reserved strictly for alignment pulses.
         if channel not in (0, 2):
             raise ValueError("Delivery output must be P0 or DO2")
-        owned = (channel, 3) if sync else (channel,)
+        owned = (channel,)
         resolved_w = (
             width_s
             if width_s is not None
@@ -2105,24 +2247,20 @@ class HarpCameraController:
                 self._restore_channels_locked(self._delivery_channels)
                 self._delivery_channels = None
 
-    def run_test_reward(self, *, width_s: float, sync: bool, stop_event: threading.Event):
+    def run_test_reward(self, *, width_s: float, sync: bool = False, stop_event: threading.Event):
+        del sync  # B1 DO3 is reserved strictly for alignment pulses.
         if stop_event.is_set():
             return {"completed": False, "edges": None}
         hw = hw_pulse_width_ms(width_s) is not None
-        mirror = PulseOutput(
-            3, self._write_output_level, enabled=sync, width_s=width_s,
-            marker_mode=False, hardware_pulse=bool(sync and hw),
-        )
         pulse = self._make_delivery_output(
-            0, width_s, mirror, sync=sync, record_pulses=False,
-            stop_event=stop_event, hardware_pulse=hw,
+            0, width_s, stop_event=stop_event, hardware_pulse=hw,
         )
         try:
-            self.prepare_delivery(0, sync=sync, width_s=width_s)
+            self.prepare_delivery(0, sync=False, width_s=width_s)
             return pulse.trial_pulse()
         finally:
             try:
-                self._write_output_mask_level((0, 3) if sync else (0,), False)
+                self._write_output_mask_level((0,), False)
             finally:
                 self._restore_delivery()
 
@@ -2135,25 +2273,19 @@ class HarpCameraController:
             return {"actual_width_s": 0.0, "completed": False,
                     "cancelled_before_start": True}
         hw = hw_pulse_width_ms(width_s) is not None
-        mirror = PulseOutput(
-            3, self._write_output_level, enabled=True, width_s=width_s,
-            marker_mode=False, hardware_pulse=hw,
-        )
         delivery = self._make_delivery_output(
-            channel, width_s, mirror, record_pulses=False,
-            stop_event=stop_event, hardware_pulse=hw,
+            channel, width_s, stop_event=stop_event, hardware_pulse=hw,
         )
         try:
-            self.prepare_delivery(channel, width_s=width_s)
+            self.prepare_delivery(channel, sync=False, width_s=width_s)
             result = delivery.trial_pulse()
             edges = result["edges"]
             return {**result, "requested_width_s": width_s,
                     "actual_width_s": edges[1] - edges[0] if edges else 0.0,
                     "cancelled_before_start": edges is None}
         finally:
-            # Restore only after clearing the pair, even when HIGH was unconfirmed.
             try:
-                self._write_output_mask_level((channel, 3), False)
+                self._write_output_mask_level((channel,), False)
             finally:
                 self._restore_delivery()
 
@@ -2344,12 +2476,17 @@ class HarpCameraController:
         size = {PayloadType.U8: 1, PayloadType.U16: 2}.get(payload_type)
         if size is None or len(frame) != offset + size + 1:
             return
+        harp_time: float | None = None
+        if frame[4] & 0x10 and len(frame) >= 12:
+            seconds, fraction = struct.unpack("<IH", frame[5:11])
+            harp_time = seconds + fraction * 32e-6
         value = int.from_bytes(frame[offset:offset + size], "little")
         with self._output_reply_lock:
             pending = self._pending_config.get(key)
             if pending is not None and pending["payload_type"] == payload_type and (pending["expected"] is None or pending["expected"] == value):
                 pending["error"] = bool(frame[0] & MSG_ERROR_FLAG)
                 pending["value"] = value
+                pending["harp_time"] = harp_time
                 pending["event"].set()
 
     def run_test_pulse(
@@ -2470,6 +2607,7 @@ class HarpCameraController:
                 "event": threading.Event(),
                 "error": False,
                 "value": None,
+                "harp_time": None,
                 "payload_type": int(PayloadType.U8),
                 "expected": mask,
             }
@@ -2484,6 +2622,13 @@ class HarpCameraController:
                 reply_deadline = sent_perf + self._output_reply_timeout_s
                 pending["event"].wait(max(0.0, reply_deadline - time.perf_counter()))
                 if pending["event"].is_set() and not pending["error"]:
+                    harp_t = pending.get("harp_time")
+                    if harp_t is not None:
+                        self._record_harp_reply_time(
+                            ("pwm", channel, bool(start)),
+                            float(harp_t),
+                            sent_perf,
+                        )
                     with self._output_reply_lock:
                         self._output_stats[channel, start]["confirmed"] += 1
                     log.info(
@@ -2750,6 +2895,18 @@ class HarpCameraController:
                 self._restore_all_pulse_config_locked()
         except Exception:
             log.exception("Could not restore Harp pulse configuration")
+        if self._original_enable_encoders is not None and self._serial is not None:
+            try:
+                with self._config_lock:
+                    self._config_exchange(
+                        MSG_WRITE,
+                        self._original_enable_encoders,
+                        address=Reg.ENABLE_ENCODERS,
+                        payload_type=PayloadType.U8,
+                    )
+                    self._p2di_encoder_restored = True
+            except Exception:
+                log.exception("Could not restore B2 ENABLE_ENCODERS")
         self._p1_prepared = False
         # Stop the keepalive and reader threads before writing Standby so
         # keepalive cannot immediately re-assert Active mode after cleanup.
@@ -2931,9 +3088,32 @@ class HarpCameraController:
                     self._raw_piezo_file.flush()
                 except Exception:
                     pass
+            if self._p2di_file is not None:
+                try:
+                    self._p2di_file.flush()
+                except Exception:
+                    pass
 
     def _write_disk_record(self, item: tuple[Any, ...]) -> None:
         kind = item[0]
+        if kind == "p2di":
+            _, edge, state, elapsed, host_elapsed = item
+            writer = self._p2di_writer
+            fh = self._p2di_file
+            if writer is None or fh is None:
+                return
+            writer.writerow([
+                edge,
+                int(state),
+                f"{elapsed:.6f}",
+                f"{elapsed:.6f}",
+                f"{host_elapsed:.6f}",
+            ])
+            now = time.perf_counter()
+            if now - self._p2di_last_flush >= 0.5:
+                fh.flush()
+                self._p2di_last_flush = now
+            return
         if kind == "cam":
             _, channel, elapsed = item
             pulse_writer = self._pulse_writers.get(channel)
@@ -3148,6 +3328,43 @@ class HarpCameraController:
             )
             return
 
+        if address == int(Reg.DIGITAL_INPUT_STATE):
+            disk_record: tuple[Any, ...] | None = None
+            state_byte = (
+                int(frame[11])
+                if (payload_type & 0xEF) == int(PayloadType.U8) and len(frame) >= 13
+                else None
+            )
+            with self._state_lock:
+                self.parsed_frames += 1
+                self.parsed_addresses[address] = (
+                    self.parsed_addresses.get(address, 0) + 1
+                )
+                if self._harp_offset is None:
+                    self._harp_offset = harp_time - host_elapsed
+                elapsed = harp_time - self._harp_offset
+                self._record_anchor_locked(host_elapsed, elapsed, force=self._enable_p2di_sync)
+                if self._enable_p2di_sync and state_byte is not None:
+                    cur_high = bool(state_byte & P2_DI_BIT)
+                    if self._last_p2di_high is None or cur_high != self._last_p2di_high:
+                        edge = "rising" if cur_high else "falling"
+                        self._last_p2di_high = cur_high
+                        self._p2di_events.append(
+                            HarpEdgeRecord(
+                                edge=edge,
+                                harp_elapsed_s=elapsed,
+                                host_elapsed_s=host_elapsed,
+                                state=state_byte,
+                            )
+                        )
+                        disk_record = ("p2di", edge, state_byte, elapsed, host_elapsed)
+            if disk_record is not None:
+                if _disk_batch is not None:
+                    _disk_batch.append(disk_record)
+                else:
+                    self._enqueue_disk_batch([disk_record])
+            return
+
         if address not in (int(Reg.CAMERA0_FRAME), int(Reg.CAMERA1_FRAME)):
             with self._state_lock:
                 self.parsed_frames += 1
@@ -3156,6 +3373,7 @@ class HarpCameraController:
                 )
                 if self._harp_offset is None:
                     self._harp_offset = harp_time - host_elapsed
+                self._record_anchor_locked(host_elapsed, harp_time - self._harp_offset)
             return
 
         phys = 0 if address == int(Reg.CAMERA0_FRAME) else 1
@@ -3169,6 +3387,7 @@ class HarpCameraController:
             if self._harp_offset is None:
                 self._harp_offset = harp_time - host_elapsed
             elapsed = harp_time - self._harp_offset
+            self._record_anchor_locked(host_elapsed, elapsed)
             if pulse_writer is None:
                 return
             pulse_index = self._pulse_counts[channel]
@@ -3228,6 +3447,7 @@ class HarpCameraController:
                 if self._harp_offset is None:
                     self._harp_offset = harp_time - host_elapsed
                 elapsed = harp_time - self._harp_offset
+                self._record_anchor_locked(host_elapsed, elapsed)
             previous_elapsed = self._piezo_last_elapsed
             if self._piezo_first_elapsed is None:
                 self._piezo_first_elapsed = elapsed
@@ -3300,6 +3520,18 @@ class HarpCameraController:
                     self._piezo_error = str(exc)
             self._piezo_file = None
             self._piezo_writer = None
+        if self._p2di_file is not None:
+            try:
+                self._p2di_file.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    self._p2di_file.close()
+                except Exception:
+                    pass
+            self._p2di_file = None
+            self._p2di_writer = None
         for output in self._outputs.values():
             output.close()
         if self._serial is not None:

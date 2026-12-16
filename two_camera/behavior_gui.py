@@ -71,7 +71,7 @@ class BehavioralEditor(QtWidgets.QWidget):
                 layout.addWidget(widget)
             forms["Trials"].addRow("Sound protocol", row)
         for field in dataclasses.fields(profile):
-            if field.name in ("reward_sync_do", "import_error"):
+            if field.name in ("reward_sync_do", "reward_sync_pulse_enabled", "import_error"):
                 continue
             value = getattr(profile, field.name)
             if field.name == "session_stop_mode":

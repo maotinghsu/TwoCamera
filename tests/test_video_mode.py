@@ -101,7 +101,8 @@ def test_all_programs_keep_acquisition_and_output_logs_in_both_modes(tmp_path, s
         assert len(rows(folder / "PiezoTrace.csv")) == 1
         assert rows(folder / "DO3Pulses.csv")
         if program == PROGRAM_RANDOM_REWARD:
-            assert rows(folder / "P0Pulses.csv") == rows(folder / "DO3Pulses.csv")
+            assert len(rows(folder / "P0Pulses.csv")) == 2
+            assert all(r["pulse_type"] in ("start", "periodic", "stop") for r in rows(folder / "DO3Pulses.csv"))
         else:
             assert len(rows(folder / "DO2Pulses.csv")) == (1 if program == PROGRAM_ALIGNMENT else 2)
         if program != PROGRAM_ALIGNMENT:
@@ -142,11 +143,13 @@ def test_sound_program_with_control_sound_and_do3_sound_ttl_in_both_video_modes(
         assert summary["trials"]["completed_trials"] == 2
         assert summary["trials"]["completed_infusion_trials"] == 1
         assert summary["trials"]["completed_control_trials"] == 1
-        assert summary["do3"]["marker_mode"] is False
-        assert summary["do3"]["pulse_counts"] == {"single": 2}
+        assert summary["do3"]["marker_mode"] is True
+        do3_rows = rows(folder / "DO3Pulses.csv")
+        assert len(do3_rows) >= 2
+        assert all(r["pulse_type"] in ("start", "periodic", "stop") for r in do3_rows)
         assert not (folder / "SoundPlayback.csv").exists()
         assert len(rows(folder / "DO2Pulses.csv")) == 1
-        assert len(rows(folder / "DO3Pulses.csv")) == 2
+        assert len(rows(folder / "DO3Pulses.csv")) >= 2
         trial_rows = rows(folder / "Trials.csv", SOUND_TRIAL_COLUMNS)
         assert [r["sound_id"] for r in trial_rows] == ["29", "30"]
         assert [r["status"] for r in trial_rows] == ["completed_with_infusion", "completed_no_infusion"]
